@@ -29,6 +29,10 @@ export function subagentRegistry() {
 export function mount(config = {}, services = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-llm-cli-test-'))
   const usageFile = join(root, 'ledger.json')
+  // Legacy suites opt out of the omp route so they never read the host's real
+  // omp sessions or spawn the installed binary; omp tests configure it.
+  const providers = { ...(config.providers ?? {}) }
+  if (providers.omp === undefined) providers.omp = false
   let adapter
   let routes
   const webRoutes = []
@@ -54,7 +58,7 @@ export function mount(config = {}, services = {}) {
         }),
       effect() {},
     },
-    { cwd: root, usageFile, ...config },
+    { cwd: root, usageFile, ...config, providers },
   )
   return { adapter, routes, root, usageFile, webRoutes, logs, tools, subagents }
 }

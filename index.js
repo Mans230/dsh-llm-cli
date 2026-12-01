@@ -5,6 +5,7 @@
  *   opencode  -> the OpenCode CLI  (`opencode run --model <m> --format json`)
  *   grok      -> the Grok Build CLI (`grok -p <prompt> -m <m> --output-format streaming-json`)
  *   codex     -> the OpenAI Codex app-server (streamed JSON-RPC over stdio)
+ *   omp       -> the omp CLI (`omp -p --mode json --model <m>`)
  *
  * The CLI owns authentication and model access; this adapter only maps the
  * harness message/stream vocabulary onto one headless CLI turn. The CLI agent
@@ -81,6 +82,12 @@ function profilePath(...parts) {
   return base ? join(base, ...parts) : undefined
 }
 
+/** Resolve a path under %LOCALAPPDATA% without importing when it is absent. */
+function localAppDataPath(...parts) {
+  const base = process.env.LOCALAPPDATA
+  return base ? join(base, ...parts) : undefined
+}
+
 /**
  * Candidate locations for the Codex CLI. The npm package ships a native
  * executable under a platform-specific vendor folder; the bare `codex` on PATH
@@ -150,6 +157,37 @@ function defaultRoutes() {
           : [...effort, '-p', prompt, '-m', model, '--output-format', 'streaming-json']
       },
     },
+    omp: {
+      displayName: 'OMP (CLI)',
+      bin: [
+        localAppDataPath('Tern', 'omp', 'bin', 'omp.exe'),
+        localAppDataPath('omp', 'omp.exe'),
+        profilePath('.local', 'bin', 'omp.exe'),
+        profilePath('.local', 'bin', 'omp'),
+        'omp',
+      ].filter(Boolean),
+      modelInfoArgs: ['models', '--json'],
+      // The catalog branch fills the picker. If it cannot answer, the generic
+      // discovery step must not spawn `omp` with no arguments (interactive
+      // mode); fall back to defaultModel instead.
+      readModels: () => [],
+      // omp has no generic `auth status`; a usable catalog is the honest
+      // signed-in signal, and the dashboard already needs it for limits.
+      signedInFromCatalog: true,
+      defaultModel: 'openai-codex/gpt-6.1-sol',
+      parseLine: parseOmpLine,
+      // omp reads a piped prompt exactly and accepts @image attachments as
+      // separate argv elements. Stdin avoids both the command-line limit and
+      // omp's 5 MiB text-attachment cap for long transcripts.
+      promptStdin: true,
+      plainTextFallback: false,
+      buildArgs: (model, prompt, promptFile, execution = {}) => {
+        const args = ['-p', '--mode', 'json', '--no-session', '--no-title', '--model', model]
+        if (execution.effort) args.push('--thinking', execution.effort)
+        if (execution.images?.length) args.push(...execution.images.map((file) => `@${file}`))
+        return args
+      },
+    },
     codex: {
       displayName: 'Codex (CLI)',
       bin: codexBinCandidates(),
@@ -181,6 +219,44 @@ function defaultRoutes() {
       },
     },
   }
+}
+
+/**
+ * The omp CLI publishes its complete chat catalog as JSON, including exact
+ * selectors (`provider/model`), context windows, output limits, thinking levels
+ * and input modalities. The dashboard and model picker read it once per TTL;
+ * `resolveModel` uses the same cache so limits do not need a per-model process.
+ */
+const OMP_CATALOG_TTL_MS = LIST_TTL_MS
+
+/** Read omp's catalog. The adapter owns the per-configuration cache. */
+async function readOmpCatalog(route, cwd) {
+  const { code, stdout } = await runCapture(route, route?.modelInfoArgs ?? ['models', '--json'], {
+    cwd,
+    timeoutMs: 30000,
+  })
+  if (code !== 0) throw new Error(`omp models --json failed (exit ${code ?? 'null'})`)
+  const payload = JSON.parse(stdout)
+  const byModel = {}
+  for (const entry of Array.isArray(payload?.models) ? payload.models : []) {
+    if (!entry || (entry.kind && entry.kind !== 'chat')) continue
+    const id = typeof entry.selector === 'string' && entry.selector.length > 0
+      ? entry.selector
+      : typeof entry.provider === 'string' && typeof entry.id === 'string'
+        ? `${entry.provider}/${entry.id}`
+        : entry.id
+    if (typeof id !== 'string' || id.length === 0) continue
+    byModel[id] = {
+      name: typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id,
+      contextWindow: firstNumber(entry.contextWindow),
+      maxOutputTokens: firstNumber(entry.maxTokens),
+      thinking: Array.isArray(entry.thinking)
+        ? [...new Set(entry.thinking.filter((level) => typeof level === 'string' && level.length > 0))]
+        : [],
+      image: Array.isArray(entry.input) && entry.input.includes('image'),
+    }
+  }
+  return byModel
 }
 
 /**
@@ -619,7 +695,7 @@ function readCodexModelList(file) {
 }
 
 const EFFORT_NAMES = {
-  none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium',
+  off: 'Off', none: 'None', auto: 'Auto', minimal: 'Minimal', low: 'Low', medium: 'Medium',
   high: 'High', xhigh: 'Extra high', max: 'Maximum', ultra: 'Ultra',
 }
 const effortName = (id) => Object.hasOwn(EFFORT_NAMES, id) ? EFFORT_NAMES[id] : id
@@ -853,6 +929,247 @@ function readCodexCliUsage(dir) {
     note: sessions.length === 0 ? 'no codex turns recorded yet' : '',
     capabilities: { ...empty.capabilities, cost: false },
   }
+}
+
+/**
+ * omp persists one JSONL transcript per session (and one per subagent) under
+ * `~/.omp/agent/sessions/<encoded-cwd>/`. Each assistant message carries that
+ * model request's token counts, cost and model, so the dashboard can attribute
+ * exact events instead of guessing from a cumulative counter.
+ */
+const OMP_SESSION_CACHE_MAX = 2000
+/** file path -> { key: `<mtimeMs>:<size>`, value: parsed session | null } */
+const ompSessionCache = new Map()
+
+/**
+ * omp's `input`, `cacheRead` and `cacheWrite` are disjoint. The dashboard's
+ * `cacheInInput` view subtracts cache reads only, so both cache reads and
+ * cache writes are folded into input while cache reads stay a visible slice.
+ */
+function ompSessionUsage(usage) {
+  const cacheRead = toCount(usage?.cacheRead)
+  const cacheWrite = toCount(usage?.cacheWrite)
+  const mapped = {
+    inputTokens: toCount(usage?.input) + cacheRead + cacheWrite,
+    outputTokens: toCount(usage?.output),
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    reasoningTokens: toCount(usage?.reasoningTokens),
+    costUsd: finiteOr(usage?.cost?.total, 0),
+  }
+  mapped.totalTokens = tokenMix(mapped, { cacheInInput: true }).total
+  return mapped
+}
+
+function parseOmpSession(file) {
+  let key
+  try {
+    const stat = statSync(file)
+    key = `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return null
+  }
+  const cached = ompSessionCache.get(file)
+  if (cached && cached.key === key) return cached.value
+
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+  const value = { id: '', parentSession: '', startedAt: 0, endedAt: 0, model: '', events: [] }
+  const entries = []
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed[0] !== '{') continue
+    try {
+      entries.push(JSON.parse(trimmed))
+    } catch {
+      /* a partial final line while another process writes is not usage */
+    }
+  }
+  const header = entries.find((event) => event?.type === 'session')
+  if (header) {
+    if (typeof header.id === 'string') value.id = header.id
+    if (typeof header.parentSession === 'string') value.parentSession = header.parentSession
+    const at = Date.parse(header.timestamp ?? '') || 0
+    if (at > 0) value.startedAt = at
+  }
+  // A fork copies its parent's transcript. Its header marks the last inherited
+  // entry; a /tan fork uses a boundary entry instead. Counting inherited
+  // assistant requests again would double every token and cost in the fork.
+  const ids = new Set(entries.map((event) => event?.id).filter((id) => typeof id === 'string'))
+  let inheritedThrough = typeof header?.inheritedThroughEntryId === 'string'
+    ? header.inheritedThroughEntryId
+    : ''
+  if (!inheritedThrough) {
+    const boundary = entries.findIndex((event) => event?.type === 'custom' && event.customType === 'tan-fork-boundary')
+    if (boundary > 0) inheritedThrough = entries[boundary - 1]?.id ?? ''
+  }
+  if (inheritedThrough && !ids.has(inheritedThrough)) inheritedThrough = ''
+  let inheriting = inheritedThrough.length > 0
+  for (const event of entries) {
+    if (inheriting) {
+      if (event?.id === inheritedThrough) inheriting = false
+      continue
+    }
+    let usageSource
+    let provider = ''
+    let rawModel = ''
+    let at = 0
+    if (event?.type === 'message' && event.message?.role === 'assistant') {
+      usageSource = event.message.usage
+      provider = typeof event.message.provider === 'string' ? event.message.provider : ''
+      rawModel = typeof event.message.model === 'string' ? event.message.model : ''
+      at = firstNumber(event.message.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
+    } else if (event?.type === 'model_usage') {
+      // Auxiliary billed requests (titles, summaries, background jobs) have no
+      // assistant message of their own in the transcript.
+      usageSource = event.usage
+      provider = typeof event.provider === 'string' ? event.provider : ''
+      rawModel = typeof event.model === 'string' ? event.model : ''
+      at = Date.parse(event.timestamp ?? '') || 0
+    } else {
+      continue
+    }
+    const usage = ompSessionUsage(usageSource)
+    if (usage.totalTokens <= 0) continue
+    const model = rawModel && provider && !rawModel.startsWith(`${provider}/`)
+      ? `${provider}/${rawModel}`
+      : rawModel || 'omp'
+    value.events.push({
+      at,
+      model,
+      ...usage,
+      // Every assistant message is one model request, including tool steps.
+      turns: 1,
+      modelCalls: 1,
+    })
+    if (at > value.endedAt) value.endedAt = at
+    value.model = model
+  }
+  if (value.id.length === 0) value.id = basename(file).replace(/\.jsonl$/i, '')
+  if (value.endedAt === 0) value.endedAt = value.startedAt
+  if (ompSessionCache.size >= OMP_SESSION_CACHE_MAX) {
+    const oldest = ompSessionCache.keys().next().value
+    if (oldest !== undefined) ompSessionCache.delete(oldest)
+  }
+  ompSessionCache.set(file, { key, value })
+  return value
+}
+
+function readOmpCliUsage(dir) {
+  const empty = {
+    ...blankCliUsage('omp session files', {
+      cost: true,
+      rateLimits: true,
+      perStep: false,
+    }),
+    dir: dir ?? '',
+    quotas: [],
+  }
+  if (!dir || !existsSync(dir)) return { ...empty, note: 'omp sessions directory not found' }
+  let files = []
+  try {
+    files = collectJsonlFiles(dir)
+  } catch (error) {
+    return { ...empty, note: `could not read ${dir}: ${error?.message ?? error}` }
+  }
+  if (files.length === 0) return { ...empty, note: 'no omp session files recorded yet' }
+
+  const sessions = []
+  const timeline = []
+  for (const file of files) {
+    const parsed = parseOmpSession(file)
+    if (!parsed || parsed.events.length === 0) continue
+    const scoped = summarizeCodexEvents(parsed.events)
+    sessions.push({
+      id: parsed.id,
+      parentSession: parsed.parentSession,
+      endedAt: parsed.endedAt,
+      model: parsed.model || 'omp',
+      models: scoped.models,
+      ...scoped.totals,
+      timelinePrecision: 'event',
+    })
+    for (const event of parsed.events) timeline.push({ ...event, sessionId: parsed.id })
+  }
+  sessions.sort((left, right) => right.endedAt - left.endedAt)
+  const { totals, models, daily } = summarizeCodexEvents(timeline)
+  const mix = tokenMix(totals, { cacheInInput: true })
+  const available = sessions.length > 0
+  return {
+    ...empty,
+    available,
+    ...totals,
+    totalTokens: mix.total,
+    mix,
+    sessions,
+    sessionCount: sessions.length,
+    models,
+    daily,
+    timeline: timeline.sort((a, b) => a.at - b.at),
+    timelineAttribution: 'per-session',
+    timelinePrecision: 'event',
+    note: available ? '' : 'no omp turns recorded yet',
+    capabilities: { ...empty.capabilities, cost: available, rateLimits: available },
+  }
+}
+
+/**
+ * omp aggregates many upstream providers. `omp usage --json` is the one place
+ * their per-account windows and reset times are exposed. Account emails are
+ * deliberately not copied into the dashboard payload; the credential id (or
+ * the report index) is enough to tell two accounts apart.
+ */
+async function readOmpQuotas(route, cwd, timeoutMs = 15000) {
+  const { code, stdout } = await runCapture(route, route?.quotaArgs ?? ['usage', '--json'], { cwd, timeoutMs })
+  if (code !== 0) throw new Error(`omp usage --json failed (exit ${code ?? 'null'})`)
+  const payload = JSON.parse(stdout)
+  const quotas = []
+  for (const [index, report] of (Array.isArray(payload?.reports) ? payload.reports : []).entries()) {
+    const limits = []
+    for (const limit of Array.isArray(report?.limits) ? report.limits : []) {
+      const amount = limit?.amount ?? {}
+      const usedFraction = firstNumber(amount.usedFraction)
+      const remainingFraction = firstNumber(amount.remainingFraction)
+      const used = firstNumber(amount.used)
+      const total = firstNumber(amount.limit)
+      const usedPercent = usedFraction !== undefined
+        ? Math.max(0, Math.min(100, usedFraction * 100))
+        : remainingFraction !== undefined
+          ? Math.max(0, Math.min(100, 100 - remainingFraction * 100))
+          : amount.unit === 'percent' && used !== undefined
+            ? Math.max(0, Math.min(100, used))
+            : used !== undefined && total > 0
+              ? Math.max(0, Math.min(100, (used / total) * 100))
+              : undefined
+      const remainingPercent = remainingFraction !== undefined
+        ? Math.max(0, Math.min(100, remainingFraction * 100))
+        : usedPercent !== undefined ? Math.max(0, 100 - usedPercent) : undefined
+      const resetsAt = firstNumber(limit?.window?.resetsAt)
+      limits.push({
+        id: typeof limit?.id === 'string' ? limit.id : `limit-${index}`,
+        label: typeof limit?.label === 'string' ? limit.label : 'usage limit',
+        usedPercent,
+        remainingPercent,
+        resetsAt: resetsAt !== undefined ? resetsAt : undefined,
+        windowMinutes: firstNumber(limit?.window?.durationMs) !== undefined
+          ? Math.max(1, Math.round(limit.window.durationMs / 60000))
+          : undefined,
+        status: typeof limit?.status === 'string' ? limit.status : undefined,
+      })
+    }
+    if (limits.length === 0) continue
+    quotas.push({
+      provider: typeof report?.provider === 'string' ? report.provider : 'omp',
+      account: firstNumber(report?.metadata?.credentialId) ?? index + 1,
+      plan: typeof report?.metadata?.planType === 'string' ? report.metadata.planType : undefined,
+      limits,
+    })
+  }
+  return quotas
 }
 
 /** Map `opencode stats --json` output onto the dashboard vocabulary. */
@@ -1113,6 +1430,39 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
     }
   }
 
+  const omp = plan.omp
+  const ompTokenBudget = finiteOr(omp?.monthlyBudgetTokens, 0)
+  const ompCostBudget = finiteOr(omp?.monthlyBudgetUsd, 0)
+  if (omp && (ompTokenBudget > 0 || ompCostBudget > 0)) {
+    try {
+      const { start } = periodWindow(omp.resetDay, now)
+      const period = blankUsage()
+      // A resumed session can span the billing reset; charge only the requests
+      // whose exact timestamps fall inside this period.
+      for (const event of cliUsage?.omp?.timeline ?? []) {
+        if ((event.at ?? 0) >= start) addUsage(period, event)
+      }
+      const usedTokens = period.totalTokens
+      const usedUsd = period.costUsd
+      const percent = ompTokenBudget > 0 ? usedTokens / ompTokenBudget : ompCostBudget > 0 ? usedUsd / ompCostBudget : 0
+      plans.omp = {
+        enabled: true,
+        metric: ompTokenBudget > 0 ? 'tokens' : 'cost',
+        budgetTokens: ompTokenBudget,
+        budgetUsd: ompCostBudget,
+        usedTokens,
+        usedUsd,
+        percent,
+        resetDay: finiteOr(omp.resetDay, 1),
+        periodStart: start,
+        scopedToPeriod: true,
+        note: 'Your own budget for the omp account. omp also reports live provider quotas above.',
+      }
+    } catch {
+      /* a plan is optional; never fail the dashboard for it */
+    }
+  }
+
   return plans
 }
 
@@ -1358,6 +1708,83 @@ function parseGrokLine(line) {
   }
   const choiceText = event?.choices?.[0]?.delta?.content
   if (typeof choiceText === 'string' && choiceText.length > 0) return { text: choiceText }
+  return null
+}
+
+/**
+ * Parse one omp `--mode json` NDJSON line. omp emits message lifecycle events;
+ * only `message_update.assistantMessageEvent` deltas carry streamable text and
+ * reasoning, and each assistant `message_end` carries that model request's
+ * usage and cost. The final `turn_end` repeats the last message, so it is not
+ * counted again.
+ */
+function parseOmpLine(line) {
+  let event
+  try {
+    event = JSON.parse(line)
+  } catch {
+    return null
+  }
+  if (event?.type === 'error') {
+    const message = event?.message ?? event?.error?.message ?? (typeof event?.error === 'string' ? event.error : undefined)
+    if (typeof message === 'string' && message.length > 0) {
+      return { error: message, retryAfterMs: event?.error?.retryAfterMs ?? event?.retryAfterMs }
+    }
+  }
+  if (event?.type === 'message_update') {
+    const update = event.assistantMessageEvent
+    if (update?.type === 'text_delta' && typeof update.delta === 'string' && update.delta.length > 0) {
+      return { text: update.delta }
+    }
+    if (
+      (update?.type === 'thinking_delta' || update?.type === 'reasoning_delta') &&
+      typeof update.delta === 'string' && update.delta.length > 0
+    ) {
+      return { reasoning: update.delta }
+    }
+  }
+  if (event?.type === 'message_end' && event.message?.role === 'assistant') {
+    const message = event.message
+    const parsed = {}
+    if (typeof message.errorMessage === 'string' && message.errorMessage.length > 0) {
+      parsed.error = message.errorMessage
+    } else if (message.stopReason === 'error') {
+      parsed.error = 'omp reported a failed assistant message'
+    }
+    // omp retries some provider failures inside one turn. A later successful
+    // assistant message means the earlier error is recoverable.
+    if (!parsed.error && message.stopReason !== 'aborted') parsed.recovered = true
+    if (['length', 'max_tokens', 'max-tokens'].includes(message.stopReason)) {
+      parsed.stopReason = 'max_tokens'
+    }
+    // A release that stops sending text deltas still writes the final text
+    // into the message snapshot; the stream uses it only if no delta arrived.
+    if (Array.isArray(message.content)) {
+      const finalText = message.content
+        .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('')
+      if (finalText.length > 0) parsed.finalText = finalText
+    }
+    if (message.usage && typeof message.usage === 'object') {
+      const usage = message.usage
+      parsed.usage = {
+        inputTokens: toCount(usage.input),
+        outputTokens: toCount(usage.output),
+        cacheReadTokens: toCount(usage.cacheRead),
+        cacheWriteTokens: toCount(usage.cacheWrite),
+        reasoningTokens: toCount(usage.reasoningTokens),
+      }
+      const totalCost = usage.cost?.total
+      if (typeof totalCost === 'number' && Number.isFinite(totalCost)) parsed.cost = totalCost
+      // Every assistant message is one model request, including tool steps.
+      parsed.usageDelta = true
+    }
+    return Object.keys(parsed).length > 0 ? parsed : null
+  }
+  if (event?.type === 'turn_end' && typeof event.message?.errorMessage === 'string' && event.message.errorMessage.length > 0) {
+    return { error: event.message.errorMessage }
+  }
   return null
 }
 
@@ -1715,6 +2142,41 @@ class CliAdapter {
     return { id: provider, name: this.config.providers[provider]?.displayName ?? provider }
   }
 
+  /**
+   * Load omp's native model catalog once per execution configuration. The
+   * cache lives on the adapter, so two mounted profiles cannot serve each
+   * other's limits, and a superseded load cannot overwrite a newer key.
+   */
+  async loadOmpModelInfo() {
+    const route = this.config.providers.omp
+    if (!route) return {}
+    const key = JSON.stringify([route.bin, route.binArgs, route.modelInfoArgs, this.config.cwd])
+    const cached = this.ompModelInfo
+    if (cached?.key === key && Date.now() - cached.at < OMP_CATALOG_TTL_MS) return cached.byModel
+    if (this.ompModelInfoPending?.key === key) return this.ompModelInfoPending.promise
+    const pending = {
+      key,
+      promise: undefined,
+    }
+    pending.promise = readOmpCatalog(route, this.config.cwd)
+      .then((byModel) => {
+        if (this.ompModelInfoPending === pending) this.ompModelInfo = { at: Date.now(), key, byModel }
+        return byModel
+      })
+      .catch(() => {
+        // Retry soon rather than pinning an empty catalog for the full TTL.
+        if (this.ompModelInfoPending === pending) {
+          this.ompModelInfo = { at: Date.now() - (OMP_CATALOG_TTL_MS - 15000), key, byModel: {} }
+        }
+        return {}
+      })
+      .finally(() => {
+        if (this.ompModelInfoPending === pending) this.ompModelInfoPending = undefined
+      })
+    this.ompModelInfoPending = pending
+    return pending.promise
+  }
+
   async loadOpencodeModelInfo() {
     const route = this.config.providers.opencode
     if (!route || route.modelInfoArgs === false) return
@@ -1826,6 +2288,17 @@ class CliAdapter {
   async listModels(provider) {
     const route = this.config.providers[provider]
     if (!route) return []
+    if (provider === 'omp') {
+      await this.loadOmpModelInfo()
+      const configured = modelEntries(route.models)
+      const catalog = this.ompModelInfo?.byModel ?? {}
+      const ids = Object.keys(catalog)
+      // A pinned list still wins; otherwise the CLI's own catalog is the
+      // picker, including its display names and exact limits.
+      if (configured.length === 0 && ids.length > 0) {
+        return ids.map((id) => ({ provider, id, name: catalog[id].name ?? id }))
+      }
+    }
     if (provider === 'opencode') {
       await this.loadOpencodeModelInfo()
       // The catalog API already carries the exact ids the picker offers; using
@@ -1885,6 +2358,21 @@ class CliAdapter {
     const configuredContext = configured?.contextWindow
     const configuredMax = configured?.maxOutputTokens
     const maxField = configuredMax === undefined ? {} : { maxOutputTokens: configuredMax }
+    if (provider === 'omp') {
+      const native = this.ompModelInfo?.byModel?.[model]
+      const nativeContext = native?.contextWindow > 0 ? native.contextWindow : undefined
+      return {
+        contextWindow: configuredContext ?? nativeContext ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        providerContextWindow: nativeContext,
+        maxOutputTokens: configuredMax ?? (native?.maxOutputTokens > 0 ? native.maxOutputTokens : undefined),
+        source:
+          configuredContext !== undefined
+            ? 'configured for this model'
+            : nativeContext ? 'omp model catalog'
+              : route?.contextWindow ? 'configured for this route'
+                : 'harness default: omp model catalog unavailable',
+      }
+    }
     if (provider === 'opencode') {
       const native = this.opencodeModelInfo?.byModel?.[model]
       const nativeContext = native?.contextWindow > 0 ? native.contextWindow : undefined
@@ -1969,9 +2457,11 @@ class CliAdapter {
     // second-long child processes behind the dashboard's first paint.
     const entries = await Promise.all(Object.entries(this.config.providers).map(async ([id, route]) => {
       const configured = modelEntries(route.models)
-      const signedIn = this.signIn
-        ? await this.signIn.status(id).then((status) => status.signedIn).catch(() => null)
-        : null
+      const signedIn = route.signedInFromCatalog
+        ? await this.loadOmpModelInfo().then(() => Object.keys(this.ompModelInfo?.byModel ?? {}).length > 0)
+        : this.signIn
+          ? await this.signIn.status(id).then((status) => status.signedIn).catch(() => null)
+          : null
       // No model filter is configured, so the route offers whatever the CLI
       // lists (listModels already falls back to the default model).
       const listedModels = configured.length > 0
@@ -2021,6 +2511,9 @@ class CliAdapter {
     this.listCache.clear()
     this.opencodeModelInfo = undefined
     this.opencodeModelInfoPending = undefined
+    this.ompModelInfo = undefined
+    this.ompModelInfoPending = undefined
+    ompSessionCache.clear()
   }
 
   async cliUsage(days = 0, { force = false } = {}) {
@@ -2035,6 +2528,7 @@ class CliAdapter {
       grok: null,
       opencode: null,
       codex: null,
+      omp: null,
       plans: {},
       windowDays,
       windowLabel: windowLabelFor(windowDays),
@@ -2042,6 +2536,7 @@ class CliAdapter {
     }
     let fullGrok = null
     let fullCodex = null
+    let fullOmp = null
     if (this.config.providers.grok) {
       try {
         fullGrok = readGrokCliUsage(this.config.grokUsageDir)
@@ -2084,6 +2579,26 @@ class CliAdapter {
         fullCodex.liveQuotaError = String(error.message).slice(0, 300)
       }
     }
+    if (this.config.providers.omp) {
+      try {
+        fullOmp = readOmpCliUsage(this.config.ompUsageDir)
+      } catch (error) {
+        fullOmp = {
+          ...blankCliUsage('omp session files', { cost: true, rateLimits: true, perStep: false }),
+          quotas: [],
+          note: String(error?.message ?? error),
+        }
+      }
+      // Quota windows are independent of recorded sessions, so report them
+      // even on a fresh install whose session directory is still empty.
+      try {
+        fullOmp.quotas = await readOmpQuotas(this.config.providers.omp, this.config.cwd)
+        fullOmp.quotasCheckedAt = Date.now()
+      } catch (error) {
+        fullOmp.quotas = []
+        fullOmp.quotaError = String(error?.message ?? error).slice(0, 300)
+      }
+    }
     if (this.config.providers.opencode) {
       try {
         value.opencode = await readOpencodeCliUsage(
@@ -2101,18 +2616,31 @@ class CliAdapter {
       }
     }
     try {
-      value.plans = await computePlans(this.config.plan, { grok: fullGrok, opencode: value.opencode }, this, now)
+      value.plans = await computePlans(
+        this.config.plan,
+        { grok: fullGrok, opencode: value.opencode, omp: fullOmp },
+        this,
+        now,
+      )
     } catch {
       value.plans = {}
     }
     const since = windowDays > 0 ? now - windowDays * 86400000 : 0
     value.grok = fullGrok ? windowGrokUsage(fullGrok, since, windowDays) : null
     value.codex = fullCodex ? windowCliUsage(fullCodex, since, 'codex', windowDays) : null
+    value.omp = fullOmp ? windowCliUsage(fullOmp, since, 'omp', windowDays) : null
     this.cliUsageCache.set(windowDays, { at: now, value })
     return value
   }
 
   async reasoningOptions(provider, model) {
+    if (provider === 'omp') {
+      await this.loadOmpModelInfo()
+      const levels = this.ompModelInfo?.byModel?.[model]?.thinking ?? []
+      return levels
+        .filter((id) => Object.hasOwn(EFFORT_NAMES, id))
+        .map((id) => ({ id, name: effortName(id), execution: { effort: id } }))
+    }
     if (provider === 'opencode') {
       await this.loadOpencodeModelInfo()
       const variants = this.opencodeModelInfo?.byModel[model]?.variants ?? []
@@ -2140,13 +2668,17 @@ class CliAdapter {
 
   async resolveModel(provider, model) {
     if (provider === 'opencode') await this.loadOpencodeModelInfo()
+    if (provider === 'omp') await this.loadOmpModelInfo()
     const route = this.config.providers[provider]
     const limits = this.limitsFor(provider, model)
     const efforts = (await this.reasoningOptions(provider, model)).map(({ id, name }) => ({ id, name }))
     return {
       provider,
       id: model,
-      name: modelEntries(route?.models).find((entry) => entry.id === model)?.name ?? model,
+      name:
+        modelEntries(route?.models).find((entry) => entry.id === model)?.name ??
+        (provider === 'omp' ? this.ompModelInfo?.byModel?.[model]?.name : undefined) ??
+        model,
       ...(efforts.length && { reasoning: { efforts } }),
       context: {
         contextWindow: limits.contextWindow ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
@@ -2231,7 +2763,9 @@ class CliAdapter {
     const removePromptDir = () => { if (promptDir) { try { rmSync(promptDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
     try {
       const taskMode = typeof options.taskPrompt === 'string'
-      const imageLimit = provider === 'opencode' ? 1 : 8
+      // omp's conservative unspecified-provider budget is five images; the
+      // other file-path routes already advertise eight.
+      const imageLimit = provider === 'opencode' ? 1 : provider === 'omp' ? 5 : 8
       const messages = options.messages ?? []
       const messageImages = messages.map((message) => Array.isArray(message?.content)
         ? message.content.filter((block) => block?.type === 'image')
@@ -2242,7 +2776,7 @@ class CliAdapter {
       // are attached when the route has room; they must not make every later
       // turn fail after the account has sent more than one image.
       if (currentImages.length > imageLimit) {
-        throw new Error('llm-cli: this route supports at most ' + (provider === 'opencode' ? 'one image' : '8 images') + ' in one message')
+        throw new Error('llm-cli: this route supports at most ' + (provider === 'opencode' ? 'one image' : `${imageLimit} images`) + ' in one message')
       }
       const blocks = messageImages.flat().slice(-imageLimit)
       const attachedImages = new Set(blocks)
@@ -2271,9 +2805,9 @@ class CliAdapter {
           })
         }
       }
-      // Codex's app-server and Grok's ACP receive the prompt on stdin, so a
-      // transcript file would only add an unused multi-megabyte write.
-      const promptFileUsed = !(
+      // Codex's app-server, Grok's ACP and omp's stdin transport receive the
+      // prompt on stdin, so a transcript file would only add an unused write.
+      const promptFileUsed = !route.promptStdin && !(
         (provider === 'codex' && route.appServer) ||
         (provider === 'grok' && images.length && route.imageTransport === 'acp')
       )
@@ -2291,9 +2825,11 @@ class CliAdapter {
       }
       child = spawnCommand(route, args, {
         cwd, windowsHide: true, env: process.env,
-        stdio: [acpPrompt || codexInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        stdio: [acpPrompt || codexInput || route.promptStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       })
       child.stdin?.on('error', () => {})
+      // omp reads a piped prompt until EOF; closing stdin starts the turn.
+      if (route.promptStdin && !acpPrompt && !codexInput) child.stdin?.end(prompt)
     } catch (error) {
       removePromptDir()
       this.recordFailure(provider, options.model, turnStartedAt, error.message)
@@ -2357,6 +2893,9 @@ class CliAdapter {
     const codexTextItems = new Set()
     let acpCompleted = false
     let acpStopReason
+    let cliStopReason
+    let finalTextFromMessage = ''
+    const parseLine = route.parseLine
 
     try {
       const closed = new Promise((resolve) => {
@@ -2433,15 +2972,20 @@ class CliAdapter {
               : { jsonrpc: '2.0', id: packet.id, error: { code: -32601, message: 'Client method not supported' } })
           }
         }
-        const parsed = codexInput ? codexParsed : route.parseLine ? route.parseLine(trimmed) : null
+        const parsed = codexInput ? codexParsed : parseLine ? parseLine(trimmed) : null
         if (firstResponseTimer && (parsed?.text || parsed?.reasoning || parsed?.usage || codexWorkStarted)) {
           clearTimeout(firstResponseTimer)
           firstResponseTimer = undefined
         }
+        if (parsed?.stopReason) cliStopReason = parsed.stopReason
+        if (typeof parsed?.finalText === 'string' && parsed.finalText.length > 0) finalTextFromMessage = parsed.finalText
         if (parsed?.error) {
           cliError = String(parsed.error).slice(0, 400)
           retryAt = Number.isSafeInteger(parsed.retryAfterMs) && parsed.retryAfterMs > 0
             && parsed.retryAfterMs <= 8.64e15 - Date.now() ? Date.now() + parsed.retryAfterMs : undefined
+        } else if (parsed?.recovered) {
+          cliError = ''
+          retryAt = undefined
         }
         if (parsed?.usage) {
           // A route that reports usage per agent step accumulates it. A route
@@ -2515,7 +3059,8 @@ class CliAdapter {
         throw new Error([message, retryAt ? `Retry after ${new Date(retryAt).toISOString()}.` : hint].filter(Boolean).join(' '))
       }
 
-      if (text.length === 0 && exit?.code === 0) {
+      if (text.length === 0 && finalTextFromMessage.length > 0 && exit?.code === 0) text = finalTextFromMessage
+      if (text.length === 0 && exit?.code === 0 && route.plainTextFallback !== false) {
         const answer = plainTextAnswer(stdout, stderr)
         if (answer.length > 0) text = answer
       }
@@ -2573,7 +3118,7 @@ class CliAdapter {
         costUsd: cost,
         ok: true,
       })
-      yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : acpStopReason === 'max_tokens' ? 'max-tokens' : 'stop' } }
+      yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : (cliStopReason ?? acpStopReason) === 'max_tokens' ? 'max-tokens' : 'stop' } }
     } finally {
       finishCleanup()
     }
@@ -2703,7 +3248,7 @@ function buildSubagentTool(subagents, routeNames) {
   return {
     name: 'cli_subagent',
     description:
-      'Delegate one self-contained task to a CLI agent on this host. The child runs in the current workspace with its own agent loop, model and tools, and does not see this conversation. Use it to isolate work on OpenCode, Grok or Codex and return only the final answer.',
+      'Delegate one self-contained task to a CLI agent on this host. The child runs in the current workspace with its own agent loop, model and tools, and does not see this conversation. Use it to isolate work on OpenCode, Grok, Codex or OMP and return only the final answer.',
     parameters: {
       type: 'object',
       properties: {
@@ -2783,6 +3328,25 @@ const LOGIN = {
     signedIn: (out) => /logged in|signed in|authenticated/i.test(out) && !/not logged in|not signed in|no credentials/i.test(out),
     note: 'Signs in with your ChatGPT account using a device code (uses your Codex subscription).',
   },
+  omp: {
+    // omp aggregates many providers; openai-codex is the default sign-in here.
+    // A profile can override loginArgs to use `anthropic`, `xai-oauth`, etc.
+    loginArgs: ['login', 'openai-codex-device'],
+    statusArgs: ['models', '--json'],
+    // omp can write config/extension warnings to stderr after printing the
+    // catalog; the JSON probe must read stdout alone.
+    signedInStdout: true,
+    signedIn: (out) => {
+      try {
+        const start = out.indexOf('{')
+        const payload = JSON.parse(start >= 0 ? out.slice(start) : out)
+        return Array.isArray(payload?.models) && payload.models.length > 0
+      } catch {
+        return false
+      }
+    },
+    note: 'Opens browser sign-in for omp’s openai-codex provider. Set providers.omp.loginArgs to choose another provider.',
+  },
 }
 
 /** Pull the page and short code out of a CLI device-code prompt. */
@@ -2824,8 +3388,9 @@ class CliSetupManager {
 
   target(provider) {
     const root = join(this.config.cliInstallDir, provider)
-    return provider === 'grok' ? join(root, process.platform === 'win32' ? 'grok.exe' : 'grok')
-      : join(root, 'node_modules', '.bin', provider + (process.platform === 'win32' ? '.cmd' : ''))
+    const windows = process.platform === 'win32'
+    if (provider === 'grok' || provider === 'omp') return join(root, provider + (windows ? '.exe' : ''))
+    return join(root, 'node_modules', '.bin', provider + (windows ? '.cmd' : ''))
   }
 
   adopt(provider, file, prefix) {
@@ -2863,19 +3428,25 @@ class CliSetupManager {
     let command = route.installCommand
     let scriptDir
     try {
-      if (!command && provider !== 'grok') {
+      if (!command && provider !== 'grok' && provider !== 'omp') {
         const npm = executablePath('npm') ?? join(dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm')
         command = { bin: npm, args: ['install', '--prefix', root, '--no-audit', '--no-fund', '--package-lock=false', provider === 'codex' ? '@openai/codex' : '@opencode/cli'], binPath: this.target(provider) }
       } else if (!command) {
         const windows = process.platform === 'win32'
-        const response = await fetch(`https://x.ai/cli/install.${windows ? 'ps1' : 'sh'}`, { signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(30000)]) })
-        if (!response.ok) throw new Error(`llm-cli: Grok installer download failed (HTTP ${response.status})`)
+        const url = provider === 'omp'
+          ? `https://omp.sh/${windows ? 'install.ps1' : 'install'}`
+          : `https://x.ai/cli/install.${windows ? 'ps1' : 'sh'}`
+        const response = await fetch(url, { signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(30000)]) })
+        if (!response.ok) throw new Error(`llm-cli: ${provider} installer download failed (HTTP ${response.status})`)
         const script = await response.text()
-        if (!script.length || script.length > 1024 * 1024) throw new Error('llm-cli: invalid Grok installer download')
+        if (!script.length || script.length > 1024 * 1024) throw new Error(`llm-cli: invalid ${provider} installer download`)
         scriptDir = mkdtempSync(join(tmpdir(), 'dsh-cli-install-'))
         const file = join(scriptDir, windows ? 'install.ps1' : 'install.sh')
         writeFileSync(file, script, { mode: 0o600 })
-        command = { bin: windows ? 'powershell.exe' : 'bash', args: windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file] : [file], env: { ...process.env, GROK_BIN_DIR: root }, binPath: this.target(provider) }
+        const installEnv = provider === 'omp'
+          ? { ...process.env, PI_INSTALL_DIR: root }
+          : { ...process.env, GROK_BIN_DIR: root }
+        command = { bin: windows ? 'powershell.exe' : 'bash', args: windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file] : [file], env: installEnv, binPath: this.target(provider) }
       }
       if (typeof command.bin !== 'string' || !Array.isArray(command.args) || !command.args.every(arg => typeof arg === 'string') || typeof command.binPath !== 'string') throw new Error('llm-cli: invalid installCommand configuration')
       const executable = executablePath(command.bin) ?? command.bin
@@ -2918,13 +3489,14 @@ class SignInManager {
       loginArgs: route.loginArgs ?? login.loginArgs,
       statusArgs: route.statusArgs ?? login.statusArgs,
       signedIn: route.signedIn ?? login.signedIn,
+      signedInStdout: route.signedInStdout ?? login.signedInStdout === true,
       note: route.signInNote ?? login.note,
     }
   }
 
   /** Ask the CLI itself whether it is already signed in. */
   async status(provider) {
-    const { route, signedIn, statusArgs } = this.routeFor(provider)
+    const { route, signedIn, statusArgs, signedInStdout } = this.routeFor(provider)
     if (this.setup && !this.setup.status(provider).installed) return { signedIn: false, text: 'CLI not installed' }
     const { code, stdout, stderr } = await runCapture(route, statusArgs, {
       cwd: this.config.cwd,
@@ -2933,7 +3505,7 @@ class SignInManager {
     const text = `${stdout}\n${stderr}`
     // A status probe must both succeed and identify an authenticated account.
     // OpenCode's negative-text predicate alone also accepts empty/error output.
-    return { signedIn: code === 0 && signedIn(text), text: text.trim(), error: this.failures.get(provider) ?? '' }
+    return { signedIn: code === 0 && signedIn(signedInStdout ? stdout : text), text: text.trim(), error: this.failures.get(provider) ?? '' }
   }
 
   /**
@@ -3750,7 +4322,7 @@ async function describeRoutes(adapter, ledger, days = 0, { force = false } = {})
   if (force) adapter.invalidateCaches()
   const summary = ledger.summary()
   const routes = await adapter.routeFacts()
-  let cliUsage = { grok: null, opencode: null, plans: {}, windowDays: 0 }
+  let cliUsage = { grok: null, opencode: null, codex: null, omp: null, plans: {}, windowDays: 0 }
   try {
     cliUsage = await adapter.cliUsage(days)
   } catch {
@@ -3766,7 +4338,7 @@ async function describeRoutes(adapter, ledger, days = 0, { force = false } = {})
     windowLabel: cliUsage.windowLabel ?? '',
     routes,
     limitsNotice:
-      'A CLI-backed route reports only what its CLI publishes. The Grok CLI persists per-session token and cost accounting locally (read here for its own totals) and caches per-model context limits, but it exposes no subscription quota, no remaining-request count and no reset time, so any "plan" gauge is your own configured budget. The OpenCode CLI publishes usage through `opencode stats` and model limits through `opencode api GET /api/model`; unavailable model limits use the labelled harness default. Token counts and cost under "this harness" are measured from this harness\u2019s own turns.',
+      'A CLI-backed route reports only what its CLI publishes. The Grok CLI persists per-session token and cost accounting locally (read here for its own totals) and caches per-model context limits, but it exposes no subscription quota, no remaining-request count and no reset time, so any "plan" gauge is your own configured budget. The OpenCode CLI publishes usage through `opencode stats` and model limits through `opencode api GET /api/model`; unavailable model limits use the labelled harness default. The omp CLI publishes its chat catalog, per-request session accounting and provider usage windows, which are shown as reported quotas. Token counts and cost under "this harness" are measured from this harness\u2019s own turns.',
   }
 }
 
@@ -3889,6 +4461,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
   const grokCli = cliUsage?.grok
   const opencodeCli = cliUsage?.opencode
   const codexCli = cliUsage?.codex
+  const ompCli = cliUsage?.omp
   const cliCards = []
   // A CLI that could not answer, or that never reports a figure, gets a dash.
   // Printing 0 claims a measurement the CLI never made.
@@ -3915,6 +4488,18 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
         `<div class="card"><div class="k">Codex cost</div><div class="v">${dash}</div><div class="k">${escapeHtml(
           codexCli.capabilities?.costReason ?? 'the Codex CLI reports no cost',
         )}</div></div>`,
+    )
+  }
+  if (ompCli?.available !== undefined) {
+    cliCards.push(
+      `<div class="card"><div class="k">OMP CLI tokens</div><div class="v">${ompCli.available ? compact(ompCli.totalTokens) : dash}</div><div class="k">${
+        ompCli.available
+          ? `${ompCli.sessionCount} sessions \u00b7 ${compact(ompCli.inputTokens)} in / ${compact(ompCli.outputTokens)} out`
+          : escapeHtml(ompCli.note ?? 'unavailable')
+      }</div></div>` +
+        `<div class="card"><div class="k">OMP CLI cost</div><div class="v">${ompCli.available ? `$${(ompCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
+          ompCli.available ? 'from omp session usage' : escapeHtml(ompCli.capabilities?.costReason ?? ompCli.note ?? 'unavailable')
+        }</div></div>`,
     )
   }
   if (opencodeCli?.available !== undefined) {
@@ -3959,6 +4544,26 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
       `<div class="card"><div class="k">OpenCode plan (${plans.opencode.metric})</div><div class="v">${used} / ${budget}</div>${gaugeHtml(plans.opencode.percent, `${(plans.opencode.percent * 100).toFixed(1)}% used \u00b7 last ${plans.opencode.periodDays}d`)}</div>`,
     )
   }
+  if (plans?.omp) {
+    const tokenPlan = plans.omp.metric === 'tokens'
+    const used = tokenPlan ? compact(plans.omp.usedTokens) : `$${plans.omp.usedUsd.toFixed(2)}`
+    const budget = tokenPlan ? compact(plans.omp.budgetTokens) : `$${plans.omp.budgetUsd.toFixed(2)}`
+    planCards.push(
+      `<div class="card"><div class="k">OMP plan (${plans.omp.metric})</div><div class="v">${used} / ${budget}</div>${gaugeHtml(plans.omp.percent, `${(plans.omp.percent * 100).toFixed(1)}% used \u00b7 resets day ${plans.omp.resetDay}`)}</div>`,
+    )
+  }
+  for (const report of ompCli?.quotas ?? []) {
+    for (const limit of report.limits ?? []) {
+      const known = Number.isFinite(limit.usedPercent)
+      planCards.push(
+        `<div class="card"><div class="k">${escapeHtml(report.provider)} \u00b7 ${escapeHtml(limit.label)} (reported by omp)</div><div class="v">${known ? `${Math.round(limit.usedPercent)}% used` : 'Usage not reported'}</div>${
+          known
+            ? gaugeHtml(limit.usedPercent / 100, `resets ${stamp(limit.resetsAt)}${report.plan ? ` \u00b7 ${escapeHtml(report.plan)}` : ''} \u00b7 account ${escapeHtml(report.account)}`)
+            : `<div class="k">The provider reported no usage percentage. ${escapeHtml(report.plan ? `${report.plan} \u00b7 ` : '')}account ${escapeHtml(report.account)}</div>`
+        }</div>`,
+      )
+    }
+  }
   const grokDaily = (grokCli?.daily ?? []).slice(-30)
   const grokChart = grokDaily.length
     ? `<h2>Grok daily tokens (CLI)</h2><div class="chart">${barChartSvg(
@@ -3978,6 +4583,13 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
     ? `<h2>Codex daily tokens (CLI)</h2><div class="chart">${barChartSvg(
         codexDaily.map((day) => ({ label: day.date, short: day.date.slice(5), value: day.totalTokens })),
         { format: compact },
+      )}</div>`
+    : ''
+  const ompDaily = (ompCli?.daily ?? []).slice(-30)
+  const ompChart = ompDaily.length
+    ? `<h2>OMP daily tokens (CLI)</h2><div class="chart">${barChartSvg(
+        ompDaily.map((day) => ({ label: day.date, short: day.date.slice(5), value: day.totalTokens })),
+        { color: '#c7a0ff', format: compact },
       )}</div>`
     : ''
   const grokModelRows = (grokCli?.models ?? [])
@@ -4019,6 +4631,19 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
       ]),
     )
     .join('')
+  const ompModelRows = (ompCli?.models ?? [])
+    .map((model) =>
+      row([
+        escapeHtml(model.id),
+        model.turns || '',
+        compact(model.inputTokens),
+        compact(model.outputTokens),
+        compact(model.cacheReadTokens),
+        compact(model.totalTokens),
+        `$${(model.costUsd ?? 0).toFixed(4)}`,
+      ]),
+    )
+    .join('')
   // The unit column is "Steps" only for OpenCode; Grok and Codex count turns.
   const cliModelTable = (heading, rowsHtml, emptyNote, unit = 'Steps') =>
     `<h2>${heading}</h2><div class="wrap"><table><thead><tr><th>Model</th><th>${unit}</th><th>In</th><th>Out</th><th>Cache read</th><th>Total</th><th>Cost</th></tr></thead><tbody>${rowsHtml || `<tr><td colspan="7">${emptyNote}</td></tr>`}</tbody></table></div>`
@@ -4026,12 +4651,14 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
     (cliCards.length || planCards.length) > 0
       ? `<h2>CLI-recorded usage</h2><div class="cards">${cliCards.join('')}</div>${
           planCards.length ? `<h2>Usage plans and subscription limits</h2><div class="cards">${planCards.join('')}</div>` : ''
-        }${grokChart}${codexChart}${opencodeChart}${
-          grokModelRows || opencodeModelRows || codexModelRows
+        }${grokChart}${codexChart}${ompChart}${opencodeChart}${
+          grokModelRows || opencodeModelRows || codexModelRows || ompModelRows
             ? `<div class="cli-models">${
                 grokModelRows ? cliModelTable('Grok usage by model', grokModelRows, 'No grok model usage recorded.', 'Turns') : ''
               }${
                 codexModelRows ? cliModelTable('Codex usage by model', codexModelRows, 'No codex model usage recorded.', 'Turns') : ''
+              }${
+                ompModelRows ? cliModelTable('OMP usage by model', ompModelRows, 'No OMP model usage recorded.', 'Turns') : ''
               }${
                 opencodeModelRows
                   ? cliModelTable('OpenCode usage by model', opencodeModelRows, 'No OpenCode model usage recorded.')
@@ -4145,7 +4772,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
 <div id="du-root" class="dsh-dashboard"></div>
 <details class="du-static-management" open><summary>Host management &amp; retained records</summary>
 <h1>CLI provider usage</h1>
-<div class="sub">OpenCode, Grok and Codex CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? 'refreshes every 20s and keeps your place' : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
+<div class="sub">OpenCode, Grok, Codex and OMP CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? 'refreshes every 20s and keeps your place' : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
 <p class="note">The date filter applies only to CLI-recorded usage.</p>
 <h2>This Harness · All time</h2>
 <div class="cards">
@@ -4375,6 +5002,10 @@ function normalizeConfig(raw) {
       typeof config.codexUsageDir === 'string' && config.codexUsageDir.length > 0
         ? config.codexUsageDir
         : profilePath('.codex', 'sessions'),
+    ompUsageDir:
+      typeof config.ompUsageDir === 'string' && config.ompUsageDir.length > 0
+        ? config.ompUsageDir
+        : profilePath('.omp', 'agent', 'sessions'),
     // Empty means remote reads are refused; loopback never needs it.
     dashboardToken: typeof config.dashboardToken === 'string' ? config.dashboardToken.trim() : '',
     signInTtlMs:
@@ -4706,6 +5337,7 @@ export {
   readGrokCliUsage,
   readGrokModelLimits,
   readCodexCliUsage,
+  readOmpCliUsage,
   resolveWindowsShim,
   updateCommand,
   UpdateManager,

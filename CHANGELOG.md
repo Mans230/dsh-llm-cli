@@ -8,6 +8,13 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Added
 
+- Add the `omp` CLI as a fourth model route. It reads omp's published chat
+  catalog for selectors, context/output limits and thinking levels, streams
+  print-mode JSON, accepts up to five image attachments, uses its stdin prompt
+  path for long transcripts, and shows omp's session accounting and reported
+  provider quota windows in the dashboard. Sign-in drives
+  `omp login openai-codex-device`; a profile can override `loginArgs` for
+  another upstream provider.
 - Register every enabled CLI route as a Harness subagent provider and add the
   `cli_subagent` delegation tool. A delegated child runs the CLI in the parent
   workspace with a fresh session and returns only its final answer; a host

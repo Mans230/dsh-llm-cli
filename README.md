@@ -1,6 +1,6 @@
 # dsh-llm-cli
 
-**Use OpenCode, Grok Build, and OpenAI Codex as model routes in DeepSeek Harness.**
+**Use OpenCode, Grok Build, OpenAI Codex, and omp as model routes in DeepSeek Harness.**
 The plugin runs each CLI on the Harness host, streams replies into your session,
 and adds a dashboard for token usage, reported costs, and available quotas.
 
@@ -37,9 +37,9 @@ Harness, so if Harness runs in a VM, set up the CLIs there.
    }
    ```
 
-3. Restart the Harness profile. Pick an OpenCode, Grok, or Codex model in the
-   model picker. Open **Settings → LLM usage** to see the dashboard, or find the
-   same panel under **Plugins → Grok + Codex + OpenCode (CLI)**.
+3. Restart the Harness profile. Pick an OpenCode, Grok, Codex, or OMP model in
+   the model picker. Open **Settings → LLM usage** to see the dashboard, or find
+   the same panel under **Plugins → Grok + Codex + OpenCode + OMP (CLI)**.
 
 By default, the first turn or sign-in request can install a missing default
 CLI. For explicit setup, open **Host management** from a browser on the Harness
@@ -59,6 +59,7 @@ standalone dashboard; the bundle manifest is required for the embedded panel.
 | `opencode` | OpenCode CLI | Runs `opencode run` with JSON output. Free OpenCode models can run without an account; other models use their configured credentials. |
 | `grok` | Grok Build CLI | Uses streaming JSON for text turns and ACP for image input. Sign in with `grok login --device-auth`. |
 | `codex` | OpenAI Codex CLI | Uses `codex app-server` over stdio by default. Sign in with `codex login --device-auth`. |
+| `omp` | omp CLI | Runs `omp -p --mode json` with the prompt on stdin. The picker reads omp's published chat catalog, so model IDs are omp selectors such as `openai-codex/gpt-6.1-sol`. Sign in with `omp login openai-codex-device`, or override `providers.omp.loginArgs` for another upstream provider. |
 
 The selected CLI handles authentication, inference, and its own agent loop.
 Harness supplies the session workspace and, by default, its system and developer
@@ -74,9 +75,9 @@ doesn't forward MCP connections directly.
   context from the effective Harness context. Explicit per-model configuration
   takes precedence over discovered limits.
 - **Image input:** With a vision-capable model, attach PNG, JPEG, WebP, or GIF
-  files up to 20 MiB each. OpenCode accepts one image per request; Grok and Codex
-  accept up to eight. The plugin removes its temporary attachment files after the
-  turn.
+  files up to 20 MiB each. OpenCode accepts one image per request; OMP accepts
+  five; Grok and Codex accept up to eight. The plugin removes its temporary
+  attachment files after the turn.
 - **Codex sandbox:** Defaults to `read-only`. A profile may request
   `workspace-write`; Codex's host policy still applies.
 
@@ -88,9 +89,9 @@ binary in the parent session's workspace with a fresh CLI session. It receives
 only the task text — not this conversation, Harness tools, or the parent's
 model — and returns its final answer.
 
-The plugin registers `opencode` and `grok`. Codex delegates through the host's
-`codex` provider (loaded by the Harness base bundle, which owns that name) and
-does not start its own. An existing provider with either name wins.
+The plugin registers `opencode`, `grok`, and `omp`. Codex delegates through the
+host's `codex` provider (loaded by the Harness base bundle, which owns that name)
+and does not start its own. An existing provider with the same name wins.
 
 Set `subagents: false` to register neither the providers nor the tool. The
 optional `providers.<id>.subagentModel` key chooses the model a delegated child
@@ -122,6 +123,7 @@ don't add them together.
 | OpenCode | Cached `opencode stats --json --all --models --cost` | Reports model totals and daily activity. Short ranges use whole-day data and label that scope. Exact hourly or per-model token history isn't available. |
 | Grok | Session `usage.json` files under `~/.grok/sessions` | Reports tokens and cost by session and model. Date attribution follows session activity. A weekly premium gauge uses a configured value or an available local snapshot. |
 | Codex | `token_count` events under `~/.codex/sessions` | Attributes token deltas to the model active at each event. Rollouts missing timestamps are labeled as session approximations. Quota is read from the signed-in CLI, with recorded snapshots as a fallback. Cost isn't reported. |
+| OMP | Session JSONL files under `~/.omp/agent/sessions` plus `omp usage --json` | Attributes each assistant request to its model and exact timestamp, including subagent transcripts. Provider quota windows are reported per account. Harness turns use `--no-session`, so they stay in the plugin ledger instead of polluting omp's session picker. |
 
 A dash means the source didn't report a value. Optional budgets are
 operator-defined targets. Codex's reported 5-hour and weekly quota windows
@@ -147,13 +149,16 @@ Use `false` to disable it or `models` to pin the picker to a known list.
       grok: false
       codex:
         sandbox: read-only
+      omp:
+        models:
+          - openai-codex/gpt-6.1-sol
     plan:
       opencode:
         monthlyBudgetTokens: 100000000
         resetDay: 1
 ```
 
-Substitute an OpenCode model ID from your own CLI catalog if the example isn't
+Substitute model IDs from your own CLI catalogs if these examples aren't
 available to you.
 
 | Setting | What it controls |
@@ -164,7 +169,8 @@ available to you.
 | `providers.opencode.{contextWindowCap,preserveFreeContext}` | OpenCode's default cap is 500,000 tokens. Published smaller limits are retained, and qualifying `*-free` models with at least one million tokens keep their native context by default. |
 | `timeoutMs`, `autoInstall`, `cliInstallDir`, `installTimeoutMs` | Per-turn timeout and CLI installer settings. Managed binaries default to `~/.dsh/clis`. |
 | `includeSystemPrompt`, `toolBridge` | Set either to `false` to stop forwarding instructions or disable the JSON tool relay, respectively. |
-| `usageFile`, `grokUsageDir`, `codexUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`. |
+| `usageFile`, `grokUsageDir`, `codexUsageDir`, `ompUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`; `ompUsageDir` defaults to `~/.omp/agent/sessions`. |
+| `providers.omp.{loginArgs,statusArgs,quotaArgs,modelInfoArgs}` | omp's sign-in provider, status probe, `omp usage --json` caller, and catalog command. The defaults use `openai-codex-device`, `models --json`, `usage --json`, and `models --json`. |
 | `codexModelsCache`, `providers.codex.appServer`, `providers.codex.liveQuota` | Override the Codex model catalog path, use legacy `exec --json`, or disable live quota reads. |
 | `plan.<route>` | Optional budget gauges using `monthlyBudgetUsd`, `monthlyBudgetTokens`, and `resetDay` (1–28). `plan.grok.weeklyPremium` can supply a manual quota snapshot. |
 | `dashboardToken` | Legacy dashboard access when the host doesn't provide owner-session authentication. Use a token of at least 16 characters. |

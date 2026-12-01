@@ -63,6 +63,7 @@ apply(
     plan: { grok: { weeklyPremium: { usedPercent: 1, resetAt: '2026-10-23T15:13:00Z' } } },
     grokUsageDir: join(root, 'empty-grok'),
     providers: {
+      omp: false,
       grok: { bin: process.execPath, models: ['grok-4.7'], statusArgs: ['-e', 'process.exit(0)'] },
       codex: { bin: process.execPath, models: ['gpt-6.1-sol'], statusArgs: ['-e', 'process.exit(0)'] },
       opencode: {

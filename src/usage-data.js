@@ -3,7 +3,7 @@ export const WINDOWS = [
   { label: '24h', value: 1 }, { label: '7d', value: 7 },
   { label: '30d', value: 30 }, { label: '90d', value: 90 }, { label: 'All time', value: 0 },
 ]
-export const CLI_NAMES = { codex: 'Codex', opencode: 'OpenCode', grok: 'Grok' }
+export const CLI_NAMES = { codex: 'Codex', opencode: 'OpenCode', grok: 'Grok', omp: 'OMP' }
 export const FIELDS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'reasoningTokens', 'totalTokens', 'costUsd', 'turns', 'steps']
 export const number = value => Number.isFinite(Number(value)) ? Number(value) : 0
 export const compact = value => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 }).format(number(value))
