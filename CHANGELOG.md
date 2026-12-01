@@ -13,6 +13,14 @@ All notable changes to this plugin are documented here. The format follows
   workspace with a fresh session and returns only its final answer; a host
   provider with the same name takes precedence, and `subagents: false` opts out.
 
+### Changed
+
+- Send the CLI a delimited chat transcript and explicit next-message rules,
+  including a separate opening-turn instruction, instead of a flat role log.
+- Turn empty-turn, timeout, failed-start and sign-in fallbacks into actionable
+  chat replies; empty turns now keep the CLI's own report and every route shares
+  the same retry advice.
+
 ## [0.7.2]
 
 ### Fixed

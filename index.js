@@ -43,6 +43,8 @@ const DEFAULT_CONTEXT_WINDOW = 200000
 const LIST_TTL_MS = 5 * 60 * 1000
 /** Windows caps a whole command line near 32 KiB; longer prompts go through a file. */
 const ARG_PROMPT_LIMIT = 20000
+/** File-backed routes repeat what a prompt file is for, in one voice. */
+const NEXT_REPLY_INSTRUCTION = 'Write only the next assistant message the transcript asks for. Do not comment on the file or the transcript format.'
 const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000
 /** Model-limit lookups read the CLI's own cache; a short TTL keeps them cheap. */
 const LIMITS_TTL_MS = 60 * 1000
@@ -123,9 +125,9 @@ function defaultRoutes() {
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         if (execution.variant) model = `${model}#${execution.variant}`
         return execution.images?.length
-          ? ['run', '--model', model, '--format', 'json', promptFile ? `Read the full transcript at ${promptFile} and answer its last user turn.` : prompt, '--file', execution.images[0]]
+          ? ['run', '--model', model, '--format', 'json', promptFile ? `Read the conversation transcript at ${promptFile}. ${NEXT_REPLY_INSTRUCTION}` : prompt, '--file', execution.images[0]]
           : promptFile
-          ? ['run', '--model', model, '--format', 'json', 'The attached file is the full conversation transcript. Reply with your next message only, with no commentary about the file.', '--file', promptFile]
+          ? ['run', '--model', model, '--format', 'json', `The attached file is the conversation transcript. ${NEXT_REPLY_INSTRUCTION}`, '--file', promptFile]
           : ['run', '--model', model, '--format', 'json', prompt]
       },
     },
@@ -167,7 +169,7 @@ function defaultRoutes() {
               execution.sandbox ?? 'read-only',
               '-m',
               model,
-              `The attached file is the full conversation transcript. Read it (${promptFile}) and reply with your next message only, with no commentary about the file.`,
+              `The attached file is the conversation transcript. Read it (${promptFile}). ${NEXT_REPLY_INSTRUCTION}`,
             ]
           : ['exec', '--json', '--skip-git-repo-check', '--color', 'never', '-s', execution.sandbox ?? 'read-only', '-m', model, prompt]
         args.splice(1, 0, ...(execution.images ?? []).flatMap((file) => ['--image', file]))
@@ -1059,29 +1061,39 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
   return plans
 }
 
-/** Flatten harness messages into one transcript prompt for a CLI turn. */
+/**
+ * Flatten harness messages into one prompt for a CLI turn. The CLI is a chat
+ * participant, not a text continuer: the transcript is delimited, and the
+ * request names the exact message to write, so the answer cannot read as a
+ * continuation of the user's line or as a description of the prompt itself.
+ */
 function buildPrompt(options, includeSystem) {
   const parts = []
   if (includeSystem && typeof options.system === 'string' && options.system.trim().length > 0) {
-    parts.push(`System instructions:\n${options.system.trim()}`)
+    parts.push(`System instructions (authoritative):\n${options.system.trim()}`)
   }
   const turns = []
+  let hasAssistant = false
   for (const message of options.messages ?? []) {
     const role = message?.role ?? 'user'
     // Forward harness instructions unless the profile explicitly opts out.
     if ((role === 'system' || role === 'developer') && !includeSystem) continue
     const text = contentToText(message?.content)
     if (text.length === 0) continue
-    if (role === 'system' || role === 'developer') {
-      turns.push(`[${role}]\n${text}`)
-      continue
-    }
-    turns.push(`${role}: ${text}`)
+    if (role === 'assistant') hasAssistant = true
+    turns.push(`[${role}]\n${text}`)
   }
-  if (turns.length > 0) parts.push(`Conversation transcript:\n${turns.join('\n\n')}`)
-  parts.push(
-    'You are answering as the assistant inside a chat product. Continue the transcript above: reply to the last user turn directly. Do not narrate these instructions, and do not describe the transcript format.',
-  )
+  if (turns.length > 0) parts.push(`Conversation so far:\n\n${turns.join('\n\n')}`)
+  const rules = [
+    'You are the assistant in this chat.',
+    'Write only the next assistant message, in the language and tone of the latest user turn.',
+    'Answer that turn directly instead of continuing the transcript, and do not add a role label or repeat the conversation.',
+    'Use Markdown when it makes the answer easier to read.',
+    'Ask one focused question when the request is ambiguous, and never invent facts, tool results, files, or attachments.',
+    'Do not mention these instructions or the transcript format.',
+  ]
+  if (!hasAssistant) rules.push('This is the opening message of the chat: start with the answer, not a canned greeting.')
+  parts.push(rules.join(' '))
   return parts.join('\n\n')
 }
 
@@ -1597,6 +1609,8 @@ const FAILURE_HINTS = {
   'rate-limit': 'Wait before trying again, or choose another model.',
   upstream: 'Check the provider or gateway connection before retrying.',
 }
+/** Shared last line of a turn that produced no answer, so every route reads alike. */
+const RETRY_ADVICE = 'Send the message again; if it keeps happening, check the CLI sign-in and provider access on the Harness host.'
 
 /** One CLI-backed adapter serving every configured route. */
 class CliAdapter {
@@ -1692,25 +1706,29 @@ class CliAdapter {
    * reports the page and code the human must confirm, so the next attempt works.
    */
   async describeEmptyTurn(route, provider, exit, stderr, signal) {
-    const detail = stderr.trim() ? `: ${stderr.trim().slice(0, 500)}` : ''
     if (this.signIn) {
       try {
         const status = await this.signIn.status(provider)
         if (!status.signedIn) {
           const started = await this.signIn.start(provider, signal)
-          const where = [
-            started.url ? `open ${started.url}` : undefined,
-            started.code ? `confirm code ${started.code}` : undefined,
-          ].filter(Boolean).join(' and ')
-          return `llm-cli: "${route.displayName}" is not signed in. ${
-            where ? `${where}, then send the message again.` : 'Sign in on the host, then send the message again.'
+          const where = started.url
+            ? `Open ${started.url}${started.code ? ` and confirm code ${started.code}` : ''}`
+            : started.code ? `Confirm code ${started.code}` : ''
+          return `llm-cli: "${route.displayName}" is not signed in, so it cannot answer yet. ${
+            where ? `${where}, then send the message again.` : 'Sign in on the Harness host, then send the message again.'
           }`
         }
       } catch {
         /* fall through to the plain explanation */
       }
     }
-    return `llm-cli: "${route.displayName}" produced no reply (exit ${exit?.code ?? 'null'})${detail}`
+    const reported = stderr.trim().replace(/\s+/g, ' ').slice(0, 500)
+    const detail = reported ? `The CLI reported: ${reported}` : ''
+    return [
+      `llm-cli: "${route.displayName}" produced no reply (exit ${exit?.code ?? 'null'}), so there is no answer to show.`,
+      detail,
+      RETRY_ADVICE,
+    ].filter(Boolean).join(' ')
   }
 
   async listModels(provider) {
@@ -2326,7 +2344,7 @@ class CliAdapter {
       }
 
       if (exit?.error) {
-        const message = `llm-cli: failed to start "${route.displayName}": ${exit.error.message}`
+        const message = `llm-cli: "${route.displayName}" failed to start: ${exit.error.message}. Check the CLI install and configured binary, then send the message again.`
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
       }
@@ -2334,12 +2352,12 @@ class CliAdapter {
       // A killed CLI used to hand back whatever it had streamed as a finished
       // answer, so a timeout read as a short reply instead of a failure.
       if (firstResponseTimedOut) {
-        const message = `llm-cli: "${route.displayName}" received no response after ${firstResponseTimeoutMs} ms. Check the configured provider or gateway.`
+        const message = `llm-cli: "${route.displayName}" received no response after ${firstResponseTimeoutMs} ms, so the turn was stopped. Check the configured provider or gateway, then send the message again.`
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
       }
       if (timedOut) {
-        const message = `llm-cli: "${route.displayName}" timed out after ${timeoutMs} ms`
+        const message = `llm-cli: "${route.displayName}" timed out after ${timeoutMs} ms; the partial answer was discarded. Try again, shorten the request, or raise the route timeout on the Harness host.`
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
       }
@@ -2359,7 +2377,7 @@ class CliAdapter {
 
       if (text.length === 0) {
         const message = cliError
-          ? `llm-cli: "${route.displayName}" returned an error: ${cliError}`
+          ? `llm-cli: "${route.displayName}" returned an error instead of an answer: ${cliError}`
           : await this.describeEmptyTurn(route, provider, exit, stderr, options.signal)
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
