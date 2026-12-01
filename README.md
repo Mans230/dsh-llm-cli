@@ -80,6 +80,22 @@ doesn't forward MCP connections directly.
 - **Codex sandbox:** Defaults to `read-only`. A profile may request
   `workspace-write`; Codex's host policy still applies.
 
+### Subagents
+
+Each enabled route also registers a Harness subagent provider under its route
+name and adds one `cli_subagent` delegation tool. The child runs the same CLI
+binary in the parent session's workspace with a fresh CLI session. It receives
+only the task text — not this conversation, Harness tools, or the parent's
+model — and returns its final answer.
+
+The plugin registers `opencode` and `grok`. Codex delegates through the host's
+`codex` provider (loaded by the Harness base bundle, which owns that name) and
+does not start its own. An existing provider with either name wins.
+
+Set `subagents: false` to register neither the providers nor the tool. The
+optional `providers.<id>.subagentModel` key chooses the model a delegated child
+uses; otherwise the route's `defaultModel` is used.
+
 ## Usage dashboard
 
 Open **LLM usage** inside Harness or visit `/llm-cli/usage` on the same server
@@ -123,6 +139,7 @@ Use `false` to disable it or `models` to pin the picker to a known list.
   config:
     autoInstall: true
     timeoutMs: 180000
+    subagents: true
     providers:
       opencode:
         models:

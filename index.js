@@ -2027,6 +2027,7 @@ class CliAdapter {
   }
 
   async resolveTurnCwd(options) {
+    if (typeof options.taskCwd === 'string' && options.taskCwd.length > 0) return options.taskCwd
     if (typeof this.config.resolveCwd === 'function') return this.config.resolveCwd(options)
     if (options.sessionId) {
       const session = (this.sessions ?? this.ctx.sessions)?.get(options.sessionId)
@@ -2101,7 +2102,8 @@ class CliAdapter {
     let codexInput
     const removePromptDir = () => { if (promptDir) { try { rmSync(promptDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
     try {
-      const prompt = buildPrompt(options, this.config.includeSystemPrompt === true) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
+      const taskMode = typeof options.taskPrompt === 'string'
+      const prompt = (taskMode ? options.taskPrompt : buildPrompt(options, this.config.includeSystemPrompt === true)) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
       const blocks = (options.messages ?? []).flatMap((message) => Array.isArray(message.content) ? message.content.filter((block) => block?.type === 'image') : [])
       if (blocks.length > 8 || (provider === 'opencode' && blocks.length > 1)) throw new Error('llm-cli: this route supports at most ' + (provider === 'opencode' ? 'one image' : '8 images') + ' per request')
       const images = []
@@ -2405,6 +2407,182 @@ class CliAdapter {
     } finally {
       finishCleanup()
     }
+  }
+}
+
+/**
+ * One enabled CLI route exposed as a Harness subagent provider. A run sends a
+ * self-contained task through the route's normal turn pipeline (same binary,
+ * authentication, sandbox and parsers) without the parent conversation or
+ * Harness tool relay, then returns the CLI's final text.
+ */
+class CliSubagentProvider {
+  constructor(adapter, provider) {
+    this.adapter = adapter
+    this.provider = provider
+    this.name = provider
+    this.capabilities = {
+      outputSchema: false,
+      depthLimit: false,
+      toolFilter: false,
+      persona: false,
+    }
+    this.inheritsParentContext = false
+  }
+
+  async start(request) {
+    const route = this.adapter.config.providers[this.provider]
+    if (!route) throw new Error(`llm-cli: unknown provider route "${this.provider}"`)
+    const blocks = Array.isArray(request?.prompt) ? request.prompt : []
+    if (blocks.length === 0 || blocks.some((block) => block?.type !== 'text' || typeof block.text !== 'string')) {
+      throw new Error(`llm-cli: the ${this.provider} subagent accepts text tasks only`)
+    }
+    const task = blocks.map((block) => block.text).join('\n\n')
+    if (task.trim().length === 0) throw new Error(`llm-cli: the ${this.provider} subagent task is empty`)
+    if (request.signal?.aborted) throw new Error(`llm-cli: the ${this.provider} subagent was aborted before it started`)
+
+    const model = typeof route.subagentModel === 'string' && route.subagentModel.length > 0
+      ? route.subagentModel
+      : route.defaultModel ?? modelEntries(route.models)[0]?.id
+    if (!model) throw new Error(`llm-cli: the ${this.provider} route names no subagent model`)
+
+    const parentCwd = request.parent?.session?.header?.cwd
+    const cwd = typeof parentCwd === 'string' && parentCwd.length > 0 ? parentCwd : this.adapter.config.cwd
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(request.signal.reason)
+    request.signal.addEventListener('abort', onAbort, { once: true })
+    const detach = () => request.signal.removeEventListener('abort', onAbort)
+
+    const iterator = this.adapter.stream({
+      provider: this.provider,
+      model,
+      taskPrompt: task,
+      taskCwd: cwd,
+      signal: controller.signal,
+    })[Symbol.asyncIterator]()
+
+    let first
+    try {
+      first = await iterator.next()
+    } catch (error) {
+      detach()
+      controller.abort(error)
+      try { await iterator.return?.() } catch { /* the stream already failed */ }
+      throw error
+    }
+    if (controller.signal.aborted) {
+      detach()
+      try { await iterator.return?.() } catch { /* cleanup is best effort here */ }
+      throw new Error(`llm-cli: the ${this.provider} subagent was aborted before it started`)
+    }
+
+    const result = this.collect(iterator, first, detach)
+    let disposed = false
+    return {
+      id: randomUUID(),
+      localAgent: undefined,
+      result,
+      async dispose() {
+        if (disposed) return
+        disposed = true
+        detach()
+        if (!controller.signal.aborted) controller.abort(new Error('llm-cli: subagent run disposed'))
+        try { await result } catch { /* disposal reports only its own failure */ }
+      },
+    }
+  }
+
+  /** Drain the route stream into the subagent result contract. */
+  async collect(iterator, first, detach) {
+    let next = first
+    let text = ''
+    let finish
+    try {
+      while (!next.done) {
+        const chunk = next.value
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+        else if (chunk?.type === 'finish') finish = chunk.reason
+        next = await iterator.next()
+      }
+    } finally {
+      detach()
+    }
+    const output = text.length > 0 ? [{ type: 'text', text }] : []
+    return { output, stopReason: subagentStopReason(finish) }
+  }
+}
+
+/** Map a route finish reason onto the shared subagent stop-reason vocabulary. */
+function subagentStopReason(reason) {
+  switch (reason?.kind) {
+    case 'stop': return 'completed'
+    case 'max-tokens': return 'max-tokens'
+    case 'aborted': return 'aborted'
+    default: return 'error'
+  }
+}
+
+/**
+ * One model-facing delegation tool over the CLI subagent providers. A single
+ * tool keeps the schema cost fixed while the provider argument selects the CLI.
+ */
+function buildSubagentTool(subagents, routeNames) {
+  const render = (_args, value) => [{ type: 'text', text: String(value) }]
+  return {
+    name: 'cli_subagent',
+    description:
+      'Delegate one self-contained task to a CLI agent on this host. The child runs in the current workspace with its own agent loop, model and tools, and does not see this conversation. Use it to isolate work on OpenCode, Grok or Codex and return only the final answer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        provider: {
+          type: 'string',
+          description: `Which CLI agent runs the task: ${routeNames.map((name) => `"${name}"`).join(', ')}.`,
+        },
+        task: {
+          type: 'string',
+          description: 'The complete, standalone task. The child has none of this conversation.',
+        },
+        label: {
+          type: 'string',
+          description: 'Optional short label for the child session in Harness listings.',
+        },
+      },
+      required: ['provider', 'task'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render },
+    async execute(args, exec) {
+      const name = String(args?.provider ?? '').trim().toLowerCase()
+      const task = typeof args?.task === 'string' ? args.task : ''
+      if (task.trim().length === 0) throw new Error('cli_subagent: task is required')
+      if (!exec?.agent) throw new Error('cli_subagent: delegation requires a calling Harness agent')
+      if (!subagents.getProvider(name)) {
+        const available = subagents.list()
+        throw new Error(
+          `cli_subagent: no CLI subagent provider "${name}". Available: ${available.length > 0 ? available.join(', ') : 'none'}.`,
+        )
+      }
+      const run = await subagents.start(name, {
+        prompt: [{ type: 'text', text: task }],
+        parent: exec.agent,
+        signal: exec.signal,
+        ...(typeof args.label === 'string' && args.label.length > 0 ? { label: args.label } : {}),
+      })
+      try {
+        const result = await run.result
+        const text = (result.output ?? [])
+          .filter((block) => block?.type === 'text')
+          .map((block) => block.text)
+          .join('')
+        if (result.stopReason !== 'completed') {
+          throw new Error(`cli_subagent: the ${name} child ended with ${result.stopReason}${text ? `: ${text}` : ''}`)
+        }
+        return text
+      } finally {
+        await run.dispose()
+      }
+    },
   }
 }
 
@@ -3989,6 +4167,7 @@ function normalizeConfig(raw) {
         ? config.usageFile
         : profilePath('.dsh', 'llm-cli-usage.json'),
     includeSystemPrompt: config.includeSystemPrompt !== false,
+    subagents: config.subagents !== false,
     resolveCwd: typeof config.resolveCwd === 'function' ? config.resolveCwd : undefined,
     toolBridge: config.toolBridge === false ? false : 'json',
     plan: config.plan && typeof config.plan === 'object' ? config.plan : {},
@@ -4101,6 +4280,30 @@ export function apply(ctx, config) {
     for (const tool of tools) child.tools.register(tool)
     ctx.logger?.info?.(`llm-cli: registered sign-in tools ${tools.map((tool) => tool.name).join(', ')}`)
   })
+
+  // Each enabled route doubles as a one-shot subagent provider, so a Harness
+  // agent can delegate to a CLI without routing the child through this chat.
+  // A host-provided provider with the same name (Codex from dsh-base) wins.
+  if (normalized.subagents) {
+    ctx.inject(['subagents'], (child) => {
+      if (!child.subagents) return
+      const added = []
+      for (const provider of routeNames) {
+        // The Harness base bundle owns the `codex` provider (native app-server).
+        // Registering a same-named provider here could race it and fail the host
+        // registration, so Codex delegates through the host provider instead.
+        if (provider === 'codex') continue
+        if (child.subagents.getProvider(provider)) continue
+        child.subagents.registerProvider(new CliSubagentProvider(adapter, provider))
+        added.push(provider)
+      }
+      if (added.length > 0) ctx.logger?.info?.(`llm-cli: registered subagent providers ${added.join(', ')}`)
+    })
+    ctx.inject(['tools', 'subagents'], (child) => {
+      if (!child.subagents) return
+      child.tools.register(buildSubagentTool(child.subagents, routeNames))
+    })
+  }
 
   // The dashboard rides the harness web server, so it answers on whatever
   // address the GUI already serves — no extra port or firewall rule.
