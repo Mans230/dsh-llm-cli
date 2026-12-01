@@ -6,6 +6,13 @@ All notable changes to this plugin are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Register every enabled CLI route as a Harness subagent provider and add the
+  `cli_subagent` delegation tool. A delegated child runs the CLI in the parent
+  workspace with a fresh session and returns only its final answer; a host
+  provider with the same name takes precedence, and `subagents: false` opts out.
+
 ## [0.7.2]
 
 ### Fixed

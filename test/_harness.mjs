@@ -8,6 +8,24 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
 
+export function subagentRegistry() {
+  const providers = new Map()
+  return {
+    registerProvider(provider) {
+      if (providers.has(provider.name)) throw new Error(`duplicate subagent provider ${provider.name}`)
+      providers.set(provider.name, provider)
+      return () => providers.delete(provider.name)
+    },
+    getProvider(name) { return providers.get(name) },
+    list() { return [...providers.keys()] },
+    async start(name, request) {
+      const provider = providers.get(name)
+      if (!provider) throw new Error(`missing subagent provider ${name}`)
+      return provider.start(request)
+    },
+  }
+}
+
 export function mount(config = {}, services = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-llm-cli-test-'))
   const usageFile = join(root, 'ledger.json')
@@ -15,6 +33,8 @@ export function mount(config = {}, services = {}) {
   let routes
   const webRoutes = []
   const logs = []
+  const tools = []
+  const subagents = services.subagents ?? subagentRegistry()
   apply(
     {
       ...services,
@@ -22,7 +42,8 @@ export function mount(config = {}, services = {}) {
       llm: { registerAdapter: (names, value) => { routes = names; adapter = value } },
       inject: (_deps, cb) =>
         cb({
-          tools: { register() {} },
+          tools: { register(tool) { tools.push(tool) } },
+          subagents,
           webServer: {
             register: (route) => {
               webRoutes.push(route)
@@ -35,7 +56,7 @@ export function mount(config = {}, services = {}) {
     },
     { cwd: root, usageFile, ...config },
   )
-  return { adapter, routes, root, usageFile, webRoutes, logs }
+  return { adapter, routes, root, usageFile, webRoutes, logs, tools, subagents }
 }
 
 /** Write a throwaway CLI and return its path. */
