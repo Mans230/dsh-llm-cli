@@ -62,6 +62,8 @@ const MIN_DASHBOARD_TOKEN = 16
 const UPDATE_SOURCE = 'https://raw.githubusercontent.com/Mans230/dsh-llm-cli/main/package.json'
 /** A check result is reused this long, so a click cannot hammer the source. */
 const UPDATE_TTL_MS = 10 * 60 * 1000
+/** Keep only the tail of CLI diagnostics; a chatty CLI must not grow memory without bound. */
+const MAX_DIAGNOSTIC_BYTES = 64 * 1024
 /** How long an install command may run before it is killed. */
 const UPDATE_TIMEOUT_MS = 3 * 60 * 1000
 /** How often an auto-updating install looks for a new version. */
@@ -318,6 +320,39 @@ function grokSessionUsage(block) {
  * subscription quota, so there is still no "remaining" figure to show).
  * `costUsdTicks` is cost in units of 1e-10 USD.
  */
+const GROK_SESSION_CACHE_MAX = 4000
+/** file path -> { key: `<mtimeMs>:<size>`, value: parsed JSON | null } */
+const grokSessionCache = new Map()
+
+/**
+ * Parse one Grok `usage.json` file, cached against its mtime and size. A full
+ * dashboard refresh walks every session on the account, so re-reading and
+ * re-parsing unchanged files would make page cost grow with history.
+ */
+function readGrokSessionFile(file) {
+  let key
+  try {
+    const stat = statSync(file)
+    key = `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return null
+  }
+  const cached = grokSessionCache.get(file)
+  if (cached && cached.key === key) return cached.value
+  let value
+  try {
+    value = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    value = null
+  }
+  if (grokSessionCache.size >= GROK_SESSION_CACHE_MAX) {
+    const oldest = grokSessionCache.keys().next().value
+    if (oldest !== undefined) grokSessionCache.delete(oldest)
+  }
+  grokSessionCache.set(file, { key, value })
+  return value
+}
+
 function readGrokCliUsage(dir) {
   const empty = {
     ...blankCliUsage('grok session usage.json files', {
@@ -353,13 +388,7 @@ function readGrokCliUsage(dir) {
     }
     for (const id of sessionIds) {
       const file = join(workspace, id, 'usage.json')
-      if (!existsSync(file)) continue
-      let parsed
-      try {
-        parsed = JSON.parse(readFileSync(file, 'utf8'))
-      } catch {
-        continue
-      }
+      const parsed = readGrokSessionFile(file)
       const block = parsed?.session
       if (!block || typeof block !== 'object') continue
       sessionCount += 1
@@ -550,23 +579,39 @@ function codexTimelinePrecision(events) {
  * shape its TUI picker uses). Only the entries the account marks `list` are
  * offered; hidden ones (internal reviewers) are skipped.
  */
+const CODEX_CATALOG_CACHE_MAX = 32
+/** file path -> { key: `<mtimeMs>:<size>`, value: offered models }. */
+const codexCatalogCache = new Map()
+
 function readCodexCatalog(file) {
   const path = file ?? profilePath('.codex', 'models_cache.json')
-  if (!path || !existsSync(path)) return []
+  if (!path) return []
+  let key
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    const list = Array.isArray(parsed?.models) ? parsed.models : []
-    return list
-      .filter(
-        (model) =>
-          model &&
-          typeof model.slug === 'string' &&
-          model.slug.length > 0 &&
-          (model.visibility === undefined || model.visibility === 'list'),
-      )
+    const stat = statSync(path)
+    key = `${stat.mtimeMs}:${stat.size}`
   } catch {
     return []
   }
+  const cached = codexCatalogCache.get(path)
+  if (cached && cached.key === key) return cached.value
+  let value = []
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    const list = Array.isArray(parsed?.models) ? parsed.models : []
+    value = list.filter(
+      (model) =>
+        model &&
+        typeof model.slug === 'string' &&
+        model.slug.length > 0 &&
+        (model.visibility === undefined || model.visibility === 'list'),
+    )
+  } catch {
+    value = []
+  }
+  if (codexCatalogCache.size >= CODEX_CATALOG_CACHE_MAX) codexCatalogCache.clear()
+  codexCatalogCache.set(path, { key, value })
+  return value
 }
 
 function readCodexModelList(file) {
@@ -590,8 +635,11 @@ const effortName = (id) => Object.hasOwn(EFFORT_NAMES, id) ? EFFORT_NAMES[id] : 
   }
   for (const entry of entries) {
     const full = join(dir, entry.name)
-    if (entry.isDirectory()) out.push(...collectJsonlFiles(full, depth - 1))
-    else if (entry.isFile() && /\.jsonl$/i.test(entry.name)) out.push(full)
+    if (entry.isDirectory()) {
+      // Do not spread a large child result into `push`: a deep session tree can
+      // exceed the argument limit and throw RangeError.
+      for (const file of collectJsonlFiles(full, depth - 1)) out.push(file)
+    } else if (entry.isFile() && /\.jsonl$/i.test(entry.name)) out.push(full)
   }
   return out
 }
@@ -643,7 +691,7 @@ function parseRollout(file) {
   } catch {
     return null
   }
-  const value = { sessionId: '', model: '', endedAt: 0, sessionTotals: null, rate: null, rateAt: 0, contextWindow: undefined, days: [], timeline: [] }
+  const value = { sessionId: '', model: '', endedAt: 0, sessionTotals: null, rate: null, rateAt: 0, contextWindow: undefined, timeline: [] }
   let previous = blankUsage()
   const accounted = blankUsage()
   for (const line of text.split(/\r?\n/)) {
@@ -691,10 +739,6 @@ function parseRollout(file) {
       }
       const contextWindow = firstNumber(info?.model_context_window, info?.modelContextWindow)
       if (contextWindow !== undefined) value.contextWindow = contextWindow
-      const perTurn = info?.last_token_usage
-      if (!contextFill && perTurn && typeof perTurn === 'object') {
-        value.days.push({ date: new Date(at || Date.now()).toISOString().slice(0, 10), usage: codexUsage(perTurn) })
-      }
       if (payload.rate_limits && typeof payload.rate_limits === 'object') {
         value.rate = payload.rate_limits
         value.rateAt = at
@@ -702,7 +746,10 @@ function parseRollout(file) {
     }
   }
   if (key) {
-    if (rolloutCache.size >= ROLLOUT_CACHE_MAX) rolloutCache.clear()
+    if (rolloutCache.size >= ROLLOUT_CACHE_MAX) {
+      const oldest = rolloutCache.keys().next().value
+      if (oldest !== undefined) rolloutCache.delete(oldest)
+    }
     rolloutCache.set(file, { key, value })
   }
   return value
@@ -768,7 +815,7 @@ function readCodexCliUsage(dir) {
     const exact = USAGE_FIELDS.every(key => (recorded.totals[key] ?? 0) === (sessionTotals[key] ?? 0))
     const events = (exact ? parsed.timeline : [{ at: endedAt, model: model || 'codex', ...sessionTotals }])
       .map(event => ({ ...event, sessionId: id, precision: exact ? 'event' : 'session' }))
-    timeline.push(...events)
+    for (const event of events) timeline.push(event)
     const scoped = summarizeCodexEvents(events)
     sessions.push({
       id, endedAt,
@@ -880,15 +927,17 @@ function toOpencodeCliUsage(stats, args, scopeDays) {
  * customisations (models, cost, json) intact.
  */
 function statsArgsForDays(base, days) {
-  const args = Array.isArray(base) ? [...base] : ['stats', '--json', '--all', '--models', '--cost']
+  const args = Array.isArray(base) && base.length > 0 ? [...base] : ['stats', '--json', '--all', '--models', '--cost']
   if (!(days > 0)) return args
   const out = []
   for (let index = 0; index < args.length; index += 1) {
+    // A calendar-year scope cannot be combined with a trailing-day scope.
     if (args[index] === '--all') continue
-    if (args[index] === '--days') {
+    if (args[index] === '--days' || args[index] === '--year') {
       index += 1
       continue
     }
+    if (String(args[index]).startsWith('--days=') || String(args[index]).startsWith('--year=')) continue
     out.push(args[index])
   }
   out.push('--days', String(Math.max(1, Math.ceil(days))))
@@ -896,7 +945,11 @@ function statsArgsForDays(base, days) {
 }
 
 async function readOpencodeCliUsage(route, cwd, timeoutMs, argsOverride, scopeDays) {
-  const args = argsOverride ?? route.statsArgs ?? ['stats', '--json', '--all', '--models', '--cost']
+  const args = Array.isArray(argsOverride) && argsOverride.length > 0
+    ? argsOverride
+    : Array.isArray(route.statsArgs) && route.statsArgs.length > 0
+      ? route.statsArgs
+      : ['stats', '--json', '--all', '--models', '--cost']
   const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs })
   const text = stdout.trim()
   if (code !== 0) {
@@ -991,7 +1044,7 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
   // The Grok weekly premium limit is published only behind the CLI's private
   // auth RPC, so it is configured here (used percent + reset time), or read
   // from a snapshot if the CLI ever writes one.
-  const weekly = grok?.weeklyPremium ?? readGrokWeeklySnapshot()
+  const weekly = grok?.weeklyPremium === false ? null : (grok?.weeklyPremium ?? readGrokWeeklySnapshot())
   if (weekly && typeof weekly === 'object') {
     const usedPercent = finiteOr(weekly.usedPercent, -1)
     const resetsAt =
@@ -1024,7 +1077,9 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
             route,
             adapter.config.cwd,
             30000,
-            ['stats', '--json', '--days', String(days), '--models', '--cost'],
+            // Preserve a profile's own `opencodeStats.args` (provider filter,
+            // extra columns) while replacing only the period flag.
+            statsArgsForDays(route.statsArgs, days),
             days,
           )
           usedTokens = period.totalTokens
@@ -1067,7 +1122,7 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
  * request names the exact message to write, so the answer cannot read as a
  * continuation of the user's line or as a description of the prompt itself.
  */
-function buildPrompt(options, includeSystem) {
+function buildPrompt(options, includeSystem, attachedImages) {
   const parts = []
   if (includeSystem && typeof options.system === 'string' && options.system.trim().length > 0) {
     parts.push(`System instructions (authoritative):\n${options.system.trim()}`)
@@ -1078,7 +1133,7 @@ function buildPrompt(options, includeSystem) {
     const role = message?.role ?? 'user'
     // Forward harness instructions unless the profile explicitly opts out.
     if ((role === 'system' || role === 'developer') && !includeSystem) continue
-    const text = contentToText(message?.content)
+    const text = contentToText(message?.content, attachedImages)
     if (text.length === 0) continue
     if (role === 'assistant') hasAssistant = true
     turns.push(`[${role}]\n${text}`)
@@ -1098,7 +1153,7 @@ function buildPrompt(options, includeSystem) {
 }
 
 /** Project one message's content blocks to plain text. */
-function contentToText(content) {
+function contentToText(content, attachedImages) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   const out = []
@@ -1111,14 +1166,21 @@ function contentToText(content) {
       case 'reasoning':
         if (typeof block.text === 'string' && block.text.length > 0) out.push(`[thinking] ${block.text}`)
         break
-      case 'tool-call':
-        out.push(`[tool call ${block.id ?? ''} ${block.name ?? ''}(${block.arguments ?? ''})]`)
+      case 'tool-call': {
+        let args = block.arguments ?? ''
+        if (typeof args !== 'string') {
+          try { args = JSON.stringify(args) } catch { args = String(args) }
+        }
+        out.push(`[tool call ${block.id ?? ''} ${block.name ?? ''}(${args})]`)
         break
+      }
       case 'tool-result':
-        out.push(`[tool result ${block.toolCallId ?? ''}${block.isError ? ' (error)' : ''}]\n${contentToText(block.content)}`)
+        out.push(`[tool result ${block.toolCallId ?? ''}${block.isError ? ' (error)' : ''}]\n${contentToText(block.content, attachedImages)}`)
         break
       case 'image':
-        out.push('[image supplied separately with this request]')
+        out.push(attachedImages && !attachedImages.has(block)
+          ? '[image omitted from this request]'
+          : '[image supplied separately with this request]')
         break
       case 'file':
         out.push('[file attachment]')
@@ -1224,7 +1286,7 @@ function parseOpencodeLine(line) {
   }
   if (event?.type === 'step_finish') {
     const tokens = event.part?.tokens
-    const cost = typeof event.part?.cost === 'number' ? event.part.cost : undefined
+    const cost = Number.isFinite(event.part?.cost) ? event.part.cost : undefined
     if (tokens && typeof tokens === 'object') {
       return {
         usage: {
@@ -1442,8 +1504,14 @@ function firstNumber(...values) {
  * ahead of the CLI arguments.
  */
 function spawnCommand(route, args, options) {
+  if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('llm-cli: CLI arguments must be an array of strings')
+  }
   const bin = typeof route === 'string' ? route : route?.bin
   const prefix = typeof route === 'string' ? [] : route?.binArgs ?? []
+  if (!Array.isArray(prefix) || prefix.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('llm-cli: the CLI prefix must be an array of strings')
+  }
   return spawn(bin, [...prefix, ...args], options)
 }
 
@@ -1472,7 +1540,7 @@ function runCapture(route, args, { cwd, timeoutMs, env = process.env, signal }) 
       stdout += chunk
     })
     child.stderr?.on('data', (chunk) => {
-      stderr += chunk
+      stderr = (stderr + chunk).slice(-MAX_DIAGNOSTIC_BYTES)
     })
     child.on('error', (error) => {
       if (timer) clearTimeout(timer)
@@ -1656,30 +1724,54 @@ class CliAdapter {
     this.opencodeModelInfoPending = pending
     try {
       const byModel = await pending
-      if (this.opencodeModelInfoPending === pending) this.opencodeModelInfo = { at: Date.now(), byModel }
+      if (this.opencodeModelInfoPending === pending) {
+        // The CLI's first catalog request can answer before its background
+        // server has loaded providers (`data: []`). Never pin an empty answer
+        // for the full TTL: keep the last good catalog and retry soon.
+        if (Object.keys(byModel).length > 0) this.opencodeModelInfo = { at: Date.now(), byModel }
+        else {
+          this.opencodeModelInfo = {
+            at: Date.now() - (LIST_TTL_MS - 15000),
+            byModel: this.opencodeModelInfo?.byModel ?? byModel,
+          }
+        }
+      }
     } finally {
       if (this.opencodeModelInfoPending === pending) this.opencodeModelInfoPending = undefined
     }
   }
 
   async fetchOpencodeModelInfo(route) {
-    const byModel = {}
-    try {
-      const { code, stdout } = await runCapture(route, route.modelInfoArgs, { cwd: this.config.cwd, timeoutMs: 30000 })
-      if (code === 0) {
-        const payload = JSON.parse(stdout)
-        for (const entry of (Array.isArray(payload) ? payload : payload.data ?? [])) {
-          if (typeof entry.id !== 'string' || typeof entry.providerID !== 'string') continue
-          byModel[`${entry.providerID}/${entry.id}`] = {
-            contextWindow: firstNumber(entry.limit?.context),
-            maxOutputTokens: firstNumber(entry.limit?.output),
-            name: entry.name,
-            variants: Array.isArray(entry.variants) ? entry.variants.map(variant => variant?.id) : [],
+    const readOnce = async () => {
+      const byModel = {}
+      let answered = false
+      try {
+        const { code, stdout } = await runCapture(route, route.modelInfoArgs, { cwd: this.config.cwd, timeoutMs: 30000 })
+        if (code === 0) {
+          answered = true
+          const payload = JSON.parse(stdout)
+          for (const entry of (Array.isArray(payload) ? payload : payload.data ?? [])) {
+            if (typeof entry.id !== 'string' || typeof entry.providerID !== 'string' || entry.enabled === false) continue
+            byModel[`${entry.providerID}/${entry.id}`] = {
+              contextWindow: firstNumber(entry.limit?.context),
+              maxOutputTokens: firstNumber(entry.limit?.output),
+              name: entry.name,
+              variants: Array.isArray(entry.variants) ? entry.variants.map(variant => variant?.id) : [],
+            }
           }
         }
-      }
-    } catch { /* Older CLIs without the catalog API retain the labelled fallback. */ }
-    return byModel
+      } catch { /* Older CLIs without the catalog API retain the labelled fallback. */ }
+      return { byModel, answered }
+    }
+    let result = await readOnce()
+    // A freshly started OpenCode server answers the first catalog request with
+    // an empty list before providers are loaded. One short retry avoids
+    // caching that cold answer and losing every published model limit.
+    if (result.answered && Object.keys(result.byModel).length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      result = await readOnce()
+    }
+    return result.byModel
   }
 
   /** The CLI route keeps the harness default retry policy. */
@@ -1734,7 +1826,21 @@ class CliAdapter {
   async listModels(provider) {
     const route = this.config.providers[provider]
     if (!route) return []
-    if (provider === 'opencode') await this.loadOpencodeModelInfo()
+    if (provider === 'opencode') {
+      await this.loadOpencodeModelInfo()
+      // The catalog API already carries the exact ids the picker offers; using
+      // it avoids a separate `opencode models` process on every cold load.
+      const catalog = this.opencodeModelInfo?.byModel ?? {}
+      const catalogIds = Object.keys(catalog)
+      if (catalogIds.length > 0) {
+        const configured = modelEntries(route.models)
+        // An explicit reader is a profile override; the catalog only replaces
+        // the CLI's own `models` listing.
+        if (configured.length === 0 && typeof route.readModels !== 'function') {
+          return catalogIds.map((id) => ({ provider, id, name: catalog[id].name ?? id }))
+        }
+      }
+    }
     const configured = modelEntries(route.models)
     if (configured.length > 0) {
       return configured.map((entry) => ({ provider, id: entry.id, name: entry.name ?? entry.id }))
@@ -1744,7 +1850,7 @@ class CliAdapter {
     let ids = []
     if (typeof route.readModels === 'function') {
       try {
-        ids = route.readModels()
+        ids = await route.readModels()
       } catch (error) {
         this.ctx.logger?.warn?.(`llm-cli: could not read the model list for route "${provider}"`)
       }
@@ -1759,6 +1865,7 @@ class CliAdapter {
         this.ctx.logger?.warn?.(`llm-cli: could not list models for route "${provider}"`)
       }
     }
+    if (!Array.isArray(ids)) ids = []
     if (ids.length === 0 && route.defaultModel) ids = [route.defaultModel]
     const models = ids.map((id) => ({ provider, id, name: id }))
     this.listCache.set(provider, { at: Date.now(), models })
@@ -1856,33 +1963,29 @@ class CliAdapter {
       return this.routeFactsCache.entries
     }
     const usage = new Map(this.ledger?.summary().providers.map((row) => [row.key, row]) ?? [])
-    const entries = []
     await this.loadOpencodeModelInfo()
-    for (const [id, route] of Object.entries(this.config.providers)) {
-      let signedIn = null
-      if (this.signIn) {
-        try {
-          signedIn = (await this.signIn.status(id)).signedIn
-        } catch {
-          /* a probe that fails leaves the sign-in state unknown */
-        }
-      }
+    // Sign-in probes spawn a CLI each, and model listing may too. They are
+    // independent routes, so run them together instead of serializing several
+    // second-long child processes behind the dashboard's first paint.
+    const entries = await Promise.all(Object.entries(this.config.providers).map(async ([id, route]) => {
       const configured = modelEntries(route.models)
-      let models = configured.map((entry) => entry.id)
-      if (models.length === 0) {
-        // No model filter is configured, so the route offers whatever the CLI
-        // lists (listModels already falls back to the default model).
-        models = (await this.listModels(id)).map((model) => model.id)
-      }
+      const signedIn = this.signIn
+        ? await this.signIn.status(id).then((status) => status.signedIn).catch(() => null)
+        : null
+      // No model filter is configured, so the route offers whatever the CLI
+      // lists (listModels already falls back to the default model).
+      const listedModels = configured.length > 0
+        ? configured.map((entry) => entry.id)
+        : (await this.listModels(id)).map((model) => model.id)
       const row = usage.get(id)
-      entries.push({
+      return {
         id,
         displayName: route.displayName ?? id,
         signedIn,
         signInOptional: LOGIN[id]?.optional === true,
         bin: Array.isArray(route.bin) ? route.bin[0] : route.bin,
         defaultModel: route.defaultModel,
-        models: models.map((model) => ({ id: model, ...this.limitsFor(id, model) })),
+        models: listedModels.map((model) => ({ id: model, ...this.limitsFor(id, model) })),
         usage: {
           turns: row?.turns ?? 0,
           errors: row?.errors ?? 0,
@@ -1894,9 +1997,10 @@ class CliAdapter {
           ms: row?.ms ?? 0,
           lastAt: row?.lastAt ?? 0,
         },
-      })
-    }
-    this.routeFactsCache = { at: now, entries }
+      }
+    }))
+    // Sign-in and model probes can take seconds; start the TTL after they finish.
+    this.routeFactsCache = { at: Date.now(), entries }
     return entries
   }
 
@@ -1908,6 +2012,8 @@ class CliAdapter {
    */
   invalidateCaches() {
     rolloutCache.clear()
+    grokSessionCache.clear()
+    codexCatalogCache.clear()
     this.cliUsageCache.clear()
     this.routeFactsCache = undefined
     this.codexLimitsCache = undefined
@@ -1964,7 +2070,11 @@ class CliAdapter {
         fullCodex.limitsStale = {}
         for (const key of ['primary', 'secondary']) {
           const window = live[key]
-          fullCodex.limits[key] = window ? { usedPercent: window.usedPercent, windowMinutes: window.windowDurationMins, resetsAt: window.resetsAt * 1000 } : null
+          fullCodex.limits[key] = window ? {
+            usedPercent: finiteOr(window.usedPercent, null),
+            windowMinutes: finiteOr(window.windowDurationMins, null),
+            resetsAt: typeof window.resetsAt === 'number' && Number.isFinite(window.resetsAt) ? window.resetsAt * 1000 : null,
+          } : null
           fullCodex.limitsObservedAt[key] = window ? observedAt : null
           fullCodex.limitsStale[key] = false
         }
@@ -2121,11 +2231,27 @@ class CliAdapter {
     const removePromptDir = () => { if (promptDir) { try { rmSync(promptDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
     try {
       const taskMode = typeof options.taskPrompt === 'string'
-      const prompt = (taskMode ? options.taskPrompt : buildPrompt(options, this.config.includeSystemPrompt === true)) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
-      const blocks = (options.messages ?? []).flatMap((message) => Array.isArray(message.content) ? message.content.filter((block) => block?.type === 'image') : [])
-      if (blocks.length > 8 || (provider === 'opencode' && blocks.length > 1)) throw new Error('llm-cli: this route supports at most ' + (provider === 'opencode' ? 'one image' : '8 images') + ' per request')
+      const imageLimit = provider === 'opencode' ? 1 : 8
+      const messages = options.messages ?? []
+      const messageImages = messages.map((message) => Array.isArray(message?.content)
+        ? message.content.filter((block) => block?.type === 'image')
+        : [])
+      const lastUser = messages.findLastIndex?.((message) => (message?.role ?? 'user') === 'user') ?? messages.length - 1
+      const currentImages = messageImages[lastUser] ?? []
+      // Only the message being answered is a hard limit. Older history images
+      // are attached when the route has room; they must not make every later
+      // turn fail after the account has sent more than one image.
+      if (currentImages.length > imageLimit) {
+        throw new Error('llm-cli: this route supports at most ' + (provider === 'opencode' ? 'one image' : '8 images') + ' in one message')
+      }
+      const blocks = messageImages.flat().slice(-imageLimit)
+      const attachedImages = new Set(blocks)
+      const prompt = (taskMode ? options.taskPrompt : buildPrompt(options, this.config.includeSystemPrompt === true, attachedImages)) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
       const images = []
       const imageContent = []
+      // Only Grok's ACP transport consumes inline base64; the file-path routes
+      // must not allocate a second 20 MiB copy per image.
+      const needsInlineImage = provider === 'grok' && route.imageTransport === 'acp'
       for (const block of blocks) {
         const store = this.attachments ?? this.ctx.attachments
         if (!store?.readImage || !block.attachment) throw new Error('llm-cli: image bytes require the DSH attachment service; the image was not replaced by text')
@@ -2136,9 +2262,22 @@ class CliAdapter {
         const file = join(promptDir, `image-${images.length}.${extension}`)
         writeFileSync(file, stored.data, { mode: 0o600 })
         images.push(file)
-        imageContent.push({ type: 'image', data: Buffer.from(stored.data).toString('base64'), mimeType: stored.ref.mediaType })
+        if (needsInlineImage) {
+          imageContent.push({
+            type: 'image',
+            // Avoid a full copy of a 20 MiB attachment before base64 encoding.
+            data: Buffer.from(stored.data.buffer, stored.data.byteOffset, stored.data.byteLength).toString('base64'),
+            mimeType: stored.ref.mediaType,
+          })
+        }
       }
-      if (prompt.length > ARG_PROMPT_LIMIT || route.promptMode === 'file') {
+      // Codex's app-server and Grok's ACP receive the prompt on stdin, so a
+      // transcript file would only add an unused multi-megabyte write.
+      const promptFileUsed = !(
+        (provider === 'codex' && route.appServer) ||
+        (provider === 'grok' && images.length && route.imageTransport === 'acp')
+      )
+      if (promptFileUsed && (prompt.length > ARG_PROMPT_LIMIT || route.promptMode === 'file')) {
         promptDir ??= mkdtempSync(join(tmpdir(), 'dsh-llm-cli-'))
         promptFile = join(promptDir, 'prompt.txt')
         writeFileSync(promptFile, prompt, { mode: 0o600 })
@@ -2147,6 +2286,9 @@ class CliAdapter {
       if (provider === 'grok' && images.length && route.imageTransport === 'acp') acpPrompt = [{ type: 'text', text: prompt }, ...imageContent]
       if (provider === 'codex' && route.appServer) codexInput = [{ type: 'text', text: prompt }, ...images.map(path => ({ type: 'localImage', path }))]
       const args = codexInput ? (route.appServerArgs ?? ['app-server', '--listen', 'stdio://']) : route.buildArgs(options.model, prompt, promptFile, { cwd, sandbox: route.sandbox, images, ...selection })
+      if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+        throw new Error('llm-cli: the route produced an invalid CLI argument list')
+      }
       child = spawnCommand(route, args, {
         cwd, windowsHide: true, env: process.env,
         stdio: [acpPrompt || codexInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -2161,7 +2303,7 @@ class CliAdapter {
     let stderr = ''
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk) => {
-      stderr += chunk
+      stderr = (stderr + chunk).slice(-MAX_DIAGNOSTIC_BYTES)
     })
 
     let aborted = false
@@ -2170,6 +2312,9 @@ class CliAdapter {
       child.kill()
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
+    // An abort that lands between the pre-spawn check and this listener is not
+    // replayed by the signal; honor it now.
+    if (options.signal?.aborted) onAbort()
 
     const timeoutMs = Number.isFinite(route.timeoutMs) && route.timeoutMs > 0
       ? route.timeoutMs
@@ -2389,6 +2534,13 @@ class CliAdapter {
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
       }
+      // Close blocks in index order. A reasoning block that started before the
+      // answer must not stay open while the text or tool blocks end.
+      let reasoningClosed = false
+      if (reasoningIndex >= 0 && (textIndex < 0 || reasoningIndex < textIndex)) {
+        reasoningClosed = true
+        yield { type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } }
+      }
       if (calls.length) {
         for (const call of calls) {
           const index = nextIndex++
@@ -2405,7 +2557,7 @@ class CliAdapter {
         }
         yield { type: 'block-end', index: textIndex, block: { type: 'text', text } }
       }
-      if (reasoningIndex >= 0) {
+      if (reasoningIndex >= 0 && !reasoningClosed) {
         yield { type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } }
       }
       if (usage) yield { type: 'usage', usage }
@@ -2467,9 +2619,11 @@ class CliSubagentProvider {
     const parentCwd = request.parent?.session?.header?.cwd
     const cwd = typeof parentCwd === 'string' && parentCwd.length > 0 ? parentCwd : this.adapter.config.cwd
     const controller = new AbortController()
-    const onAbort = () => controller.abort(request.signal.reason)
-    request.signal.addEventListener('abort', onAbort, { once: true })
-    const detach = () => request.signal.removeEventListener('abort', onAbort)
+    const parentSignal = request.signal
+    const onAbort = () => controller.abort(parentSignal?.reason)
+    parentSignal?.addEventListener('abort', onAbort, { once: true })
+    if (parentSignal?.aborted) onAbort()
+    const detach = () => parentSignal?.removeEventListener('abort', onAbort)
 
     const iterator = this.adapter.stream({
       provider: this.provider,
@@ -2828,6 +2982,7 @@ class SignInManager {
     this.pending.set(provider, entry)
     const onAbort = () => this.cancel(provider)
     signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
     done.then((result) => {
       entry.result = result
       if (!entry.cancelled && result.code !== 0) this.failures.set(provider, `The ${provider} sign-in failed (exit ${result.code ?? 'unknown'})`)
@@ -2917,15 +3072,14 @@ function blankRow(key) {
 function bumpRow(row, entry) {
   row.turns += 1
   if (!entry.ok) row.errors += 1
-  row.inputTokens += entry.inputTokens ?? 0
-  row.outputTokens += entry.outputTokens ?? 0
-  row.cacheReadTokens += entry.cacheReadTokens ?? 0
-  if (typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd)) {
+  for (const field of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'ms']) {
+    if (Number.isFinite(entry[field])) row[field] += entry[field]
+  }
+  if (Number.isFinite(entry.costUsd)) {
     row.costUsd += entry.costUsd
     row.costTurns += 1
   }
-  row.ms += entry.ms ?? 0
-  row.lastAt = Math.max(row.lastAt, entry.at ?? 0)
+  row.lastAt = Math.max(row.lastAt, Number.isFinite(entry.at) ? entry.at : 0)
   return row
 }
 
@@ -3162,9 +3316,12 @@ function compareVersions(a, b) {
 }
 
 /** The version this copy of the plugin reports. */
+let cachedVersion
 function currentVersion() {
+  if (cachedVersion !== undefined) return cachedVersion
   const manifest = readJsonFile(join(pluginDir(), 'package.json'))
-  return typeof manifest?.version === 'string' ? manifest.version : '0.0.0'
+  cachedVersion = typeof manifest?.version === 'string' ? manifest.version : '0.0.0'
+  return cachedVersion
 }
 
 /** The directory this module was loaded from. */
@@ -3303,7 +3460,7 @@ function runUpdateCommand(command) {
     }
     let output = ''
     const collect = (chunk) => {
-      output += chunk
+      output = (output + chunk).slice(-MAX_DIAGNOSTIC_BYTES)
     }
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
@@ -3527,12 +3684,21 @@ function readRequestBody(request, limit = 4096) {
       return
     }
     let data = ''
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
     request.on('data', (chunk) => {
       data += chunk
+      // A destroyed stream may emit only `close`; resolve there as well so an
+      // oversized setup/update body cannot leave the HTTP handler pending.
       if (data.length > limit) request.destroy?.()
     })
-    request.on('end', () => resolve(data.slice(0, limit)))
-    request.on('error', () => resolve(''))
+    request.on('end', () => finish(data.slice(0, limit)))
+    request.on('close', () => finish(data.slice(0, limit)))
+    request.on('error', () => finish(''))
   })
 }
 
@@ -3692,7 +3858,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
         escapeHtml(entry.model),
         Number.isFinite(entry.inputTokens) ? compact(entry.inputTokens) : '—',
         Number.isFinite(entry.outputTokens) ? compact(entry.outputTokens) : '—',
-        entry.costUsd === undefined ? '—' : `$${entry.costUsd.toFixed(4)}`,
+        Number.isFinite(entry.costUsd) ? `$${entry.costUsd.toFixed(4)}` : '—',
         Number.isFinite(entry.firstTextMs) ? `${(entry.firstTextMs / 1000).toFixed(2)}s` : '—',
         `${((entry.ms ?? 0) / 1000).toFixed(2)}s`,
         entry.ok ? '<span class="ok">ok</span>' : `<span class="bad">${escapeHtml(entry.error ?? 'failed')}</span>`,
@@ -4019,6 +4185,18 @@ ${
   autoRefresh
     ? `<script>
   (() => {
+    // A one-shot ?check=1 must not stay in the reload URL, or every fallback
+    // refresh would force another network version check. Failure here must not
+    // stop the fallback refresh below.
+    try {
+      if (typeof URL === 'function' && typeof history !== 'undefined' && location.href) {
+        const here = new URL(location.href)
+        if (here.searchParams.has('check')) {
+          here.searchParams.delete('check')
+          history.replaceState(null, '', here)
+        }
+      }
+    } catch { /* keep the fallback refresh working */ }
     const key = 'llm-cli:scroll'
     const saved = sessionStorage.getItem(key)
     if (saved !== null) {
@@ -4047,7 +4225,7 @@ const SIGNIN_PARAMS = {
   properties: {
     provider: {
       type: 'string',
-      description: 'Which CLI to sign in: "grok" (Grok Build) or "opencode" (OpenCode CLI).',
+      description: 'Which CLI to sign in: "grok" (Grok Build), "opencode" (OpenCode CLI), or "codex" (OpenAI Codex CLI).',
     },
   },
   required: ['provider'],
