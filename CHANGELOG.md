@@ -21,6 +21,20 @@ All notable changes to this plugin are documented here. The format follows
   chat replies; empty turns now keep the CLI's own report and every route shares
   the same retry advice.
 
+### Fixed
+
+- Retry a cold empty OpenCode model catalog instead of pinning every model to
+  the harness default for the full cache TTL.
+- Use OpenCode's catalog for model listing, so the picker and dashboard do not
+  wait for a separate `opencode models` process.
+- Keep only the route-supported recent images attached to a turn, so historical
+  images can no longer fail every later OpenCode, Grok or Codex request.
+- Show the provider-context column in the dashboard's published model limits.
+- Cache Grok sessions and the Codex model catalog, evict one Codex rollout at
+  the cache limit instead of clearing it, and start route probes in parallel.
+- Honor an abort that races CLI process start, bound diagnostic output, and
+  validate malformed CLI argument and model-list inputs.
+
 ## [0.7.2]
 
 ### Fixed

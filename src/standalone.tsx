@@ -2,8 +2,11 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import { UsageExplorer } from './dashboard'
 
+// Parse the server payload once for the module, not on every render. A large
+// retained timeline used to be decoded again on each range/refresh state change.
+const initial = JSON.parse(document.getElementById('du-payload')!.textContent!)
+
 function Standalone() {
-  const initial = JSON.parse(document.getElementById('du-payload')!.textContent!)
   const [data, setData] = React.useState(initial)
   const [days, setDays] = React.useState(initial.windowDays ?? 7)
   const [auto, setAuto] = React.useState(new URLSearchParams(location.search).get('refresh') !== 'off')
