@@ -438,7 +438,6 @@ function readGrokCliUsage(dir) {
   const available = sessionCount > 0
   // The CLI may omit cost for a session (or mark it partial). Only claim a
   // cost figure when every counted session actually reported one.
-  const costKnown = sessions.length > 0 && sessions.every((session) => session.costKnown === true)
   // The session file counts cached input inside inputTokens.
   const mix = tokenMix(totals, { cacheInInput: true })
   return {
@@ -456,15 +455,18 @@ function readGrokCliUsage(dir) {
     models,
     daily,
     note: available ? '' : 'no grok session usage recorded yet',
-    capabilities: {
-      ...empty.capabilities,
-      cost: costKnown,
-      costReason: costKnown
-        ? undefined
-        : available
-          ? 'the Grok CLI did not report a cost for these sessions'
-          : 'the Grok CLI has not recorded a session on this host yet',
-    },
+    capabilities: grokCostCapabilities(empty.capabilities, sessions),
+  }
+}
+
+function grokCostCapabilities(capabilities, sessions) {
+  const cost = sessions.length > 0 && sessions.every((session) => session.costKnown === true)
+  return {
+    ...capabilities,
+    cost,
+    costReason: cost ? undefined : sessions.length > 0
+      ? 'the Grok CLI did not report a cost for these sessions'
+      : 'no Grok sessions were recorded in this range',
   }
 }
 
@@ -476,7 +478,9 @@ function readGrokCliUsage(dir) {
  * billing period.
  */
 function windowGrokUsage(full, sinceMs, windowDays = 0) {
-  return windowCliUsage(full, sinceMs, 'grok', windowDays)
+  const window = windowCliUsage(full, sinceMs, 'grok', windowDays)
+  if (!window?.sessions || !(sinceMs > 0)) return window
+  return { ...window, capabilities: grokCostCapabilities(full.capabilities, window.sessions) }
 }
 
 /**
@@ -1029,16 +1033,16 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
   const plans = {}
 
   const grok = plan.grok
-  // A cost budget needs a reported cost; skipping keeps a missing figure from
-  // reading as zero spent.
-  if (grok && finiteOr(grok.monthlyBudgetUsd, 0) > 0 && cliUsage?.grok?.capabilities?.cost !== false) {
+  const grokSessions = cliUsage?.grok?.sessions ?? []
+  const { start: grokPeriodStart } = periodWindow(grok?.resetDay, now)
+  const grokPeriodSessions = grokSessions.filter((session) => (session.endedAt ?? 0) >= grokPeriodStart)
+  // Missing cost in another billing period cannot make this period incomplete.
+  if (grok && finiteOr(grok.monthlyBudgetUsd, 0) > 0 && grokSessions.length > 0
+    && grokPeriodSessions.every((session) => Number.isFinite(session.costUsd))) {
     try {
       const budget = grok.monthlyBudgetUsd
-      const { start } = periodWindow(grok.resetDay, now)
       const period = blankUsage()
-      for (const session of cliUsage?.grok?.sessions ?? []) {
-        if ((session.endedAt ?? 0) >= start) addUsage(period, session)
-      }
+      for (const session of grokPeriodSessions) addUsage(period, session)
       const used = period.costUsd
       plans.grok = {
         enabled: true,
@@ -1050,7 +1054,7 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
         periodTokens: period.totalTokens,
         periodTurns: period.turns,
         resetDay: finiteOr(grok.resetDay, 1),
-        periodStart: start,
+        periodStart: grokPeriodStart,
         note: 'Your own budget for the Grok account — the CLI publishes no real quota.',
       }
     } catch {
