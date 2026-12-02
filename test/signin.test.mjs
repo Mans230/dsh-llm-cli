@@ -82,21 +82,22 @@ rmSync(flag, { force: true })
 const { adapter: captured } = mount({
   cwd: here,
   providers: {
-    opencode: {
+    // OpenCode is explicitly optional, so use a route that requires sign-in.
+    grok: {
       bin: process.execPath,
       statusArgs: [stub, 'models'],
       loginArgs: [stub, 'login'],
       signedIn: (out) => /logged in/i.test(out) && !/not authenticated/i.test(out),
       buildArgs: () => [stub, 'fail'],
     },
-    grok: false,
+    opencode: false,
   },
 })
 
 let autoError
 try {
   for await (const _chunk of captured.stream({
-    provider: 'opencode',
+    provider: 'grok',
     model: 'stub',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
   })) {

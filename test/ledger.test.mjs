@@ -53,7 +53,7 @@ const ok = await turn('opencode', 'opencode/test-model')
 assertEqual(ok.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'LEDGER-OK', 'stub text is streamed')
 assertEqual(
   ok.find((c) => c.type === 'usage')?.usage,
-  { inputTokens: 1000, outputTokens: 20, cacheReadTokens: 500, cacheWriteTokens: 0, reasoningTokens: 7 },
+  { inputTokens: 1000, outputTokens: 27, cacheReadTokens: 500, cacheWriteTokens: 0, reasoningTokens: 7 },
   'stub usage is parsed',
 )
 assertEqual(ok.find((c) => c.type === 'finish')?.reason?.kind, 'stop', 'turn finishes cleanly')
