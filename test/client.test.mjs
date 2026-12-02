@@ -64,6 +64,7 @@ apply(
     grokUsageDir: join(root, 'empty-grok'),
     providers: {
       omp: false,
+      hermes: false,
       grok: { bin: process.execPath, models: ['grok-4.7'], statusArgs: ['-e', 'process.exit(0)'] },
       codex: { bin: process.execPath, models: ['gpt-6.1-sol'], statusArgs: ['-e', 'process.exit(0)'] },
       opencode: {

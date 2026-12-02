@@ -4,6 +4,7 @@
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { resolveWindowsShim } from '../index.js'
 import { mount, drain, textOf, turn, writeCli } from './_harness.mjs'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
@@ -162,6 +163,17 @@ if (process.platform === 'win32') {
   const assignedResolved = resolveWindowsShim(assignedShim)
   assertEqual(assignedResolved.prefix, [inner], 'an assigned script is the target, not the assigned node')
   assertEqual(assignedResolved.bin, process.execPath, 'an assigned script runs under node')
+
+  // A launcher that names only an interpreter keeps its inline code in the
+  // shim, so the shim itself must run through cmd.exe.
+  const interpreterShim = join(shimDir, 'interpreter.cmd')
+  writeFileSync(interpreterShim, `@echo off\r\n"${process.execPath}" -e "console.log('INTERPRETER-OK')" %*\r\n`)
+  const interpreterResolved = resolveWindowsShim(interpreterShim)
+  assert(/cmd\.exe$/i.test(interpreterResolved.bin), 'an interpreter-only shim runs through cmd.exe')
+  assert(interpreterResolved.prefix.includes('/c'), 'cmd.exe receives the shim as its command')
+  const interpreterLaunch = spawnSync(interpreterResolved.bin, [...interpreterResolved.prefix, 'arg'], { encoding: 'utf8' })
+  assertEqual(interpreterLaunch.status, 0, 'the interpreter-only shim launches')
+  assertMatch(interpreterLaunch.stdout, /INTERPRETER-OK/, 'the inline launcher code runs')
 
   // A bare name must be found on PATH the way a shell would find it.
   const savedPath = process.env.PATH

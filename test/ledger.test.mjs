@@ -28,6 +28,7 @@ apply(
     usageFile: ledger,
     providers: {
       omp: false,
+      hermes: false,
       codex: false,
       opencode: { bin: process.execPath, buildArgs: () => [stub, 'stream'] },
       grok: { bin: process.execPath, buildArgs: () => [stub, 'fail'] },

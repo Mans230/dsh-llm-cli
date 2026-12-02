@@ -1,5 +1,5 @@
 # Mounts the llm-cli host plugin: model routes served by the agent CLIs
-# installed on this host (the OpenCode, Grok Build, OpenAI Codex and omp CLIs),
+# installed on this host (the OpenCode, Grok Build, OpenAI Codex, omp and Hermes CLIs),
 # plus their limits and usage/rate-limit dashboard.
 #
 # The browser half is discovered through this package's `dsh.client` manifest
