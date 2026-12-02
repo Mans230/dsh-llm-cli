@@ -1008,11 +1008,26 @@ function parseOmpSession(file) {
     if (boundary > 0) inheritedThrough = entries[boundary - 1]?.id ?? ''
   }
   if (inheritedThrough && !ids.has(inheritedThrough)) inheritedThrough = ''
+  // omp 19.3.0 marks a copied continuation with `continuationOf` and the fork
+  // timestamp instead of `inheritedThroughEntryId`. Copied rows predate the
+  // header, so they are skipped; newer rows after the fork still count.
+  const requestAt = (event) => {
+    if (event?.type === 'message' && event.message?.role === 'assistant') {
+      return firstNumber(event.message.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
+    }
+    if (event?.type === 'model_usage') return Date.parse(event.timestamp ?? '') || 0
+    return 0
+  }
+  const continuationAt = header?.continuationOf ? (Date.parse(header.timestamp ?? '') || 0) : 0
   let inheriting = inheritedThrough.length > 0
   for (const event of entries) {
     if (inheriting) {
       if (event?.id === inheritedThrough) inheriting = false
       continue
+    }
+    if (continuationAt > 0) {
+      const inheritedAt = requestAt(event)
+      if (inheritedAt > 0 && inheritedAt <= continuationAt) continue
     }
     let usageSource
     let provider = ''
