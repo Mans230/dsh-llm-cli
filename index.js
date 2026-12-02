@@ -135,7 +135,8 @@ function defaultRoutes() {
     },
     grok: {
       displayName: 'Grok (CLI)',
-      bin: [profilePath('.grok', 'bin', 'grok.exe'), 'grok'],
+      // POSIX installs publish `~/.grok/bin/grok` without the Windows suffix.
+      bin: [profilePath('.grok', 'bin', 'grok.exe'), profilePath('.grok', 'bin', 'grok'), 'grok'],
       listArgs: ['models'],
       defaultModel: 'grok-4.7',
       parseList: parseGrokList,
@@ -144,7 +145,8 @@ function defaultRoutes() {
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         const effort = execution.effort ? ['--reasoning-effort', execution.effort] : []
         return execution.images?.length
-          ? [...effort, 'agent', '-m', model, 'stdio']
+          // Agent mode parses --reasoning-effort on the `agent` subcommand.
+          ? ['agent', ...effort, '-m', model, 'stdio']
           : promptFile
           ? [...effort, '--prompt-file', promptFile, '-m', model, '--output-format', 'streaming-json']
           : [...effort, '-p', prompt, '-m', model, '--output-format', 'streaming-json']
@@ -300,6 +302,11 @@ function finiteOr(value, fallback) {
  * of its own, so the total is derived from the counters.
  */
 function grokSessionUsage(block) {
+  // A missing or partial cost is not free: leave it undefined so the card can
+  // show a dash instead of a confident $0.00.
+  const costKnown = Number.isFinite(block.costUsdTicks)
+    && block.costIsPartial !== true
+    && block.usageIsIncomplete !== true
   const usage = {
     inputTokens: toCount(block.inputTokens),
     outputTokens: toCount(block.outputTokens),
@@ -307,9 +314,10 @@ function grokSessionUsage(block) {
     cacheWriteTokens: toCount(block.cacheCreationTokens),
     reasoningTokens: toCount(block.reasoningTokens),
     modelCalls: toCount(block.modelCalls),
-    costUsd: finiteOr(block.costUsdTicks, 0) / TICKS_PER_USD,
+    costUsd: costKnown ? block.costUsdTicks / TICKS_PER_USD : undefined,
   }
   usage.totalTokens = tokenMix(usage, { cacheInInput: true }).total
+  usage.costKnown = costKnown
   return usage
 }
 
@@ -428,6 +436,9 @@ function readGrokCliUsage(dir) {
   const models = [...byModel.values()].sort((left, right) => right.totalTokens - left.totalTokens)
   const daily = [...byDay.values()].sort((left, right) => (left.date < right.date ? -1 : 1))
   const available = sessionCount > 0
+  // The CLI may omit cost for a session (or mark it partial). Only claim a
+  // cost figure when every counted session actually reported one.
+  const costKnown = sessions.length > 0 && sessions.every((session) => session.costKnown === true)
   // The session file counts cached input inside inputTokens.
   const mix = tokenMix(totals, { cacheInInput: true })
   return {
@@ -447,8 +458,12 @@ function readGrokCliUsage(dir) {
     note: available ? '' : 'no grok session usage recorded yet',
     capabilities: {
       ...empty.capabilities,
-      cost: available,
-      costReason: available ? undefined : 'the Grok CLI has not recorded a session on this host yet',
+      cost: costKnown,
+      costReason: costKnown
+        ? undefined
+        : available
+          ? 'the Grok CLI did not report a cost for these sessions'
+          : 'the Grok CLI has not recorded a session on this host yet',
     },
   }
 }
@@ -1014,7 +1029,9 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
   const plans = {}
 
   const grok = plan.grok
-  if (grok && finiteOr(grok.monthlyBudgetUsd, 0) > 0) {
+  // A cost budget needs a reported cost; skipping keeps a missing figure from
+  // reading as zero spent.
+  if (grok && finiteOr(grok.monthlyBudgetUsd, 0) > 0 && cliUsage?.grok?.capabilities?.cost !== false) {
     try {
       const budget = grok.monthlyBudgetUsd
       const { start } = periodWindow(grok.resetDay, now)
@@ -1337,13 +1354,19 @@ function parseGrokLine(line) {
   if (['thought', 'thinking', 'reasoning'].includes(event?.type) && typeof event.data === 'string') {
     return { reasoning: event.data }
   }
+  const rawStopReason = event?.stopReason ?? event?.stop_reason
+  const stopReason = typeof rawStopReason === 'string'
+    ? (['length', 'max_tokens', 'max-tokens'].includes(rawStopReason) ? 'max_tokens' : rawStopReason)
+    : undefined
   if (event?.type === 'usage' && event.usage && typeof event.usage === 'object') {
-    return { usage: grokUsage(event.usage) }
+    return { usage: grokUsage(event.usage), ...(stopReason && { stopReason }) }
   }
   if (event?.type === 'end' || event?.type === 'result') {
     const cost = firstNumber(event.total_cost_usd, event.cost_usd, event.cost)
     const usage = event.usage && typeof event.usage === 'object' ? grokUsage(event.usage) : undefined
-    if (cost !== undefined || usage) return { cost, usage }
+    // The final `end`/`result` carries the turn's stop reason; dropping it
+    // turned max-token truncation into a clean "stop".
+    if (cost !== undefined || usage || stopReason) return { cost, usage, stopReason }
   }
   const update = event?.params?.update ?? event?.update
   if (update && typeof update === 'object') {
@@ -2357,6 +2380,7 @@ class CliAdapter {
     const codexTextItems = new Set()
     let acpCompleted = false
     let acpStopReason
+    let cliStopReason
 
     try {
       const closed = new Promise((resolve) => {
@@ -2443,6 +2467,7 @@ class CliAdapter {
           retryAt = Number.isSafeInteger(parsed.retryAfterMs) && parsed.retryAfterMs > 0
             && parsed.retryAfterMs <= 8.64e15 - Date.now() ? Date.now() + parsed.retryAfterMs : undefined
         }
+        if (parsed?.stopReason) cliStopReason = parsed.stopReason
         if (parsed?.usage) {
           // A route that reports usage per agent step accumulates it. A route
           // that reports one total for the turn replaces it, so nothing is
@@ -2573,7 +2598,7 @@ class CliAdapter {
         costUsd: cost,
         ok: true,
       })
-      yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : acpStopReason === 'max_tokens' ? 'max-tokens' : 'stop' } }
+      yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : (cliStopReason ?? acpStopReason) === 'max_tokens' ? 'max-tokens' : 'stop' } }
     } finally {
       finishCleanup()
     }
@@ -2774,7 +2799,9 @@ const LOGIN = {
   grok: {
     loginArgs: ['login', '--device-auth'],
     statusArgs: ['models'],
-    signedIn: (out) => /logged in/i.test(out) && !/not authenticated/i.test(out),
+    // API-key and deployment-key accounts are usable without an OAuth login.
+    signedIn: (out) => /logged in|signed in|authenticated|using .*api[_ -]?key|deployment key/i.test(out)
+      && !/not (?:logged in|signed in|authenticated)|no credentials|not authenticated/i.test(out),
     note: 'Signs in with your Grok / X Premium account using a device code.',
   },
   codex: {
@@ -3894,14 +3921,17 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
   // Printing 0 claims a measurement the CLI never made.
   const dash = '\u2014'
   if (grokCli?.available !== undefined) {
+    const grokCostKnown = grokCli.capabilities?.cost === true
     cliCards.push(
       `<div class="card"><div class="k">Grok CLI tokens</div><div class="v">${grokCli.available ? compact(grokCli.totalTokens) : dash}</div><div class="k">${
         grokCli.available
           ? `${grokCli.sessionCount} sessions \u00b7 ${compact(grokCli.inputTokens)} in / ${compact(grokCli.outputTokens)} out`
           : escapeHtml(grokCli.note ?? 'unavailable')
       }</div></div>` +
-        `<div class="card"><div class="k">Grok CLI cost</div><div class="v">${grokCli.available ? `$${(grokCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
-          grokCli.available ? 'from grok session usage' : escapeHtml(grokCli.capabilities?.costReason ?? grokCli.note ?? 'unavailable')
+        `<div class="card"><div class="k">Grok CLI cost</div><div class="v">${grokCli.available && grokCostKnown ? `$${(grokCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
+          grokCli.available && grokCostKnown
+            ? 'from grok session usage'
+            : escapeHtml(grokCli.capabilities?.costReason ?? grokCli.note ?? 'unavailable')
         }</div></div>`,
     )
   }

@@ -17,7 +17,7 @@ assertEqual((await selected.resolveModel('codex','test-codex')).reasoning.effort
 assertMatch((await drain(selected,{...turn('opencode','opencode/free'),reasoningEffort:'--auto'})).error,/Unsupported reasoning option/,'unsupported options fail before launching a CLI')
 const preferenceRoutes = selected.config.providers
 assertEqual(preferenceRoutes.opencode.buildArgs('opencode/free','hello',undefined,{variant:'low'}).slice(0,3),['run','--model','opencode/free#low'],'OpenCode gets its native variant selector')
-assertEqual(preferenceRoutes.grok.buildArgs('grok-4.7','hello',undefined,{effort:'high',images:['fixture.png']}).slice(0,3),['--reasoning-effort','high','agent'],'Grok image turns retain the effort flag')
+assertEqual(preferenceRoutes.grok.buildArgs('grok-4.7','hello',undefined,{effort:'high',images:['fixture.png']}),['agent','--reasoning-effort','high','-m','grok-4.7','stdio'],'Grok agent mode receives effort after the subcommand')
 assertEqual(preferenceRoutes.codex.buildArgs('test-codex','hello',undefined,{effort:'low',serviceTier:'priority'}).slice(0,5),['exec','-c','service_tier=\"priority\"','-c','model_reasoning_effort=\"low\"'],'Codex exec receives its separate tier and effort settings')
 
 const m=mount({providers:{opencode:{bin:process.execPath},grok:false,codex:false}})
