@@ -3047,7 +3047,6 @@ class CliAdapter {
           cliError = ''
           retryAt = undefined
         }
-        if (parsed?.stopReason) cliStopReason = parsed.stopReason
         if (parsed?.usage) {
           // A route that reports usage per agent step accumulates it. A route
           // that reports one total for the turn replaces it, so nothing is
