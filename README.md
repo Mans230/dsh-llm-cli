@@ -60,7 +60,7 @@ standalone dashboard; the bundle manifest is required for the embedded panel.
 | `grok` | Grok Build CLI | Uses streaming JSON for text turns and ACP for image input. Sign in with `grok login --device-auth`. |
 | `codex` | OpenAI Codex CLI | Uses `codex app-server` over stdio by default. Sign in with `codex login --device-auth`. |
 | `omp` | omp CLI | Runs `omp -p --mode json` with the prompt on stdin. The picker reads omp's published chat catalog, so model IDs are omp selectors such as `openai-codex/gpt-6.1-sol`. Sign in with `omp login openai-codex-device`, or override `providers.omp.loginArgs` for another upstream provider. |
-| `hermes` | Hermes Agent CLI | Runs `hermes chat --query-file … --format stream-json --oneshot`. The picker reads the configured `model.default`; pin `providers.hermes.models` to offer more. Sign in with `hermes auth add openai-codex --type oauth`, or override `providers.hermes.loginArgs` for another provider. |
+| `hermes` | Hermes Agent CLI | Runs `hermes chat --query-file … --format stream-json --oneshot`. The picker reads the configured `model.default`; pin `providers.hermes.models` to offer more. Sign in with `hermes auth add openai-codex --type oauth --no-browser`, or override `providers.hermes.loginArgs` for another provider. |
 
 The selected CLI handles authentication, inference, and its own agent loop.
 Harness supplies the session workspace and, by default, its system and developer
@@ -95,13 +95,15 @@ binary in the parent session's workspace with a fresh CLI session. It receives
 only the task text — not this conversation, Harness tools, or the parent's
 model — and returns its final answer.
 
-The plugin registers `opencode`, `grok`, and `omp`. Codex delegates through the
-host's `codex` provider (loaded by the Harness base bundle, which owns that name)
-and does not start its own. An existing provider with the same name wins.
+The plugin registers `opencode`, `grok`, `omp`, and `hermes`. Codex delegates
+through the host's `codex` provider (loaded by the Harness base bundle, which
+owns that name) and does not start its own. An existing provider with the same
+name wins.
 
 Set `subagents: false` to register neither the providers nor the tool. The
 optional `providers.<id>.subagentModel` key chooses the model a delegated child
-uses; otherwise the route's `defaultModel` is used.
+uses; otherwise the route's `defaultModel`, its first discovered model, or its
+live `listModels` result is used.
 
 ## Usage dashboard
 
@@ -185,10 +187,10 @@ available to you.
 | `includeSystemPrompt`, `toolBridge` | Set either to `false` to stop forwarding instructions or disable the JSON tool relay, respectively. |
 | `usageFile`, `grokUsageDir`, `codexUsageDir`, `ompUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`; `ompUsageDir` defaults to `~/.omp/agent/sessions`. |
 | `providers.omp.{loginArgs,statusArgs,quotaArgs,modelInfoArgs}` | omp's sign-in provider, status probe, `omp usage --json` caller, and catalog command. The defaults use `openai-codex-device`, `models --json`, `usage --json`, and `models --json`. |
-| `providers.hermes.{loginArgs,statusArgs,quotaArgs,insightsArgs}` | Hermes' sign-in provider, `hermes status` probe, account-window caller, and insights command. Defaults use `auth add openai-codex --type oauth --no-browser`, `status`, `usage --json`, and `insights --days N`. |
-| `providers.hermes.{provider,yolo,reasoningLevels,imageLimit}` | Pass `--provider` for the run, opt into auto-approved commands, restrict the reasoning levels offered in the picker, or change the one-image limit. |
+| `providers.hermes.{loginArgs,statusArgs,quotaArgs,insightsArgs}` | Hermes' sign-in provider, `hermes status` probe, account-window caller, and insights command. Defaults use `auth add openai-codex --type oauth --no-browser`, `status --full`, `usage --json`, and `insights --days N`. |
+| `providers.hermes.{provider,yolo,reasoningLevels}` | Pass `--provider` for the run, opt into auto-approved commands, or restrict the reasoning levels offered in the picker. Hermes accepts one image per request. |
 | `codexModelsCache`, `providers.codex.appServer`, `providers.codex.liveQuota` | Override the Codex model catalog path, use legacy `exec --json`, or disable live quota reads. |
-| `plan.<route>` | Optional budget gauges using `monthlyBudgetUsd`, `monthlyBudgetTokens`, and `resetDay` (1–28). `plan.grok.weeklyPremium` can supply a manual quota snapshot. |
+| `plan.opencode`, `plan.grok`, `plan.omp` | Optional budget gauges using `monthlyBudgetUsd`, `monthlyBudgetTokens`, and `resetDay` (1–28). `plan.grok.weeklyPremium` can supply a manual quota snapshot. |
 | `dashboardToken` | Legacy dashboard access when the host doesn't provide owner-session authentication. Use a token of at least 16 characters. |
 | `autoUpdate`, `updateIntervalMs`, `updateSource`, `updateInstall` | Optional scheduled version checks or updates. Scheduling is off by default. |
 

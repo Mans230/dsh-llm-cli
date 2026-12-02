@@ -1256,8 +1256,11 @@ function parseHermesInsights(stdout, days) {
     daily: [],
     timeline: [],
   }
+  // `days=36500` is the synthetic "all time" request; don't expose it as a
+  // literal day count in the dashboard text.
+  const rangeLabel = days >= 36500 ? 'this range' : `the last ${days} day${days === 1 ? '' : 's'}`
   if (/No sessions found/i.test(text)) {
-    return { ...empty, note: `no Hermes sessions in the last ${days} day${days === 1 ? '' : 's'}` }
+    return { ...empty, note: `no Hermes sessions in ${rangeLabel}` }
   }
   const count = (label) => {
     const match = new RegExp(`${label}:\\s+([\\d,]+)`, 'i').exec(text)
@@ -1267,7 +1270,10 @@ function parseHermesInsights(stdout, days) {
   const inputTokens = count('Input tokens')
   const outputTokens = count('Output tokens')
   const reportedTotal = count('Total tokens')
-  const costMatch = /Estimated:\s+~?\$([\d,]+(?:\.\d+)?)/i.exec(text)
+  // Sub-cent costs render as `~$<0.0001`; keep the bound as the estimate so a
+  // real cost is not reported as unavailable.
+  const costMatch = /Estimated:\s+~?\$<?([\d,]+(?:\.\d+)?)/i.exec(text)
+  const costApprox = /Estimated:\s+~?\$</i.test(text)
   const costUsd = costMatch ? Number(costMatch[1].replace(/,/g, '')) : undefined
   if (sessionCount === undefined && reportedTotal === undefined && inputTokens === undefined && outputTokens === undefined) {
     return { ...empty, note: 'Hermes insights did not report token totals' }
@@ -1283,7 +1289,8 @@ function parseHermesInsights(stdout, days) {
     turns: sessionCount ?? 0,
     sessionCount: sessionCount ?? 0,
     costUsd,
-    note: available ? '' : `no Hermes sessions in the last ${days} day${days === 1 ? '' : 's'}`,
+    costApprox,
+    note: available ? '' : `no Hermes sessions in ${rangeLabel}`,
     capabilities: {
       ...empty.capabilities,
       cost: costUsd !== undefined,
@@ -2376,6 +2383,13 @@ function resolveWindowsShim(bin) {
     pick(assigned, /\.(js|mjs|cjs)$/i) ??
     pick(assigned, /\.exe$/i)
   if (!target) return null
+  // A batch shim can name only an interpreter and pass its script through its
+  // own command line (`python -c`, `python -m`, `node -e`). Launching the bare
+  // interpreter would drop that code, so run the shim itself through cmd.exe.
+  const interpreter = /^(?:node|python|python3|py)\.exe$/i.test(target.split(/[\\/]/).pop() ?? '')
+  if (interpreter) {
+    return { bin: process.env.ComSpec ?? 'cmd.exe', prefix: ['/d', '/s', '/c', bin] }
+  }
   return /\.exe$/i.test(target) ? { bin: target, prefix: [] } : { bin: process.execPath, prefix: [target] }
 }
 
@@ -3132,7 +3146,8 @@ class CliAdapter {
         const allowed = imageLimit === 1 ? 'one image' : `${imageLimit} images`
         throw new Error(`llm-cli: this route supports at most ${allowed} in one message`)
       }
-      const blocks = messageImages.flat().slice(-imageLimit)
+      // slice(-0) would mean "all"; an explicit zero limit attaches none.
+      const blocks = imageLimit > 0 ? messageImages.flat().slice(-imageLimit) : []
       const attachedImages = new Set(blocks)
       const prompt = (taskMode ? options.taskPrompt : buildPrompt(options, this.config.includeSystemPrompt === true, attachedImages)) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
       const images = []
@@ -3737,7 +3752,9 @@ const LOGIN = {
     // Hermes aggregates many providers. The default signs in to the Codex
     // device flow; a profile can override loginArgs for another provider.
     loginArgs: ['auth', 'add', 'openai-codex', '--type', 'oauth', '--no-browser'],
-    statusArgs: ['status'],
+    // The default `status` prints a one-screen summary whose provider list has
+    // no ✓ rows; --full prints the per-provider rows this predicate reads.
+    statusArgs: ['status', '--full'],
     // `hermes status` can write config warnings to stderr; read stdout only.
     signedInStdout: true,
     signedIn: (out) => {
@@ -4962,7 +4979,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
           ? `${hermesCli.sessionCount} sessions \u00b7 ${compact(hermesCli.inputTokens)} in / ${compact(hermesCli.outputTokens)} out \u00b7 whole-day window`
           : escapeHtml(hermesCli.note ?? 'unavailable')
       }</div></div>` +
-        `<div class="card"><div class="k">Hermes estimated cost</div><div class="v">${hermesCli.available && costKnown ? `$${(hermesCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
+        `<div class="card"><div class="k">Hermes estimated cost</div><div class="v">${hermesCli.available && costKnown ? (hermesCli.costApprox || ((hermesCli.costUsd ?? 0) > 0 && (hermesCli.costUsd ?? 0) < 0.01) ? '< $0.01' : `$${(hermesCli.costUsd ?? 0).toFixed(2)}`) : dash}</div><div class="k">${
           hermesCli.available && costKnown
             ? 'from hermes insights'
             : escapeHtml(hermesCli.capabilities?.costReason ?? hermesCli.note ?? 'unavailable')
@@ -5455,6 +5472,11 @@ function normalizeConfig(raw) {
     }
     if (id === 'codex' && merged.sandbox !== undefined && !['read-only', 'workspace-write'].includes(merged.sandbox)) {
       throw new Error('llm-cli: providers.codex.sandbox must be read-only or workspace-write')
+    }
+    if (id === 'hermes') {
+      // `hermes chat --image` takes one path; a larger configured limit would
+      // accept images that are never sent.
+      merged.imageLimit = 1
     }
     providers[id] = merged
   }

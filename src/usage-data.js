@@ -19,8 +19,13 @@ export function modelOptions(data, provider = 'all') {
   const choices = new Map()
   for (const id of Object.keys(CLI_NAMES)) {
     if (provider !== 'all' && provider !== id) continue
-    for (const model of data.cliUsage?.[id]?.models ?? []) choices.set(`${id}:${model.id}`, { provider: id, id: model.id })
-    for (const route of data.routes ?? []) if (route.id === id) {
+    const usage = data.cliUsage?.[id]
+    for (const model of usage?.models ?? []) choices.set(`${id}:${model.id}`, { provider: id, id: model.id })
+    // An available aggregate-only source (Hermes insights) reports no
+    // per-model rows. Offering its route model would select zero measured
+    // usage while "All models" shows the reported totals.
+    const aggregateOnly = usage?.available === true && (usage.models ?? []).length === 0
+    for (const route of data.routes ?? []) if (route.id === id && !aggregateOnly) {
       for (const model of route.models ?? []) choices.set(`${id}:${model.id}`, { provider: id, id: model.id })
     }
   }
@@ -40,8 +45,10 @@ export function selectUsage(data, { provider = 'all', model = 'all', days = 7 } 
   })
   const measured = sources.filter(source => source.measured)
   // A source that does not publish cache counters must not turn an absent
-  // measurement into a confident zero.
-  const cacheAvailable = measured.some(source => source.usage?.capabilities?.cache !== false)
+  // measurement into a confident zero. Mixed coverage is labelled partial.
+  const cacheReported = measured.filter(source => source.usage?.capabilities?.cache !== false)
+  const cacheAvailable = cacheReported.length > 0
+  const cachePartial = cacheReported.length > 0 && cacheReported.length < measured.length
   const totals = measured.reduce((sum, source) => add(sum, source.totals), empty())
   const reportedCost = measured.filter(source => source.usage.capabilities?.cost !== false)
   totals.costUsd = reportedCost.reduce((sum, source) => sum + number(source.totals.costUsd), 0)
@@ -80,5 +87,6 @@ export function selectUsage(data, { provider = 'all', model = 'all', days = 7 } 
     if (source.usage.timelinePrecision === 'session' || source.usage.timelinePrecision === 'mixed') notes.push(`${source.name} history includes session totals grouped by last activity where exact timestamps are unavailable.`)
     return notes
   })
-  return { sources, totals, models, series: [...buckets.values()], hourly, hasData: measured.length > 0, cacheAvailable, costAvailable: reportedCost.length > 0, partialCost: reportedCost.length < measured.length, warnings }
+  if (cachePartial) warnings.push('Cache reads are partial: some selected CLIs do not report a cache counter.')
+  return { sources, totals, models, series: [...buckets.values()], hourly, hasData: measured.length > 0, cacheAvailable, cachePartial, costAvailable: reportedCost.length > 0, partialCost: reportedCost.length < measured.length, warnings }
 }

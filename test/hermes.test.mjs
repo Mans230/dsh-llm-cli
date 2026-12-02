@@ -186,6 +186,15 @@ const freeInsights = parseHermesInsights(
 assertEqual(freeInsights.capabilities.cost, false, 'a subscription-only window reports no fabricated cost')
 assertMatch(freeInsights.capabilities.costReason, /no estimated cost/, 'the missing cost explains itself')
 
+const subCent = parseHermesInsights(
+  ['Sessions: 1', 'Input tokens: 10', 'Output tokens: 1', 'Total tokens: 11', 'Estimated: ~$<0.0001'].join('\n'),
+  7,
+)
+assertEqual(subCent.capabilities.cost, true, 'a sub-cent estimate is still a reported cost')
+assertEqual(subCent.costUsd, 0.0001, 'the sub-cent bound is kept')
+assertEqual(subCent.costApprox, true, 'the estimate is marked approximate')
+assertMatch(parseHermesInsights('No sessions found', 36500).note, /this range/, 'all-time empty usage does not say 36500 days')
+
 const cli = await adapter.cliUsage(0)
 assertEqual(cli.hermes.available, true, 'cli usage carries Hermes insights')
 assertEqual(cli.hermes.totalTokens, 1700, 'cli usage carries the whole-day token total')
@@ -243,6 +252,20 @@ const fallback = await Promise.race([
 ])
 assert(Array.isArray(fallback), 'a missing Hermes binary does not leave model discovery hanging')
 assertEqual(fallback.length, 0, 'a missing binary and no pinned models leaves the picker empty instead of spawning interactive Hermes')
+
+const defaultStatus = new SignInManager({ cwd: root, providers: { hermes: { bin: process.execPath } } })
+assertEqual(defaultStatus.routeFor('hermes').statusArgs, ['status', '--full'], 'the default status probe reads provider rows')
+
+const clampedImages = mount({
+  providers: {
+    grok: false,
+    codex: false,
+    opencode: false,
+    omp: false,
+    hermes: { bin: process.execPath, imageLimit: 3 },
+  },
+})
+assertEqual(clampedImages.adapter.config.providers.hermes.imageLimit, 1, 'Hermes is clamped to its one-image transport')
 
 const signedIn = new SignInManager({
   cwd: root,
