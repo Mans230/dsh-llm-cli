@@ -122,15 +122,25 @@ function defaultRoutes() {
       contextWindowCap: 500000,
       preserveFreeContext: true,
       defaultModel: 'opencode/deepseek-v4.1-flash-free',
+      // `opencode run --file` rejects attachments larger than 10 MiB.
+      imageMaxBytes: 10 * 1024 * 1024,
       parseList: parseOpencodeList,
       parseLine: parseOpencodeLine,
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         if (execution.variant) model = `${model}#${execution.variant}`
+        // --thinking enables reasoning events in --format json; --archived keeps
+        // scripted turns out of the interactive session picker.
+        const flags = ['run', '--model', model, '--format', 'json', '--thinking', '--archived']
         return execution.images?.length
-          ? ['run', '--model', model, '--format', 'json', promptFile ? `Read the conversation transcript at ${promptFile}. ${NEXT_REPLY_INSTRUCTION}` : prompt, '--file', execution.images[0]]
+          ? [
+              ...flags,
+              promptFile ? `The attached files include the conversation transcript. ${NEXT_REPLY_INSTRUCTION}` : prompt,
+              '--file', execution.images[0],
+              ...(promptFile ? ['--file', promptFile] : []),
+            ]
           : promptFile
-          ? ['run', '--model', model, '--format', 'json', `The attached file is the conversation transcript. ${NEXT_REPLY_INSTRUCTION}`, '--file', promptFile]
-          : ['run', '--model', model, '--format', 'json', prompt]
+          ? [...flags, `The attached file is the conversation transcript. ${NEXT_REPLY_INSTRUCTION}`, '--file', promptFile]
+          : [...flags, prompt]
       },
     },
     grok: {
@@ -867,24 +877,35 @@ function toOpencodeCliUsage(stats, args, scopeDays) {
       variant: variant ?? 'default',
       steps: toCount(entry?.steps),
       inputTokens: toCount(entry?.tokens?.input),
-      outputTokens: toCount(entry?.tokens?.output),
+      // OpenCode's `output` is visible output only; reasoning is reported
+      // beside it but is still produced output.
+      outputTokens: toCount(entry?.tokens?.output) + toCount(entry?.tokens?.reasoning),
       cacheReadTokens: toCount(entry?.tokens?.cache?.read),
       cacheWriteTokens: toCount(entry?.tokens?.cache?.write),
       reasoningTokens: toCount(entry?.tokens?.reasoning),
       totalTokens:
         toCount(entry?.tokens?.input) +
         toCount(entry?.tokens?.output) +
-        toCount(entry?.tokens?.cache?.read),
+        toCount(entry?.tokens?.reasoning) +
+        toCount(entry?.tokens?.cache?.read) +
+        toCount(entry?.tokens?.cache?.write),
       costUsd: finiteOr(entry?.cost, 0),
       turns: toCount(entry?.steps),
     }
   })
   const tools = stats?.tools ?? null
+  const inputTokens = toCount(tokens.input)
+  const visibleOutputTokens = toCount(tokens.output)
+  const reasoningTokens = toCount(tokens.reasoning)
+  const cacheReadTokens = toCount(tokens.cache?.read)
+  const cacheWriteTokens = toCount(tokens.cache?.write)
   const mix = tokenMix(
     {
-      inputTokens: toCount(tokens.input),
-      outputTokens: toCount(tokens.output),
-      cacheReadTokens: toCount(tokens.cache?.read),
+      // Cache writes sit beside input in OpenCode's accounting; fold them into
+      // the input slice so the parts still add up to the whole.
+      inputTokens: inputTokens + cacheWriteTokens,
+      outputTokens: visibleOutputTokens + reasoningTokens,
+      cacheReadTokens,
     },
     { cacheInInput: false },
   )
@@ -892,19 +913,19 @@ function toOpencodeCliUsage(stats, args, scopeDays) {
     available: true,
     source: `opencode ${args.join(' ')}`,
     args,
-    // `opencode stats --days` takes whole days, so a sub-day window is served
-    // at the smallest scope it can offer. The caller reports the difference.
+    // `--days N` covers N calendar days including today. The caller offsets
+    // the request so a trailing window is fully covered.
     scopeDays: scopeDays ?? 0,
     from: finiteOr(stats?.range?.from, 0),
     to: finiteOr(stats?.range?.to, 0),
     sessions: toCount(stats?.sessions),
     prompts: toCount(stats?.prompts),
     steps: toCount(stats?.steps),
-    inputTokens: toCount(tokens.input),
-    outputTokens: toCount(tokens.output),
-    cacheReadTokens: toCount(tokens.cache?.read),
-    cacheWriteTokens: toCount(tokens.cache?.write),
-    reasoningTokens: toCount(tokens.reasoning),
+    inputTokens,
+    outputTokens: visibleOutputTokens + reasoningTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
     totalTokens: mix.total,
     mix,
     costUsd: finiteOr(stats?.cost, 0),
@@ -1284,6 +1305,10 @@ function parseOpencodeLine(line) {
   if (event?.type === 'text' && typeof event.part?.text === 'string' && event.part.text.length > 0) {
     return { text: event.part.text }
   }
+  // `--thinking` adds reasoning events beside text events in --format json.
+  if (event?.type === 'reasoning' && typeof event.part?.text === 'string' && event.part.text.length > 0) {
+    return { reasoning: event.part.text }
+  }
   if (event?.type === 'step_finish') {
     const tokens = event.part?.tokens
     const cost = Number.isFinite(event.part?.cost) ? event.part.cost : undefined
@@ -1291,7 +1316,7 @@ function parseOpencodeLine(line) {
       return {
         usage: {
           inputTokens: toCount(tokens.input),
-          outputTokens: toCount(tokens.output),
+          outputTokens: toCount(tokens.output) + toCount(tokens.reasoning),
           cacheReadTokens: toCount(tokens.cache?.read),
           cacheWriteTokens: toCount(tokens.cache?.write),
           reasoningTokens: toCount(tokens.reasoning),
@@ -1801,7 +1826,10 @@ class CliAdapter {
     if (this.signIn) {
       try {
         const status = await this.signIn.status(provider)
-        if (!status.signedIn) {
+        // Free-model routes (OpenCode) mark sign-in optional: an empty answer
+        // must not start a device login the user does not need.
+        const optional = LOGIN[provider]?.optional === true
+        if (!status.signedIn && !optional) {
           const started = await this.signIn.start(provider, signal)
           const where = started.url
             ? `Open ${started.url}${started.code ? ` and confirm code ${started.code}` : ''}`
@@ -2029,8 +2057,11 @@ class CliAdapter {
     const now = Date.now()
     const cached = this.cliUsageCache.get(windowDays)
     if (cached && now - cached.at < CLI_USAGE_TTL_MS) return cached.value
+    // `opencode stats --days N` covers N calendar days including today, not a
+    // trailing N*24h range. One extra day makes short ranges fully covered.
+    const statsDays = windowDays > 0 ? Math.ceil(windowDays) + 1 : 0
     const daysArg =
-      windowDays > 0 ? statsArgsForDays(this.config.providers.opencode?.statsArgs, windowDays) : undefined
+      statsDays > 0 ? statsArgsForDays(this.config.providers.opencode?.statsArgs, statsDays) : undefined
     const value = {
       grok: null,
       opencode: null,
@@ -2091,7 +2122,7 @@ class CliAdapter {
           this.config.cwd,
           30000,
           daysArg,
-          windowDays > 0 ? Math.max(1, Math.ceil(windowDays)) : 0,
+          statsDays,
         )
       } catch (error) {
         value.opencode = {
@@ -2250,14 +2281,17 @@ class CliAdapter {
       const images = []
       const imageContent = []
       // Only Grok's ACP transport consumes inline base64; the file-path routes
-      // must not allocate a second 20 MiB copy per image.
+      // must not allocate a second copy per image.
       const needsInlineImage = provider === 'grok' && route.imageTransport === 'acp'
+      const imageMaxBytes = route.imageMaxBytes ?? 20 * 1024 * 1024
       for (const block of blocks) {
         const store = this.attachments ?? this.ctx.attachments
         if (!store?.readImage || !block.attachment) throw new Error('llm-cli: image bytes require the DSH attachment service; the image was not replaced by text')
         const stored = await store.readImage(block.attachment)
         const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }[stored?.ref?.mediaType]
-        if (!extension || !(stored.data instanceof Uint8Array) || stored.data.length > 20 * 1024 * 1024) throw new Error('llm-cli: unsupported or oversized image attachment')
+        if (!extension || !(stored.data instanceof Uint8Array) || stored.data.length > imageMaxBytes) {
+          throw new Error(`llm-cli: unsupported or oversized image attachment (this route accepts up to ${Math.round(imageMaxBytes / (1024 * 1024))} MiB)`)
+        }
         promptDir ??= mkdtempSync(join(tmpdir(), 'dsh-llm-cli-'))
         const file = join(promptDir, `image-${images.length}.${extension}`)
         writeFileSync(file, stored.data, { mode: 0o600 })
