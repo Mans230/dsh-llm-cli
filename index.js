@@ -32,7 +32,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -129,20 +129,31 @@ function defaultRoutes() {
       contextWindowCap: 500000,
       preserveFreeContext: true,
       defaultModel: 'opencode/deepseek-v4.1-flash-free',
+      // `opencode run --file` rejects attachments larger than 10 MiB.
+      imageMaxBytes: 10 * 1024 * 1024,
       parseList: parseOpencodeList,
       parseLine: parseOpencodeLine,
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         if (execution.variant) model = `${model}#${execution.variant}`
+        // --thinking enables reasoning events in --format json; --archived keeps
+        // scripted turns out of the interactive session picker.
+        const flags = ['run', '--model', model, '--format', 'json', '--thinking', '--archived']
         return execution.images?.length
-          ? ['run', '--model', model, '--format', 'json', promptFile ? `Read the conversation transcript at ${promptFile}. ${NEXT_REPLY_INSTRUCTION}` : prompt, '--file', execution.images[0]]
+          ? [
+              ...flags,
+              promptFile ? `The attached files include the conversation transcript. ${NEXT_REPLY_INSTRUCTION}` : prompt,
+              '--file', execution.images[0],
+              ...(promptFile ? ['--file', promptFile] : []),
+            ]
           : promptFile
-          ? ['run', '--model', model, '--format', 'json', `The attached file is the conversation transcript. ${NEXT_REPLY_INSTRUCTION}`, '--file', promptFile]
-          : ['run', '--model', model, '--format', 'json', prompt]
+          ? [...flags, `The attached file is the conversation transcript. ${NEXT_REPLY_INSTRUCTION}`, '--file', promptFile]
+          : [...flags, prompt]
       },
     },
     grok: {
       displayName: 'Grok (CLI)',
-      bin: [profilePath('.grok', 'bin', 'grok.exe'), 'grok'],
+      // POSIX installs publish `~/.grok/bin/grok` without the Windows suffix.
+      bin: [profilePath('.grok', 'bin', 'grok.exe'), profilePath('.grok', 'bin', 'grok'), 'grok'],
       listArgs: ['models'],
       defaultModel: 'grok-4.7',
       parseList: parseGrokList,
@@ -151,7 +162,8 @@ function defaultRoutes() {
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         const effort = execution.effort ? ['--reasoning-effort', execution.effort] : []
         return execution.images?.length
-          ? [...effort, 'agent', '-m', model, 'stdio']
+          // Agent mode parses --reasoning-effort on the `agent` subcommand.
+          ? ['agent', ...effort, '-m', model, 'stdio']
           : promptFile
           ? [...effort, '--prompt-file', promptFile, '-m', model, '--output-format', 'streaming-json']
           : [...effort, '-p', prompt, '-m', model, '--output-format', 'streaming-json']
@@ -376,6 +388,11 @@ function finiteOr(value, fallback) {
  * of its own, so the total is derived from the counters.
  */
 function grokSessionUsage(block) {
+  // A missing or partial cost is not free: leave it undefined so the card can
+  // show a dash instead of a confident $0.00.
+  const costKnown = Number.isFinite(block.costUsdTicks)
+    && block.costIsPartial !== true
+    && block.usageIsIncomplete !== true
   const usage = {
     inputTokens: toCount(block.inputTokens),
     outputTokens: toCount(block.outputTokens),
@@ -383,9 +400,10 @@ function grokSessionUsage(block) {
     cacheWriteTokens: toCount(block.cacheCreationTokens),
     reasoningTokens: toCount(block.reasoningTokens),
     modelCalls: toCount(block.modelCalls),
-    costUsd: finiteOr(block.costUsdTicks, 0) / TICKS_PER_USD,
+    costUsd: costKnown ? block.costUsdTicks / TICKS_PER_USD : undefined,
   }
   usage.totalTokens = tokenMix(usage, { cacheInInput: true }).total
+  usage.costKnown = costKnown
   return usage
 }
 
@@ -397,27 +415,26 @@ function grokSessionUsage(block) {
  * `costUsdTicks` is cost in units of 1e-10 USD.
  */
 const GROK_SESSION_CACHE_MAX = 4000
-/** file path -> { key: `<mtimeMs>:<size>`, value: parsed JSON | null } */
+/** file path -> { key: content digest, value: parsed JSON | null } */
 const grokSessionCache = new Map()
 
 /**
- * Parse one Grok `usage.json` file, cached against its mtime and size. A full
- * dashboard refresh walks every session on the account, so re-reading and
- * re-parsing unchanged files would make page cost grow with history.
+ * Parse one Grok `usage.json` file. Reuse the parsed value when bytes match:
+ * a same-size rewrite can leave the filesystem timestamp unchanged.
  */
 function readGrokSessionFile(file) {
-  let key
+  let text
   try {
-    const stat = statSync(file)
-    key = `${stat.mtimeMs}:${stat.size}`
+    text = readFileSync(file, 'utf8')
   } catch {
     return null
   }
+  const key = createHash('sha256').update(text).digest('hex')
   const cached = grokSessionCache.get(file)
   if (cached && cached.key === key) return cached.value
   let value
   try {
-    value = JSON.parse(readFileSync(file, 'utf8'))
+    value = JSON.parse(text)
   } catch {
     value = null
   }
@@ -504,6 +521,8 @@ function readGrokCliUsage(dir) {
   const models = [...byModel.values()].sort((left, right) => right.totalTokens - left.totalTokens)
   const daily = [...byDay.values()].sort((left, right) => (left.date < right.date ? -1 : 1))
   const available = sessionCount > 0
+  // The CLI may omit cost for a session (or mark it partial). Only claim a
+  // cost figure when every counted session actually reported one.
   // The session file counts cached input inside inputTokens.
   const mix = tokenMix(totals, { cacheInInput: true })
   return {
@@ -521,11 +540,18 @@ function readGrokCliUsage(dir) {
     models,
     daily,
     note: available ? '' : 'no grok session usage recorded yet',
-    capabilities: {
-      ...empty.capabilities,
-      cost: available,
-      costReason: available ? undefined : 'the Grok CLI has not recorded a session on this host yet',
-    },
+    capabilities: grokCostCapabilities(empty.capabilities, sessions),
+  }
+}
+
+function grokCostCapabilities(capabilities, sessions) {
+  const cost = sessions.length > 0 && sessions.every((session) => session.costKnown === true)
+  return {
+    ...capabilities,
+    cost,
+    costReason: cost ? undefined : sessions.length > 0
+      ? 'the Grok CLI did not report a cost for these sessions'
+      : 'no Grok sessions were recorded in this range',
   }
 }
 
@@ -537,7 +563,9 @@ function readGrokCliUsage(dir) {
  * billing period.
  */
 function windowGrokUsage(full, sinceMs, windowDays = 0) {
-  return windowCliUsage(full, sinceMs, 'grok', windowDays)
+  const window = windowCliUsage(full, sinceMs, 'grok', windowDays)
+  if (!window?.sessions || !(sinceMs > 0)) return window
+  return { ...window, capabilities: grokCostCapabilities(full.capabilities, window.sessions) }
 }
 
 /**
@@ -656,24 +684,24 @@ function codexTimelinePrecision(events) {
  * offered; hidden ones (internal reviewers) are skipped.
  */
 const CODEX_CATALOG_CACHE_MAX = 32
-/** file path -> { key: `<mtimeMs>:<size>`, value: offered models }. */
+/** file path -> { key: content digest, value: offered models }. */
 const codexCatalogCache = new Map()
 
 function readCodexCatalog(file) {
   const path = file ?? profilePath('.codex', 'models_cache.json')
   if (!path) return []
-  let key
+  let text
   try {
-    const stat = statSync(path)
-    key = `${stat.mtimeMs}:${stat.size}`
+    text = readFileSync(path, 'utf8')
   } catch {
     return []
   }
+  const key = createHash('sha256').update(text).digest('hex')
   const cached = codexCatalogCache.get(path)
   if (cached && cached.key === key) return cached.value
   let value = []
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    const parsed = JSON.parse(text)
     const list = Array.isArray(parsed?.models) ? parsed.models : []
     value = list.filter(
       (model) =>
@@ -1201,24 +1229,35 @@ function toOpencodeCliUsage(stats, args, scopeDays) {
       variant: variant ?? 'default',
       steps: toCount(entry?.steps),
       inputTokens: toCount(entry?.tokens?.input),
-      outputTokens: toCount(entry?.tokens?.output),
+      // OpenCode's `output` is visible output only; reasoning is reported
+      // beside it but is still produced output.
+      outputTokens: toCount(entry?.tokens?.output) + toCount(entry?.tokens?.reasoning),
       cacheReadTokens: toCount(entry?.tokens?.cache?.read),
       cacheWriteTokens: toCount(entry?.tokens?.cache?.write),
       reasoningTokens: toCount(entry?.tokens?.reasoning),
       totalTokens:
         toCount(entry?.tokens?.input) +
         toCount(entry?.tokens?.output) +
-        toCount(entry?.tokens?.cache?.read),
+        toCount(entry?.tokens?.reasoning) +
+        toCount(entry?.tokens?.cache?.read) +
+        toCount(entry?.tokens?.cache?.write),
       costUsd: finiteOr(entry?.cost, 0),
       turns: toCount(entry?.steps),
     }
   })
   const tools = stats?.tools ?? null
+  const inputTokens = toCount(tokens.input)
+  const visibleOutputTokens = toCount(tokens.output)
+  const reasoningTokens = toCount(tokens.reasoning)
+  const cacheReadTokens = toCount(tokens.cache?.read)
+  const cacheWriteTokens = toCount(tokens.cache?.write)
   const mix = tokenMix(
     {
-      inputTokens: toCount(tokens.input),
-      outputTokens: toCount(tokens.output),
-      cacheReadTokens: toCount(tokens.cache?.read),
+      // Cache writes sit beside input in OpenCode's accounting; fold them into
+      // the input slice so the parts still add up to the whole.
+      inputTokens: inputTokens + cacheWriteTokens,
+      outputTokens: visibleOutputTokens + reasoningTokens,
+      cacheReadTokens,
     },
     { cacheInInput: false },
   )
@@ -1226,19 +1265,19 @@ function toOpencodeCliUsage(stats, args, scopeDays) {
     available: true,
     source: `opencode ${args.join(' ')}`,
     args,
-    // `opencode stats --days` takes whole days, so a sub-day window is served
-    // at the smallest scope it can offer. The caller reports the difference.
+    // `--days N` covers N calendar days including today. The caller offsets
+    // the request so a trailing window is fully covered.
     scopeDays: scopeDays ?? 0,
     from: finiteOr(stats?.range?.from, 0),
     to: finiteOr(stats?.range?.to, 0),
     sessions: toCount(stats?.sessions),
     prompts: toCount(stats?.prompts),
     steps: toCount(stats?.steps),
-    inputTokens: toCount(tokens.input),
-    outputTokens: toCount(tokens.output),
-    cacheReadTokens: toCount(tokens.cache?.read),
-    cacheWriteTokens: toCount(tokens.cache?.write),
-    reasoningTokens: toCount(tokens.reasoning),
+    inputTokens,
+    outputTokens: visibleOutputTokens + reasoningTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
     totalTokens: mix.total,
     mix,
     costUsd: finiteOr(stats?.cost, 0),
@@ -1348,14 +1387,16 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
   const plans = {}
 
   const grok = plan.grok
-  if (grok && finiteOr(grok.monthlyBudgetUsd, 0) > 0) {
+  const grokSessions = cliUsage?.grok?.sessions ?? []
+  const { start: grokPeriodStart } = periodWindow(grok?.resetDay, now)
+  const grokPeriodSessions = grokSessions.filter((session) => (session.endedAt ?? 0) >= grokPeriodStart)
+  // Missing cost in another billing period cannot make this period incomplete.
+  if (grok && finiteOr(grok.monthlyBudgetUsd, 0) > 0 && grokSessions.length > 0
+    && grokPeriodSessions.every((session) => Number.isFinite(session.costUsd))) {
     try {
       const budget = grok.monthlyBudgetUsd
-      const { start } = periodWindow(grok.resetDay, now)
       const period = blankUsage()
-      for (const session of cliUsage?.grok?.sessions ?? []) {
-        if ((session.endedAt ?? 0) >= start) addUsage(period, session)
-      }
+      for (const session of grokPeriodSessions) addUsage(period, session)
       const used = period.costUsd
       plans.grok = {
         enabled: true,
@@ -1367,7 +1408,7 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
         periodTokens: period.totalTokens,
         periodTurns: period.turns,
         resetDay: finiteOr(grok.resetDay, 1),
-        periodStart: start,
+        periodStart: grokPeriodStart,
         note: 'Your own budget for the Grok account — the CLI publishes no real quota.',
       }
     } catch {
@@ -1651,6 +1692,10 @@ function parseOpencodeLine(line) {
   if (event?.type === 'text' && typeof event.part?.text === 'string' && event.part.text.length > 0) {
     return { text: event.part.text }
   }
+  // `--thinking` adds reasoning events beside text events in --format json.
+  if (event?.type === 'reasoning' && typeof event.part?.text === 'string' && event.part.text.length > 0) {
+    return { reasoning: event.part.text }
+  }
   if (event?.type === 'step_finish') {
     const tokens = event.part?.tokens
     const cost = Number.isFinite(event.part?.cost) ? event.part.cost : undefined
@@ -1658,7 +1703,7 @@ function parseOpencodeLine(line) {
       return {
         usage: {
           inputTokens: toCount(tokens.input),
-          outputTokens: toCount(tokens.output),
+          outputTokens: toCount(tokens.output) + toCount(tokens.reasoning),
           cacheReadTokens: toCount(tokens.cache?.read),
           cacheWriteTokens: toCount(tokens.cache?.write),
           reasoningTokens: toCount(tokens.reasoning),
@@ -1704,13 +1749,19 @@ function parseGrokLine(line) {
   if (['thought', 'thinking', 'reasoning'].includes(event?.type) && typeof event.data === 'string') {
     return { reasoning: event.data }
   }
+  const rawStopReason = event?.stopReason ?? event?.stop_reason
+  const stopReason = typeof rawStopReason === 'string'
+    ? (['length', 'max_tokens', 'max-tokens'].includes(rawStopReason) ? 'max_tokens' : rawStopReason)
+    : undefined
   if (event?.type === 'usage' && event.usage && typeof event.usage === 'object') {
-    return { usage: grokUsage(event.usage) }
+    return { usage: grokUsage(event.usage), ...(stopReason && { stopReason }) }
   }
   if (event?.type === 'end' || event?.type === 'result') {
     const cost = firstNumber(event.total_cost_usd, event.cost_usd, event.cost)
     const usage = event.usage && typeof event.usage === 'object' ? grokUsage(event.usage) : undefined
-    if (cost !== undefined || usage) return { cost, usage }
+    // The final `end`/`result` carries the turn's stop reason; dropping it
+    // turned max-token truncation into a clean "stop".
+    if (cost !== undefined || usage || stopReason) return { cost, usage, stopReason }
   }
   const update = event?.params?.update ?? event?.update
   if (update && typeof update === 'object') {
@@ -2280,7 +2331,10 @@ class CliAdapter {
     if (this.signIn) {
       try {
         const status = await this.signIn.status(provider)
-        if (!status.signedIn) {
+        // Free-model routes (OpenCode) mark sign-in optional: an empty answer
+        // must not start a device login the user does not need.
+        const optional = LOGIN[provider]?.optional === true
+        if (!status.signedIn && !optional) {
           const started = await this.signIn.start(provider, signal)
           const where = started.url
             ? `Open ${started.url}${started.code ? ` and confirm code ${started.code}` : ''}`
@@ -2539,8 +2593,11 @@ class CliAdapter {
     const now = Date.now()
     const cached = this.cliUsageCache.get(windowDays)
     if (cached && now - cached.at < CLI_USAGE_TTL_MS) return cached.value
+    // `opencode stats --days N` covers N calendar days including today, not a
+    // trailing N*24h range. One extra day makes short ranges fully covered.
+    const statsDays = windowDays > 0 ? Math.ceil(windowDays) + 1 : 0
     const daysArg =
-      windowDays > 0 ? statsArgsForDays(this.config.providers.opencode?.statsArgs, windowDays) : undefined
+      statsDays > 0 ? statsArgsForDays(this.config.providers.opencode?.statsArgs, statsDays) : undefined
     const value = {
       grok: null,
       opencode: null,
@@ -2623,7 +2680,7 @@ class CliAdapter {
           this.config.cwd,
           30000,
           daysArg,
-          windowDays > 0 ? Math.max(1, Math.ceil(windowDays)) : 0,
+          statsDays,
         )
       } catch (error) {
         value.opencode = {
@@ -2801,14 +2858,17 @@ class CliAdapter {
       const images = []
       const imageContent = []
       // Only Grok's ACP transport consumes inline base64; the file-path routes
-      // must not allocate a second 20 MiB copy per image.
+      // must not allocate a second copy per image.
       const needsInlineImage = provider === 'grok' && route.imageTransport === 'acp'
+      const imageMaxBytes = route.imageMaxBytes ?? 20 * 1024 * 1024
       for (const block of blocks) {
         const store = this.attachments ?? this.ctx.attachments
         if (!store?.readImage || !block.attachment) throw new Error('llm-cli: image bytes require the DSH attachment service; the image was not replaced by text')
         const stored = await store.readImage(block.attachment)
         const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }[stored?.ref?.mediaType]
-        if (!extension || !(stored.data instanceof Uint8Array) || stored.data.length > 20 * 1024 * 1024) throw new Error('llm-cli: unsupported or oversized image attachment')
+        if (!extension || !(stored.data instanceof Uint8Array) || stored.data.length > imageMaxBytes) {
+          throw new Error(`llm-cli: unsupported or oversized image attachment (this route accepts up to ${Math.round(imageMaxBytes / (1024 * 1024))} MiB)`)
+        }
         promptDir ??= mkdtempSync(join(tmpdir(), 'dsh-llm-cli-'))
         const file = join(promptDir, `image-${images.length}.${extension}`)
         writeFileSync(file, stored.data, { mode: 0o600 })
@@ -3336,7 +3396,9 @@ const LOGIN = {
   grok: {
     loginArgs: ['login', '--device-auth'],
     statusArgs: ['models'],
-    signedIn: (out) => /logged in/i.test(out) && !/not authenticated/i.test(out),
+    // API-key and deployment-key accounts are usable without an OAuth login.
+    signedIn: (out) => /logged in|signed in|authenticated|using .*api[_ -]?key|deployment key/i.test(out)
+      && !/not (?:logged in|signed in|authenticated)|no credentials|not authenticated/i.test(out),
     note: 'Signs in with your Grok / X Premium account using a device code.',
   },
   codex: {
@@ -4484,14 +4546,17 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
   // Printing 0 claims a measurement the CLI never made.
   const dash = '\u2014'
   if (grokCli?.available !== undefined) {
+    const grokCostKnown = grokCli.capabilities?.cost === true
     cliCards.push(
       `<div class="card"><div class="k">Grok CLI tokens</div><div class="v">${grokCli.available ? compact(grokCli.totalTokens) : dash}</div><div class="k">${
         grokCli.available
           ? `${grokCli.sessionCount} sessions \u00b7 ${compact(grokCli.inputTokens)} in / ${compact(grokCli.outputTokens)} out`
           : escapeHtml(grokCli.note ?? 'unavailable')
       }</div></div>` +
-        `<div class="card"><div class="k">Grok CLI cost</div><div class="v">${grokCli.available ? `$${(grokCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
-          grokCli.available ? 'from grok session usage' : escapeHtml(grokCli.capabilities?.costReason ?? grokCli.note ?? 'unavailable')
+        `<div class="card"><div class="k">Grok CLI cost</div><div class="v">${grokCli.available && grokCostKnown ? `$${(grokCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
+          grokCli.available && grokCostKnown
+            ? 'from grok session usage'
+            : escapeHtml(grokCli.capabilities?.costReason ?? grokCli.note ?? 'unavailable')
         }</div></div>`,
     )
   }
