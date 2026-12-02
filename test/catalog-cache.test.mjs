@@ -7,7 +7,7 @@
  * - parsed Grok sessions and the Codex catalog invalidate when the file changes;
  * - a budget plan keeps a profile's custom `opencodeStats.args`.
  */
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { computePlans, readGrokCliUsage } from '../index.js'
@@ -84,15 +84,20 @@ assertEqual(
   'an explicit model reader wins over the catalog',
 )
 
-// Parsed Grok session files follow mtime and size, not a process-long snapshot.
+// Rewrites can keep both mtime and size (for example, within a Windows clock tick).
+const fixedMtime = new Date('2026-01-01T00:00:00Z')
+const rewrite = (file, value) => {
+  writeFileSync(file, JSON.stringify(value))
+  utimesSync(file, fixedMtime, fixedMtime)
+}
 const grokDir = join(root, 'grok')
 const sessionDir = join(grokDir, 'workspace', 'session')
 mkdirSync(sessionDir, { recursive: true })
 const usageFile = join(sessionDir, 'usage.json')
-const writeUsage = (input) => writeFileSync(usageFile, JSON.stringify({
-  updatedAt: new Date().toISOString(),
+const writeUsage = (input) => rewrite(usageFile, {
+  updatedAt: fixedMtime.toISOString(),
   session: { inputTokens: input, outputTokens: 2, turnCount: 1, modelUsage: {} },
-}))
+})
 writeUsage(10)
 assertEqual(readGrokCliUsage(grokDir).totalTokens, 12, 'the first Grok read is parsed')
 writeUsage(20)
@@ -100,10 +105,10 @@ assertEqual(readGrokCliUsage(grokDir).totalTokens, 22, 'an edited Grok session i
 
 // The Codex catalog is cached but still follows a changed file.
 const codexCatalog = join(root, 'models_cache.json')
-writeFileSync(codexCatalog, JSON.stringify({ models: [{ slug: 'm', visibility: 'list', context_window: 100000 }] }))
+rewrite(codexCatalog, { models: [{ slug: 'm', visibility: 'list', context_window: 100000 }] })
 const codex = mount({ providers: { grok: false, opencode: false, codex: { bin: process.execPath, modelsCacheFile: codexCatalog } } })
 assertEqual(codex.adapter.limitsFor('codex', 'm').contextWindow, 100000, 'the Codex catalog is read')
-writeFileSync(codexCatalog, JSON.stringify({ models: [{ slug: 'm', visibility: 'list', context_window: 200000 }] }))
+rewrite(codexCatalog, { models: [{ slug: 'm', visibility: 'list', context_window: 200000 }] })
 assertEqual(codex.adapter.limitsFor('codex', 'm').contextWindow, 200000, 'a rewritten Codex catalog is read again')
 
 // A budget plan must scope the same stats invocation the dashboard uses,

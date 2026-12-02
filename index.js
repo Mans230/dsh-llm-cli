@@ -31,7 +31,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -331,27 +331,26 @@ function grokSessionUsage(block) {
  * `costUsdTicks` is cost in units of 1e-10 USD.
  */
 const GROK_SESSION_CACHE_MAX = 4000
-/** file path -> { key: `<mtimeMs>:<size>`, value: parsed JSON | null } */
+/** file path -> { key: content digest, value: parsed JSON | null } */
 const grokSessionCache = new Map()
 
 /**
- * Parse one Grok `usage.json` file, cached against its mtime and size. A full
- * dashboard refresh walks every session on the account, so re-reading and
- * re-parsing unchanged files would make page cost grow with history.
+ * Parse one Grok `usage.json` file. Reuse the parsed value when bytes match:
+ * a same-size rewrite can leave the filesystem timestamp unchanged.
  */
 function readGrokSessionFile(file) {
-  let key
+  let text
   try {
-    const stat = statSync(file)
-    key = `${stat.mtimeMs}:${stat.size}`
+    text = readFileSync(file, 'utf8')
   } catch {
     return null
   }
+  const key = createHash('sha256').update(text).digest('hex')
   const cached = grokSessionCache.get(file)
   if (cached && cached.key === key) return cached.value
   let value
   try {
-    value = JSON.parse(readFileSync(file, 'utf8'))
+    value = JSON.parse(text)
   } catch {
     value = null
   }
@@ -590,24 +589,24 @@ function codexTimelinePrecision(events) {
  * offered; hidden ones (internal reviewers) are skipped.
  */
 const CODEX_CATALOG_CACHE_MAX = 32
-/** file path -> { key: `<mtimeMs>:<size>`, value: offered models }. */
+/** file path -> { key: content digest, value: offered models }. */
 const codexCatalogCache = new Map()
 
 function readCodexCatalog(file) {
   const path = file ?? profilePath('.codex', 'models_cache.json')
   if (!path) return []
-  let key
+  let text
   try {
-    const stat = statSync(path)
-    key = `${stat.mtimeMs}:${stat.size}`
+    text = readFileSync(path, 'utf8')
   } catch {
     return []
   }
+  const key = createHash('sha256').update(text).digest('hex')
   const cached = codexCatalogCache.get(path)
   if (cached && cached.key === key) return cached.value
   let value = []
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    const parsed = JSON.parse(text)
     const list = Array.isArray(parsed?.models) ? parsed.models : []
     value = list.filter(
       (model) =>
