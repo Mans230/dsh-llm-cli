@@ -6,6 +6,8 @@ All notable changes to this plugin are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0]
+
 ### Added
 
 - Add the `hermes` CLI as a fifth model route. It streams
@@ -68,6 +70,11 @@ All notable changes to this plugin are documented here. The format follows
 - Attach the transcript alongside an image on long OpenCode turns, and stream
   OpenCode reasoning events (`--thinking`).
 - Stop starting an OpenCode device sign-in for an empty turn on a free model.
+- Refresh Grok usage and the Codex catalog even when a same-size file rewrite
+  leaves the filesystem timestamp unchanged.
+- Scope Grok cost availability to the displayed window and billing period.
+- Count only new OMP continuation requests, preferring explicit fork markers
+  when present.
 
 ## [0.7.2]
 
