@@ -41,6 +41,13 @@ All notable changes to this plugin are documented here. The format follows
   the cache limit instead of clearing it, and start route probes in parallel.
 - Honor an abort that races CLI process start, bound diagnostic output, and
   validate malformed CLI argument and model-list inputs.
+- Count OpenCode reasoning as output and include reasoning and cache writes in
+  its totals, so the dashboard, plans and ledger agree with `opencode stats`.
+- Cover trailing OpenCode short ranges by requesting one extra calendar day, and
+  enforce the CLI's 10 MiB attachment limit with a clear error.
+- Attach the transcript alongside an image on long OpenCode turns, and stream
+  OpenCode reasoning events (`--thinking`).
+- Stop starting an OpenCode device sign-in for an empty turn on a free model.
 
 ## [0.7.2]
 

@@ -233,7 +233,7 @@ const dailyView = mount({
 })
 const fiveHours = await describeRoutes(dailyView.adapter, dailyView.adapter.ledger, 5 / 24)
 assertEqual(fiveHours.windowDays, 5 / 24, 'the requested window is a fraction of a day')
-assertEqual(fiveHours.cliUsage.opencode.scopeDays, 1, 'opencode is scoped to its smallest whole day')
+assertEqual(fiveHours.cliUsage.opencode.scopeDays, 2, 'opencode requests enough whole days to cover the window')
 assert(fiveHours.cliUsage.opencode.args.includes('--days'), 'the args carry the day scope')
 const fiveHoursHtml = renderUsageHtml(
   fiveHours,
@@ -248,7 +248,9 @@ assert(fiveHoursHtml.includes('whole days only'), 'the page says the opencode sc
 // --- 4c. The token mix adds up to the view's own total.
 const openView = fiveHours.cliUsage.opencode
 assertEqual(openView.mix.slices.reduce((sum, slice) => sum + slice.value, 0), openView.totalTokens, 'opencode slices sum to its total')
-assertEqual(openView.mix.slices.map((slice) => slice.value), [100, 10, 40], 'opencode counts cache beside input')
+// Output now includes reasoning; cache writes (when present) fold into input
+// so the stack stays equal to the CLI's own total.
+assertEqual(openView.mix.slices.map((slice) => slice.value), [100, 17, 40], 'opencode output includes reasoning')
 const grokFileMix = grokFile.mix.slices.reduce((sum, slice) => sum + slice.value, 0)
 assertEqual(grokFileMix, grokFile.totalTokens, 'grok slices sum to its total')
 assertEqual(
