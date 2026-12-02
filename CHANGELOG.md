@@ -8,6 +8,20 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Added
 
+- Add the `hermes` CLI as a fifth model route. It streams
+  `hermes chat --query-file … --format stream-json`, reads the configured
+  `model.default` (pin `models` for more), forwards the documented reasoning
+  levels, accepts one image, and reports `hermes insights` whole-day totals plus
+  `hermes usage --json` account windows in the dashboard. Sign-in drives
+  `hermes auth add openai-codex --type oauth`; a profile can override
+  `loginArgs` for another provider.
+- Add the `omp` CLI as a fourth model route. It reads omp's published chat
+  catalog for selectors, context/output limits and thinking levels, streams
+  print-mode JSON, accepts up to five image attachments, uses its stdin prompt
+  path for long transcripts, and shows omp's session accounting and reported
+  provider quota windows in the dashboard. Sign-in drives
+  `omp login openai-codex-device`; a profile can override `loginArgs` for
+  another upstream provider.
 - Register every enabled CLI route as a Harness subagent provider and add the
   `cli_subagent` delegation tool. A delegated child runs the CLI in the parent
   workspace with a fresh session and returns only its final answer; a host
@@ -33,6 +47,15 @@ All notable changes to this plugin are documented here. The format follows
   wait for a separate `opencode models` process.
 - Keep only the route-supported recent images attached to a turn, so historical
   images can no longer fail every later OpenCode, Grok or Codex request.
+- Read Hermes sign-in state from `hermes status --full`; the default summary has
+  no per-provider ✓ rows, so a signed-in account read as signed out.
+- Read sub-cent `~$<0.0001` Hermes estimates and show `< $0.01` instead of
+  "no estimated cost" or a rounded `$0.00`.
+- Launch interpreter-only `.cmd` shims through `cmd.exe`, so Hermes' command-file
+  fallback keeps its inline launcher code.
+- Hide an aggregate-only Hermes model from the dashboard model filter, label
+  mixed cache coverage as partial, and label all-time empty usage as "this range".
+- Clamp Hermes to one image and treat an explicit zero image limit as none.
 - Show the provider-context column in the dashboard's published model limits.
 - Cache Grok sessions and the Codex model catalog, evict one Codex rollout at
   the cache limit instead of clearing it, and start route probes in parallel.

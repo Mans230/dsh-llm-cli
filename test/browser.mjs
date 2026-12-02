@@ -26,10 +26,14 @@ const full = {
   grok: usage('grok', ['grok-4.7', 'grok-fast'], 2),
   opencode: { available: true, scopeDays: 1, totalTokens: 24000, inputTokens: 15000, outputTokens: 5000, cacheReadTokens: 4000, steps: 15, costUsd: 0.1, capabilities: { cost: true }, models: [{ id: 'opencode/free', totalTokens: 24000, inputTokens: 15000, outputTokens: 5000, cacheReadTokens: 4000, costUsd: 0.1, steps: 15 }], daily: [{ date: new Date(now).toISOString().slice(0, 10), steps: 15 }] },
 }
+full.omp = usage('omp', ['openai-codex/gpt-6.1-sol', 'nous/deepseek/deepseek-v4.1-flash-1017'], 3)
+full.omp.quotas = [{ provider: 'openai-codex', account: 4, plan: 'team', limits: [{ id: 'openai-codex:primary', label: '5 hours', usedPercent: 71, remainingPercent: 29, resetsAt: now + 3600000, windowMinutes: 300, status: 'ok' }] }]
+full.hermes = { available: true, totalTokens: 30000, inputTokens: 20000, outputTokens: 10000, cacheReadTokens: 0, turns: 4, sessionCount: 4, costUsd: 0.02, capabilities: { cost: true }, models: [], timeline: [], daily: [], sessions: [] }
+full.hermes.quotas = [{ provider: 'anthropic', account: 'anthropic', plan: 'Pro', limits: [{ id: 'anthropic:session', label: 'Session', usedPercent: 42, resetsAt: now + 3600000, status: 'reported' }] }]
 const payload = days => ({
   generatedAt: now, windowDays: days, turns: 2, providers: [], models: [],
   recent: [{ at: now, model: 'gpt-6.1-sol', provider: 'codex', inputTokens: 400, outputTokens: 20, firstTextMs: 120, ms: 2500, ok: true }, { at: now, model: 'opencode/free', provider: 'opencode', ms: 500, ok: false, error: 'Free usage limit reached. (HTTP 429)', retryAt: now + 3600000 }],
-  cliUsage: { windowDays: days, ...Object.fromEntries(Object.entries(full).map(([id, row]) => [id, id === 'opencode' ? row : windowCliUsage(row, days > 0 ? now - days * 86400000 : 0, id, days)])) },
+  cliUsage: { windowDays: days, ...Object.fromEntries(Object.entries(full).map(([id, row]) => [id, id === 'opencode' || id === 'hermes' ? row : windowCliUsage(row, days > 0 ? now - days * 86400000 : 0, id, days)])) },
   routes: Object.entries(full).map(([id, row]) => ({ id, displayName: id, signedIn: id !== 'grok', usage: { turns: 0, costTurns: 0, costUsd: 0 }, models: [...row.models.map(model => ({ id: model.id, contextWindow: 128000, providerContextWindow: 256000, maxOutputTokens: 16000, source: 'CLI catalog' })), { id: 'unused-model', contextWindow: 128000 }] })),
   plans: { grokWeekly: { usedPercent: 20, resetsAt: now + 86400000 } },
 })
@@ -91,6 +95,17 @@ try {
   await page.getByText(/OpenCode totals cover 1 full day/).waitFor()
   await page.getByLabel('Model filter').selectOption('opencode:unused-model')
   assertEqual(await page.locator('.du-stat strong').first().textContent(), '—', 'unused models do not inherit CLI totals')
+  await page.getByRole('button', { name: 'OMP', exact: true }).click()
+  await page.getByLabel('Model filter').selectOption('omp:openai-codex/gpt-6.1-sol')
+  assert((await page.locator('.du-stat').first().textContent()).includes('openai-codex/gpt-6.1-sol'), 'OMP model drill-down changes scope')
+  await page.getByRole('tab', { name: 'Limits & budgets' }).click()
+  await page.getByText('openai-codex · 5 hours', { exact: true }).waitFor()
+  await page.getByRole('tab', { name: 'Overview', exact: true }).click()
+  await page.getByRole('button', { name: 'Hermes', exact: true }).click()
+  await page.getByText(/Hermes reports whole-period totals/).waitFor()
+  await page.getByRole('tab', { name: 'Limits & budgets' }).click()
+  await page.getByText('anthropic · Session', { exact: true }).waitFor()
+  await page.getByRole('tab', { name: 'Overview', exact: true }).click()
   await page.getByRole('button', { name: 'All CLIs', exact: true }).click()
   await page.getByRole('button', { name: '7d', exact: true }).click()
   await page.getByRole('tab', { name: 'Harness activity' }).click()

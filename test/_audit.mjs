@@ -114,7 +114,7 @@ if(mode === 'hardening'){
     const source=`http://127.0.0.1:${server.address().port}/package.json`
     try{
       host.apply({logger:{info(){},warn(){}},llm:{registerAdapter(){return()=>{}}},inject(){},effect(fn){effects.push(fn())}},
-        {cwd:root,usageFile:join(root,'ledger.json'),autoUpdate:'check',updateIntervalMs:60000,updateSource:source,providers:{grok:false,codex:false,opencode:{bin:process.execPath}}})
+        {cwd:root,usageFile:join(root,'ledger.json'),autoUpdate:'check',updateIntervalMs:60000,updateSource:source,providers:{grok:false,codex:false,hermes:false,opencode:{bin:process.execPath}}})
       const deadline=Date.now()+65000
       while(hits.length<2&&Date.now()<deadline)await new Promise(r=>setTimeout(r,200))
       assert.equal(hits.length,2,'both initial and repeating checks execute')
@@ -197,7 +197,7 @@ if (mode === 'probes') {
     const root=scratch(), effects=[], web=new Set(), tools=[]
     let adapter, names, reads=0
     host.apply({logger:{info(){},warn(){}},llm:{registerAdapter(n,a){names=n;adapter=a}},effect(fn){effects.push(fn())},inject(deps,cb){cb({effect(fn){effects.push(fn())},tools:{register(t){tools.push(t)}},webServer:{register(route){web.add(route);return()=>web.delete(route)}}})}},
-      {cwd:root,usageFile:join(root,'ledger.json'),providers:{opencode:{bin:process.execPath,models:['configured']},grok:false,codex:false}})
+      {cwd:root,usageFile:join(root,'ledger.json'),providers:{opencode:{bin:process.execPath,models:['configured']},grok:false,codex:false,hermes:false}})
     assert.deepEqual(names,['opencode']);assert.equal(web.size,6);assert.equal(tools.length,2)
     assert.deepEqual((await adapter.listModels('opencode')).map(m=>m.id),['configured'])
     assert.equal(adapter.providerInfo('opencode').name,'OpenCode (CLI)')

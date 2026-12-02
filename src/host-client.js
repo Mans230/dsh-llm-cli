@@ -1,12 +1,12 @@
 // Browser half of dsh-llm-cli: the plugin's own page on the Web client.
 //
-// It renders the model routes this plugin serves (the OpenCode and Grok CLIs
+// It renders the model routes this plugin serves (the OpenCode, Grok, Codex, OMP and Hermes CLIs
 // installed on the host), the per-model limits each CLI publishes, and two
 // independent usage views:
 //   * "this harness" — the turns this DSH instance recorded (the /llm-cli
 //     ledger), and
-//   * "CLI-recorded" — what the CLIs themselves account for: the Grok CLI's
-//     persisted per-session token/cost files and `opencode stats`.
+//   * "CLI-recorded" — what the CLIs themselves account for: session files,
+//     provider stats commands and vendor usage reports.
 // The page is registered twice: as a card in the Plugins panel and as a page
 // in Settings. The shared coss ui/Recharts dashboard is bundled at build time.
 //
@@ -216,7 +216,7 @@ window.__ModuleLoader__.load({
         return h(
           'span',
           null,
-          'Model routes served by the OpenCode, Grok and Codex CLIs installed on this host, with published model limits, live Codex quota with recorded fallback, usage charts, and optional usage-plan budgets.',
+          'Model routes served by the OpenCode, Grok, Codex, OMP and Hermes CLIs installed on this host, with published model limits, live provider quotas, usage charts, and optional usage-plan budgets.',
         )
       }
 
@@ -397,7 +397,7 @@ window.__ModuleLoader__.load({
         () =>
           ctx.slots.inject('plugins.item', () =>
             ctx.slots.register(
-              { name: 'plugins.item', id: 'dsh-llm-cli', order: 45, label: 'Grok + Codex + OpenCode (CLI)' },
+              { name: 'plugins.item', id: 'dsh-llm-cli', order: 45, label: 'Grok + Codex + OpenCode + OMP + Hermes (CLI)' },
               LlmCliPage,
             ),
           ),

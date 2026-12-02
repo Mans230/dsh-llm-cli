@@ -5,6 +5,8 @@
  *   opencode  -> the OpenCode CLI  (`opencode run --model <m> --format json`)
  *   grok      -> the Grok Build CLI (`grok -p <prompt> -m <m> --output-format streaming-json`)
  *   codex     -> the OpenAI Codex app-server (streamed JSON-RPC over stdio)
+ *   omp       -> the omp CLI (`omp -p --mode json --model <m>`)
+ *   hermes    -> the Hermes Agent CLI (`hermes chat --query-file ... --format stream-json`)
  *
  * The CLI owns authentication and model access; this adapter only maps the
  * harness message/stream vocabulary onto one headless CLI turn. The CLI agent
@@ -64,6 +66,8 @@ const UPDATE_SOURCE = 'https://raw.githubusercontent.com/Mans230/dsh-llm-cli/mai
 const UPDATE_TTL_MS = 10 * 60 * 1000
 /** Keep only the tail of CLI diagnostics; a chatty CLI must not grow memory without bound. */
 const MAX_DIAGNOSTIC_BYTES = 64 * 1024
+/** A captured catalog/report larger than this is a broken probe, not a payload. */
+const MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 /** How long an install command may run before it is killed. */
 const UPDATE_TIMEOUT_MS = 3 * 60 * 1000
 /** How often an auto-updating install looks for a new version. */
@@ -78,6 +82,18 @@ function appDataPath(...parts) {
 /** Resolve a path under the user profile without importing when it is absent. */
 function profilePath(...parts) {
   const base = process.env.USERPROFILE ?? process.env.HOME
+  return base ? join(base, ...parts) : undefined
+}
+
+/** Resolve a path under %LOCALAPPDATA% without importing when it is absent. */
+function localAppDataPath(...parts) {
+  const base = process.env.LOCALAPPDATA
+  return base ? join(base, ...parts) : undefined
+}
+
+/** Resolve a path under HERMES_HOME without importing when it is absent. */
+function hermesHomePath(...parts) {
+  const base = process.env.HERMES_HOME
   return base ? join(base, ...parts) : undefined
 }
 
@@ -104,6 +120,26 @@ function codexBinCandidates() {
     ),
     profilePath('.codex', 'bin', 'codex.exe'),
     'codex',
+  ].filter(Boolean)
+}
+
+/**
+ * Candidate locations for the Hermes Agent CLI. The Windows source installer
+ * publishes a native launcher under %LOCALAPPDATA%\\hermes\\bin; POSIX source
+ * installs expose a `hermes` symlink in ~/.local/bin. A bare command name is
+ * the last resort so a package-managed or PATH install still resolves.
+ */
+function hermesBinCandidates() {
+  return [
+    hermesHomePath('bin', 'hermes.exe'),
+    hermesHomePath('bin', 'hermes.cmd'),
+    hermesHomePath('bin', 'hermes'),
+    localAppDataPath('hermes', 'bin', 'hermes.exe'),
+    localAppDataPath('hermes', 'bin', 'hermes.cmd'),
+    profilePath('.local', 'bin', 'hermes.exe'),
+    profilePath('.local', 'bin', 'hermes'),
+    profilePath('.hermes', 'bin', 'hermes'),
+    'hermes',
   ].filter(Boolean)
 }
 
@@ -162,6 +198,62 @@ function defaultRoutes() {
           : [...effort, '-p', prompt, '-m', model, '--output-format', 'streaming-json']
       },
     },
+    omp: {
+      displayName: 'OMP (CLI)',
+      bin: [
+        localAppDataPath('Tern', 'omp', 'bin', 'omp.exe'),
+        localAppDataPath('omp', 'omp.exe'),
+        profilePath('.local', 'bin', 'omp.exe'),
+        profilePath('.local', 'bin', 'omp'),
+        'omp',
+      ].filter(Boolean),
+      modelInfoArgs: ['models', '--json'],
+      // The catalog branch fills the picker. If it cannot answer, the generic
+      // discovery step must not spawn `omp` with no arguments (interactive
+      // mode); fall back to defaultModel instead.
+      readModels: () => [],
+      // omp has no generic `auth status`; a usable catalog is the honest
+      // signed-in signal, and the dashboard already needs it for limits.
+      signedInFromCatalog: true,
+      defaultModel: 'openai-codex/gpt-6.1-sol',
+      parseLine: parseOmpLine,
+      // omp reads a piped prompt exactly and accepts @image attachments as
+      // separate argv elements. Stdin avoids both the command-line limit and
+      // omp's 5 MiB text-attachment cap for long transcripts.
+      promptStdin: true,
+      plainTextFallback: false,
+      buildArgs: (model, prompt, promptFile, execution = {}) => {
+        const args = ['-p', '--mode', 'json', '--no-session', '--no-title', '--model', model]
+        if (execution.effort) args.push('--thinking', execution.effort)
+        if (execution.images?.length) args.push(...execution.images.map((file) => `@${file}`))
+        return args
+      },
+    },
+    hermes: {
+      displayName: 'Hermes Agent (CLI)',
+      bin: hermesBinCandidates(),
+      // Hermes has no non-interactive model catalog command. The configured
+      // default model is the one honest answer; pin `models` to offer more.
+      listArgs: ['config', 'get', 'model.default', '--json'],
+      parseList: parseHermesModelList,
+      parseLine: parseHermesLine,
+      // Always write the transcript to a file: Hermes reads it verbatim and
+      // the Windows command line stays far below its length limit.
+      promptMode: 'file',
+      imageLimit: 1,
+      // The documented protocol always ends with a `result`; a process that
+      // exits after partial deltas is a failed turn, not a short answer.
+      terminalEvent: true,
+      buildArgs: (model, prompt, promptFile, execution = {}) => {
+        const query = promptFile ? ['--query-file', promptFile] : ['-q', prompt]
+        const args = ['chat', ...query, '--format', 'stream-json', '--oneshot', '-m', model, '--source', execution.source ?? 'tool']
+        if (execution.provider) args.push('--provider', execution.provider)
+        if (execution.effort) args.push('--reasoning', execution.effort)
+        if (execution.yolo) args.push('--yolo')
+        if (execution.images?.length) args.push('--image', execution.images[0])
+        return args
+      },
+    },
     codex: {
       displayName: 'Codex (CLI)',
       bin: codexBinCandidates(),
@@ -193,6 +285,44 @@ function defaultRoutes() {
       },
     },
   }
+}
+
+/**
+ * The omp CLI publishes its complete chat catalog as JSON, including exact
+ * selectors (`provider/model`), context windows, output limits, thinking levels
+ * and input modalities. The dashboard and model picker read it once per TTL;
+ * `resolveModel` uses the same cache so limits do not need a per-model process.
+ */
+const OMP_CATALOG_TTL_MS = LIST_TTL_MS
+
+/** Read omp's catalog. The adapter owns the per-configuration cache. */
+async function readOmpCatalog(route, cwd) {
+  const { code, stdout } = await runCapture(route, route?.modelInfoArgs ?? ['models', '--json'], {
+    cwd,
+    timeoutMs: 30000,
+  })
+  if (code !== 0) throw new Error(`omp models --json failed (exit ${code ?? 'null'})`)
+  const payload = JSON.parse(stdout)
+  const byModel = {}
+  for (const entry of Array.isArray(payload?.models) ? payload.models : []) {
+    if (!entry || (entry.kind && entry.kind !== 'chat')) continue
+    const id = typeof entry.selector === 'string' && entry.selector.length > 0
+      ? entry.selector
+      : typeof entry.provider === 'string' && typeof entry.id === 'string'
+        ? `${entry.provider}/${entry.id}`
+        : entry.id
+    if (typeof id !== 'string' || id.length === 0) continue
+    byModel[id] = {
+      name: typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id,
+      contextWindow: firstNumber(entry.contextWindow),
+      maxOutputTokens: firstNumber(entry.maxTokens),
+      thinking: Array.isArray(entry.thinking)
+        ? [...new Set(entry.thinking.filter((level) => typeof level === 'string' && level.length > 0))]
+        : [],
+      image: Array.isArray(entry.input) && entry.input.includes('image'),
+    }
+  }
+  return byModel
 }
 
 /**
@@ -647,9 +777,11 @@ function readCodexModelList(file) {
 }
 
 const EFFORT_NAMES = {
-  none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium',
+  off: 'Off', none: 'None', auto: 'Auto', minimal: 'Minimal', low: 'Low', medium: 'Medium',
   high: 'High', xhigh: 'Extra high', max: 'Maximum', ultra: 'Ultra',
 }
+/** The levels `hermes --reasoning` documents; broader UI names stay out. */
+const HERMES_REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const effortName = (id) => Object.hasOwn(EFFORT_NAMES, id) ? EFFORT_NAMES[id] : id
 
 /** Collect `.jsonl` files under `dir` (bounded depth) for the Codex reader. */function collectJsonlFiles(dir, depth = 6) {
@@ -881,6 +1013,416 @@ function readCodexCliUsage(dir) {
     note: sessions.length === 0 ? 'no codex turns recorded yet' : '',
     capabilities: { ...empty.capabilities, cost: false },
   }
+}
+
+/**
+ * omp persists one JSONL transcript per session (and one per subagent) under
+ * `~/.omp/agent/sessions/<encoded-cwd>/`. Each assistant message carries that
+ * model request's token counts, cost and model, so the dashboard can attribute
+ * exact events instead of guessing from a cumulative counter.
+ */
+const OMP_SESSION_CACHE_MAX = 2000
+/** file path -> { key: `<mtimeMs>:<size>`, value: parsed session | null } */
+const ompSessionCache = new Map()
+
+/**
+ * omp's `input`, `cacheRead` and `cacheWrite` are disjoint. The dashboard's
+ * `cacheInInput` view subtracts cache reads only, so both cache reads and
+ * cache writes are folded into input while cache reads stay a visible slice.
+ */
+function ompSessionUsage(usage) {
+  const cacheRead = toCount(usage?.cacheRead)
+  const cacheWrite = toCount(usage?.cacheWrite)
+  const mapped = {
+    inputTokens: toCount(usage?.input) + cacheRead + cacheWrite,
+    outputTokens: toCount(usage?.output),
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    reasoningTokens: toCount(usage?.reasoningTokens),
+    costUsd: finiteOr(usage?.cost?.total, 0),
+  }
+  mapped.totalTokens = tokenMix(mapped, { cacheInInput: true }).total
+  return mapped
+}
+
+function parseOmpSession(file) {
+  let key
+  try {
+    const stat = statSync(file)
+    key = `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return null
+  }
+  const cached = ompSessionCache.get(file)
+  if (cached && cached.key === key) return cached.value
+
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+  const value = { id: '', parentSession: '', startedAt: 0, endedAt: 0, model: '', events: [] }
+  const entries = []
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed[0] !== '{') continue
+    try {
+      entries.push(JSON.parse(trimmed))
+    } catch {
+      /* a partial final line while another process writes is not usage */
+    }
+  }
+  const header = entries.find((event) => event?.type === 'session')
+  if (header) {
+    if (typeof header.id === 'string') value.id = header.id
+    if (typeof header.parentSession === 'string') value.parentSession = header.parentSession
+    const at = Date.parse(header.timestamp ?? '') || 0
+    if (at > 0) value.startedAt = at
+  }
+  // A fork copies its parent's transcript. Its header marks the last inherited
+  // entry; a /tan fork uses a boundary entry instead. Counting inherited
+  // assistant requests again would double every token and cost in the fork.
+  const ids = new Set(entries.map((event) => event?.id).filter((id) => typeof id === 'string'))
+  let inheritedThrough = typeof header?.inheritedThroughEntryId === 'string'
+    ? header.inheritedThroughEntryId
+    : ''
+  if (!inheritedThrough) {
+    const boundary = entries.findIndex((event) => event?.type === 'custom' && event.customType === 'tan-fork-boundary')
+    if (boundary > 0) inheritedThrough = entries[boundary - 1]?.id ?? ''
+  }
+  if (inheritedThrough && !ids.has(inheritedThrough)) inheritedThrough = ''
+  // omp 19.3.0 marks a copied continuation with `continuationOf` and the fork
+  // timestamp instead of `inheritedThroughEntryId`. Copied rows predate the
+  // header, so they are skipped; newer rows after the fork still count.
+  const requestAt = (event) => {
+    if (event?.type === 'message' && event.message?.role === 'assistant') {
+      return firstNumber(event.message.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
+    }
+    if (event?.type === 'model_usage') return Date.parse(event.timestamp ?? '') || 0
+    return 0
+  }
+  const continuationAt = !inheritedThrough && header?.continuationOf
+    ? (Date.parse(header.timestamp ?? '') || 0)
+    : 0
+  let inheriting = inheritedThrough.length > 0
+  for (const event of entries) {
+    if (inheriting) {
+      if (event?.id === inheritedThrough) inheriting = false
+      continue
+    }
+    if (continuationAt > 0) {
+      const inheritedAt = requestAt(event)
+      if (inheritedAt > 0 && inheritedAt <= continuationAt) continue
+    }
+    let usageSource
+    let provider = ''
+    let rawModel = ''
+    let at = 0
+    if (event?.type === 'message' && event.message?.role === 'assistant') {
+      usageSource = event.message.usage
+      provider = typeof event.message.provider === 'string' ? event.message.provider : ''
+      rawModel = typeof event.message.model === 'string' ? event.message.model : ''
+      at = firstNumber(event.message.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
+    } else if (event?.type === 'model_usage') {
+      // Auxiliary billed requests (titles, summaries, background jobs) have no
+      // assistant message of their own in the transcript.
+      usageSource = event.usage
+      provider = typeof event.provider === 'string' ? event.provider : ''
+      rawModel = typeof event.model === 'string' ? event.model : ''
+      at = Date.parse(event.timestamp ?? '') || 0
+    } else {
+      continue
+    }
+    const usage = ompSessionUsage(usageSource)
+    if (usage.totalTokens <= 0) continue
+    const model = rawModel && provider && !rawModel.startsWith(`${provider}/`)
+      ? `${provider}/${rawModel}`
+      : rawModel || 'omp'
+    value.events.push({
+      at,
+      model,
+      ...usage,
+      // Every assistant message is one model request, including tool steps.
+      turns: 1,
+      modelCalls: 1,
+    })
+    if (at > value.endedAt) value.endedAt = at
+    value.model = model
+  }
+  if (value.id.length === 0) value.id = basename(file).replace(/\.jsonl$/i, '')
+  if (value.endedAt === 0) value.endedAt = value.startedAt
+  if (ompSessionCache.size >= OMP_SESSION_CACHE_MAX) {
+    const oldest = ompSessionCache.keys().next().value
+    if (oldest !== undefined) ompSessionCache.delete(oldest)
+  }
+  ompSessionCache.set(file, { key, value })
+  return value
+}
+
+function readOmpCliUsage(dir) {
+  const empty = {
+    ...blankCliUsage('omp session files', {
+      cost: true,
+      rateLimits: true,
+      perStep: false,
+    }),
+    dir: dir ?? '',
+    quotas: [],
+  }
+  if (!dir || !existsSync(dir)) return { ...empty, note: 'omp sessions directory not found' }
+  let files = []
+  try {
+    files = collectJsonlFiles(dir)
+  } catch (error) {
+    return { ...empty, note: `could not read ${dir}: ${error?.message ?? error}` }
+  }
+  if (files.length === 0) return { ...empty, note: 'no omp session files recorded yet' }
+
+  const sessions = []
+  const timeline = []
+  for (const file of files) {
+    const parsed = parseOmpSession(file)
+    if (!parsed || parsed.events.length === 0) continue
+    const scoped = summarizeCodexEvents(parsed.events)
+    sessions.push({
+      id: parsed.id,
+      parentSession: parsed.parentSession,
+      endedAt: parsed.endedAt,
+      model: parsed.model || 'omp',
+      models: scoped.models,
+      ...scoped.totals,
+      timelinePrecision: 'event',
+    })
+    for (const event of parsed.events) timeline.push({ ...event, sessionId: parsed.id })
+  }
+  sessions.sort((left, right) => right.endedAt - left.endedAt)
+  const { totals, models, daily } = summarizeCodexEvents(timeline)
+  const mix = tokenMix(totals, { cacheInInput: true })
+  const available = sessions.length > 0
+  return {
+    ...empty,
+    available,
+    ...totals,
+    totalTokens: mix.total,
+    mix,
+    sessions,
+    sessionCount: sessions.length,
+    models,
+    daily,
+    timeline: timeline.sort((a, b) => a.at - b.at),
+    timelineAttribution: 'per-session',
+    timelinePrecision: 'event',
+    note: available ? '' : 'no omp turns recorded yet',
+    capabilities: { ...empty.capabilities, cost: available, rateLimits: available },
+  }
+}
+
+/**
+ * omp aggregates many upstream providers. `omp usage --json` is the one place
+ * their per-account windows and reset times are exposed. Account emails are
+ * deliberately not copied into the dashboard payload; the credential id (or
+ * the report index) is enough to tell two accounts apart.
+ */
+async function readOmpQuotas(route, cwd, timeoutMs = 15000) {
+  const { code, stdout } = await runCapture(route, route?.quotaArgs ?? ['usage', '--json'], { cwd, timeoutMs })
+  if (code !== 0) throw new Error(`omp usage --json failed (exit ${code ?? 'null'})`)
+  const payload = JSON.parse(stdout)
+  const quotas = []
+  for (const [index, report] of (Array.isArray(payload?.reports) ? payload.reports : []).entries()) {
+    const limits = []
+    for (const limit of Array.isArray(report?.limits) ? report.limits : []) {
+      const amount = limit?.amount ?? {}
+      const usedFraction = firstNumber(amount.usedFraction)
+      const remainingFraction = firstNumber(amount.remainingFraction)
+      const used = firstNumber(amount.used)
+      const total = firstNumber(amount.limit)
+      const usedPercent = usedFraction !== undefined
+        ? Math.max(0, Math.min(100, usedFraction * 100))
+        : remainingFraction !== undefined
+          ? Math.max(0, Math.min(100, 100 - remainingFraction * 100))
+          : amount.unit === 'percent' && used !== undefined
+            ? Math.max(0, Math.min(100, used))
+            : used !== undefined && total > 0
+              ? Math.max(0, Math.min(100, (used / total) * 100))
+              : undefined
+      const remainingPercent = remainingFraction !== undefined
+        ? Math.max(0, Math.min(100, remainingFraction * 100))
+        : usedPercent !== undefined ? Math.max(0, 100 - usedPercent) : undefined
+      const resetsAt = firstNumber(limit?.window?.resetsAt)
+      limits.push({
+        id: typeof limit?.id === 'string' ? limit.id : `limit-${index}`,
+        label: typeof limit?.label === 'string' ? limit.label : 'usage limit',
+        usedPercent,
+        remainingPercent,
+        resetsAt: resetsAt !== undefined ? resetsAt : undefined,
+        windowMinutes: firstNumber(limit?.window?.durationMs) !== undefined
+          ? Math.max(1, Math.round(limit.window.durationMs / 60000))
+          : undefined,
+        status: typeof limit?.status === 'string' ? limit.status : undefined,
+      })
+    }
+    if (limits.length === 0) continue
+    quotas.push({
+      provider: typeof report?.provider === 'string' ? report.provider : 'omp',
+      account: firstNumber(report?.metadata?.credentialId) ?? index + 1,
+      plan: typeof report?.metadata?.planType === 'string' ? report.metadata.planType : undefined,
+      limits,
+    })
+  }
+  return quotas
+}
+
+/** Remove terminal color codes without depending on a TTY probe. */
+function stripAnsi(text) {
+  return String(text ?? '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+}
+
+/**
+ * Hermes keeps its own token, cost and session accounting in `state.db` and
+ * exposes it only through the human-readable `hermes insights` report (the
+ * command has no `--json` today). The overview is stable enough to read:
+ * sessions, input/output/total tokens and an optional estimated cost.
+ */
+function parseHermesInsights(stdout, days) {
+  const text = stripAnsi(stdout)
+  const empty = {
+    ...blankCliUsage('hermes insights', {
+      cost: false,
+      costReason: 'Hermes insights reports no estimated cost for this window',
+      cache: false,
+      cacheReason: 'Hermes insights reports no cache-read counter',
+      rateLimits: true,
+      perStep: false,
+    }),
+    days,
+    sessions: [],
+    models: [],
+    daily: [],
+    timeline: [],
+  }
+  // `days=36500` is the synthetic "all time" request; don't expose it as a
+  // literal day count in the dashboard text.
+  const rangeLabel = days >= 36500 ? 'this range' : `the last ${days} day${days === 1 ? '' : 's'}`
+  if (/No sessions found/i.test(text)) {
+    return { ...empty, note: `no Hermes sessions in ${rangeLabel}` }
+  }
+  const count = (label) => {
+    const match = new RegExp(`${label}:\\s+([\\d,]+)`, 'i').exec(text)
+    return match ? Number(match[1].replace(/,/g, '')) : undefined
+  }
+  const sessionCount = count('Sessions')
+  const inputTokens = count('Input tokens')
+  const outputTokens = count('Output tokens')
+  const reportedTotal = count('Total tokens')
+  // Sub-cent costs render as `~$<0.0001`; keep the bound as the estimate so a
+  // real cost is not reported as unavailable.
+  const costMatch = /Estimated:\s+~?\$<?([\d,]+(?:\.\d+)?)/i.exec(text)
+  const costApprox = /Estimated:\s+~?\$</i.test(text)
+  const costUsd = costMatch ? Number(costMatch[1].replace(/,/g, '')) : undefined
+  if (sessionCount === undefined && reportedTotal === undefined && inputTokens === undefined && outputTokens === undefined) {
+    return { ...empty, note: 'Hermes insights did not report token totals' }
+  }
+  const totalTokens = reportedTotal ?? (inputTokens ?? 0) + (outputTokens ?? 0)
+  const available = (sessionCount ?? 0) > 0 || totalTokens > 0
+  return {
+    ...empty,
+    available,
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    totalTokens,
+    turns: sessionCount ?? 0,
+    sessionCount: sessionCount ?? 0,
+    costUsd,
+    costApprox,
+    note: available ? '' : `no Hermes sessions in ${rangeLabel}`,
+    capabilities: {
+      ...empty.capabilities,
+      cost: costUsd !== undefined,
+      costReason: costUsd !== undefined
+        ? undefined
+        : 'Hermes reported no estimated cost for this window (subscription or unknown pricing)',
+    },
+  }
+}
+
+/**
+ * Read Hermes' own accounting for a trailing window. The command accepts only
+ * whole days, so a 5-hour dashboard range reads the current day and the
+ * dashboard labels that scope.
+ */
+async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
+  const dayCount = days > 0 ? Math.max(1, Math.ceil(days)) : 36500
+  const empty = {
+    ...blankCliUsage('hermes insights', {
+      cost: false,
+      costReason: 'Hermes insights reports no estimated cost for this window',
+      cache: false,
+      cacheReason: 'Hermes insights reports no cache-read counter',
+      rateLimits: true,
+      perStep: false,
+    }),
+    days: dayCount,
+    sessions: [],
+    models: [],
+    daily: [],
+    timeline: [],
+  }
+  const configuredArgs = route?.insightsArgs
+  const args = typeof configuredArgs === 'function'
+    ? configuredArgs(dayCount)
+    : Array.isArray(configuredArgs) ? configuredArgs : ['insights', '--days', String(dayCount)]
+  try {
+    const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs })
+    if (code !== 0) {
+      return {
+        ...empty,
+        note: `hermes insights failed (exit ${code ?? 'null'})${stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : ''}`,
+      }
+    }
+    return parseHermesInsights(stdout, dayCount)
+  } catch (error) {
+    return { ...empty, note: String(error?.message ?? error).slice(0, 300) }
+  }
+}
+
+/**
+ * Hermes exposes the configured account's rate-limit windows through
+ * `hermes usage --json`. The document names the upstream provider and plan;
+ * the dashboard renders that report instead of inventing a Hermes quota.
+ */
+async function readHermesQuotas(route, cwd, timeoutMs = 15000) {
+  const args = Array.isArray(route?.quotaArgs) ? route.quotaArgs : ['usage', '--json']
+  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs })
+  if (code !== 0) {
+    throw new Error(`hermes usage --json failed (exit ${code ?? 'null'})${stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : ''}`)
+  }
+  const payload = JSON.parse(stdout)
+  const provider = typeof payload?.provider === 'string' && payload.provider.length > 0 ? payload.provider.slice(0, 120) : 'hermes'
+  const limits = []
+  for (const [index, window] of (Array.isArray(payload?.windows) ? payload.windows : []).entries()) {
+    if (!window || typeof window !== 'object') continue
+    const used = firstNumber(window.used_percent, window.usedPercent)
+    const resetRaw = firstNumber(window.resets_at, window.resetsAt)
+    const resetsAt = resetRaw !== undefined
+      ? (resetRaw > 1e12 ? resetRaw : resetRaw * 1000)
+      : Date.parse(window.resets_at ?? window.resetsAt ?? '') || undefined
+    const label = typeof window.label === 'string' && window.label.length > 0 ? window.label.slice(0, 120) : `limit ${index + 1}`
+    limits.push({
+      id: `${provider}:${label}`.slice(0, 240),
+      label,
+      usedPercent: used === undefined ? undefined : Math.max(0, Math.min(100, used)),
+      resetsAt,
+      status: typeof window.detail === 'string' && window.detail.length > 0 ? window.detail.slice(0, 300) : undefined,
+    })
+  }
+  if (limits.length === 0) return []
+  return [{
+    provider,
+    account: typeof payload?.account === 'string' && payload.account.length > 0 ? payload.account.slice(0, 120) : undefined,
+    plan: typeof payload?.plan === 'string' ? payload.plan.slice(0, 120) : undefined,
+    limits,
+  }]
 }
 
 /** Map `opencode stats --json` output onto the dashboard vocabulary. */
@@ -1154,6 +1696,39 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
     }
   }
 
+  const omp = plan.omp
+  const ompTokenBudget = finiteOr(omp?.monthlyBudgetTokens, 0)
+  const ompCostBudget = finiteOr(omp?.monthlyBudgetUsd, 0)
+  if (omp && (ompTokenBudget > 0 || ompCostBudget > 0)) {
+    try {
+      const { start } = periodWindow(omp.resetDay, now)
+      const period = blankUsage()
+      // A resumed session can span the billing reset; charge only the requests
+      // whose exact timestamps fall inside this period.
+      for (const event of cliUsage?.omp?.timeline ?? []) {
+        if ((event.at ?? 0) >= start) addUsage(period, event)
+      }
+      const usedTokens = period.totalTokens
+      const usedUsd = period.costUsd
+      const percent = ompTokenBudget > 0 ? usedTokens / ompTokenBudget : ompCostBudget > 0 ? usedUsd / ompCostBudget : 0
+      plans.omp = {
+        enabled: true,
+        metric: ompTokenBudget > 0 ? 'tokens' : 'cost',
+        budgetTokens: ompTokenBudget,
+        budgetUsd: ompCostBudget,
+        usedTokens,
+        usedUsd,
+        percent,
+        resetDay: finiteOr(omp.resetDay, 1),
+        periodStart: start,
+        scopedToPeriod: true,
+        note: 'Your own budget for the omp account. omp also reports live provider quotas above.',
+      }
+    } catch {
+      /* a plan is optional; never fail the dashboard for it */
+    }
+  }
+
   return plans
 }
 
@@ -1412,6 +1987,164 @@ function parseGrokLine(line) {
   return null
 }
 
+/**
+ * Parse one omp `--mode json` NDJSON line. omp emits message lifecycle events;
+ * only `message_update.assistantMessageEvent` deltas carry streamable text and
+ * reasoning, and each assistant `message_end` carries that model request's
+ * usage and cost. The final `turn_end` repeats the last message, so it is not
+ * counted again.
+ */
+function parseOmpLine(line) {
+  let event
+  try {
+    event = JSON.parse(line)
+  } catch {
+    return null
+  }
+  if (event?.type === 'error') {
+    const message = event?.message ?? event?.error?.message ?? (typeof event?.error === 'string' ? event.error : undefined)
+    if (typeof message === 'string' && message.length > 0) {
+      return { error: message, retryAfterMs: event?.error?.retryAfterMs ?? event?.retryAfterMs }
+    }
+  }
+  if (event?.type === 'message_update') {
+    const update = event.assistantMessageEvent
+    if (update?.type === 'text_delta' && typeof update.delta === 'string' && update.delta.length > 0) {
+      return { text: update.delta }
+    }
+    if (
+      (update?.type === 'thinking_delta' || update?.type === 'reasoning_delta') &&
+      typeof update.delta === 'string' && update.delta.length > 0
+    ) {
+      return { reasoning: update.delta }
+    }
+  }
+  if (event?.type === 'message_end' && event.message?.role === 'assistant') {
+    const message = event.message
+    const parsed = {}
+    if (typeof message.errorMessage === 'string' && message.errorMessage.length > 0) {
+      parsed.error = message.errorMessage
+    } else if (message.stopReason === 'error') {
+      parsed.error = 'omp reported a failed assistant message'
+    }
+    // omp retries some provider failures inside one turn. A later successful
+    // assistant message means the earlier error is recoverable.
+    if (!parsed.error && message.stopReason !== 'aborted') parsed.recovered = true
+    if (['length', 'max_tokens', 'max-tokens'].includes(message.stopReason)) {
+      parsed.stopReason = 'max_tokens'
+    }
+    // A release that stops sending text deltas still writes the final text
+    // into the message snapshot; the stream uses it only if no delta arrived.
+    if (Array.isArray(message.content)) {
+      const finalText = message.content
+        .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('')
+      if (finalText.length > 0) parsed.finalText = finalText
+    }
+    if (message.usage && typeof message.usage === 'object') {
+      const usage = message.usage
+      parsed.usage = {
+        inputTokens: toCount(usage.input),
+        outputTokens: toCount(usage.output),
+        cacheReadTokens: toCount(usage.cacheRead),
+        cacheWriteTokens: toCount(usage.cacheWrite),
+        reasoningTokens: toCount(usage.reasoningTokens),
+      }
+      const totalCost = usage.cost?.total
+      if (typeof totalCost === 'number' && Number.isFinite(totalCost)) parsed.cost = totalCost
+      // Every assistant message is one model request, including tool steps.
+      parsed.usageDelta = true
+    }
+    return Object.keys(parsed).length > 0 ? parsed : null
+  }
+  if (event?.type === 'turn_end' && typeof event.message?.errorMessage === 'string' && event.message.errorMessage.length > 0) {
+    return { error: event.message.errorMessage }
+  }
+  return null
+}
+
+/**
+ * `hermes config get model.default --json` prints the configured default as a
+ * JSON string. Older releases may print the raw YAML scalar instead, so both
+ * shapes are accepted. Hermes publishes no non-interactive list of every
+ * provider model; a profile that wants more than the default pins `models`.
+ */
+function parseHermesModelList(stdout) {
+  const text = String(stdout ?? '').trim()
+  if (text.length === 0) return []
+  let value = text
+  try {
+    value = JSON.parse(text)
+  } catch {
+    /* a raw scalar from an older release */
+  }
+  if (value && typeof value === 'object') value = value.value ?? value.model ?? value.default
+  if (typeof value !== 'string') return []
+  const id = value.trim().replace(/^["']|["']$/g, '')
+  if (
+    id.length === 0 ||
+    id.length > 200 ||
+    id.startsWith('-') ||
+    /\s/.test(id) ||
+    /^(?:null|undefined|not set|\(not set\)|error\b)/i.test(id)
+  ) return []
+  return [id]
+}
+
+/**
+ * Parse one `hermes chat --format stream-json` JSONL line. Each line is one
+ * event; only `text` carries a streamable delta, and the terminal `result`
+ * repeats the whole reply and the turn's token counters.
+ */
+function parseHermesLine(line) {
+  let event
+  try {
+    event = JSON.parse(line)
+  } catch {
+    return null
+  }
+  if (!event || typeof event !== 'object') return null
+  if (event.type === 'error') {
+    const message = event?.message ?? event?.error?.message ?? (typeof event?.error === 'string' ? event.error : undefined)
+    if (typeof message === 'string' && message.length > 0) {
+      return { error: message, retryAfterMs: event?.retryAfterMs ?? event?.error?.retryAfterMs }
+    }
+    return null
+  }
+  if (event.type === 'text') {
+    return typeof event.text === 'string' && event.text.length > 0 ? { text: event.text } : null
+  }
+  if (event.type !== 'result') return null
+  const parsed = { terminal: true }
+  const failed = typeof event.exit_code === 'number' && event.exit_code !== 0
+  const message = event?.error?.message ?? (typeof event?.error === 'string' ? event.error : undefined)
+  if (failed || message) {
+    parsed.error = message || `Hermes exited with code ${event.exit_code ?? 'unknown'}`
+  }
+  // A release or a replay gap can omit deltas while still reporting the whole
+  // reply here. The stream uses this only when no delta arrived.
+  if (typeof event.text === 'string' && event.text.length > 0) parsed.finalText = event.text
+  if (event.tokens && typeof event.tokens === 'object') parsed.usage = hermesUsage(event.tokens)
+  return Object.keys(parsed).length > 0 ? parsed : null
+}
+
+/** Map Hermes' stream-json token counters onto the harness vocabulary. */
+function hermesUsage(tokens) {
+  const inputTokens = toCount(tokens.input)
+  const outputTokens = toCount(tokens.output)
+  const cacheReadTokens = toCount(tokens.cache_read ?? tokens.cacheRead)
+  const cacheWriteTokens = toCount(tokens.cache_write ?? tokens.cacheWrite)
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens: toCount(tokens.reasoning),
+    totalTokens: toCount(tokens.total) || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+  }
+}
+
 /** Map Grok's snake_case token counters onto the harness usage vocabulary. */
 function grokUsage(usage) {
   return {
@@ -1588,7 +2321,9 @@ function runCapture(route, args, { cwd, timeoutMs, env = process.env, signal }) 
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', (chunk) => {
-      stdout += chunk
+      if (stdout.length >= MAX_CAPTURE_BYTES) return
+      stdout += chunk.slice(0, MAX_CAPTURE_BYTES - stdout.length)
+      if (stdout.length >= MAX_CAPTURE_BYTES) child.kill()
     })
     child.stderr?.on('data', (chunk) => {
       stderr = (stderr + chunk).slice(-MAX_DIAGNOSTIC_BYTES)
@@ -1602,6 +2337,30 @@ function runCapture(route, args, { cwd, timeoutMs, env = process.env, signal }) 
       resolve({ code, stdout, stderr })
     })
   })
+}
+
+/** Read a fetch body with a hard byte cap, so a chunked response cannot grow memory unbounded. */
+async function readBodyTextLimited(response, limit) {
+  const reader = response.body?.getReader?.()
+  if (!reader || typeof TextDecoder === 'undefined') return ''
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > limit) {
+        await reader.cancel()
+        throw new Error('response body exceeds the size limit')
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+  return text + decoder.decode()
 }
 
 /**
@@ -1692,6 +2451,13 @@ function resolveWindowsShim(bin) {
     pick(assigned, /\.(js|mjs|cjs)$/i) ??
     pick(assigned, /\.exe$/i)
   if (!target) return null
+  // A batch shim can name only an interpreter and pass its script through its
+  // own command line (`python -c`, `python -m`, `node -e`). Launching the bare
+  // interpreter would drop that code, so run the shim itself through cmd.exe.
+  const interpreter = /^(?:node|python|python3|py)\.exe$/i.test(target.split(/[\\/]/).pop() ?? '')
+  if (interpreter) {
+    return { bin: process.env.ComSpec ?? 'cmd.exe', prefix: ['/d', '/s', '/c', bin] }
+  }
   return /\.exe$/i.test(target) ? { bin: target, prefix: [] } : { bin: process.execPath, prefix: [target] }
 }
 
@@ -1764,6 +2530,41 @@ class CliAdapter {
 
   providerInfo(provider) {
     return { id: provider, name: this.config.providers[provider]?.displayName ?? provider }
+  }
+
+  /**
+   * Load omp's native model catalog once per execution configuration. The
+   * cache lives on the adapter, so two mounted profiles cannot serve each
+   * other's limits, and a superseded load cannot overwrite a newer key.
+   */
+  async loadOmpModelInfo() {
+    const route = this.config.providers.omp
+    if (!route) return {}
+    const key = JSON.stringify([route.bin, route.binArgs, route.modelInfoArgs, this.config.cwd])
+    const cached = this.ompModelInfo
+    if (cached?.key === key && Date.now() - cached.at < OMP_CATALOG_TTL_MS) return cached.byModel
+    if (this.ompModelInfoPending?.key === key) return this.ompModelInfoPending.promise
+    const pending = {
+      key,
+      promise: undefined,
+    }
+    pending.promise = readOmpCatalog(route, this.config.cwd)
+      .then((byModel) => {
+        if (this.ompModelInfoPending === pending) this.ompModelInfo = { at: Date.now(), key, byModel }
+        return byModel
+      })
+      .catch(() => {
+        // Retry soon rather than pinning an empty catalog for the full TTL.
+        if (this.ompModelInfoPending === pending) {
+          this.ompModelInfo = { at: Date.now() - (OMP_CATALOG_TTL_MS - 15000), key, byModel: {} }
+        }
+        return {}
+      })
+      .finally(() => {
+        if (this.ompModelInfoPending === pending) this.ompModelInfoPending = undefined
+      })
+    this.ompModelInfoPending = pending
+    return pending.promise
   }
 
   async loadOpencodeModelInfo() {
@@ -1880,6 +2681,17 @@ class CliAdapter {
   async listModels(provider) {
     const route = this.config.providers[provider]
     if (!route) return []
+    if (provider === 'omp') {
+      await this.loadOmpModelInfo()
+      const configured = modelEntries(route.models)
+      const catalog = this.ompModelInfo?.byModel ?? {}
+      const ids = Object.keys(catalog)
+      // A pinned list still wins; otherwise the CLI's own catalog is the
+      // picker, including its display names and exact limits.
+      if (configured.length === 0 && ids.length > 0) {
+        return ids.map((id) => ({ provider, id, name: catalog[id].name ?? id }))
+      }
+    }
     if (provider === 'opencode') {
       await this.loadOpencodeModelInfo()
       // The catalog API already carries the exact ids the picker offers; using
@@ -1910,11 +2722,12 @@ class CliAdapter {
       }
     } else {
       try {
-        const { stdout } = await runCapture(route, route.listArgs ?? [], {
+        const { code, stdout } = await runCapture(route, route.listArgs ?? [], {
           cwd: this.config.cwd,
           timeoutMs: 30000,
         })
-        ids = route.parseList ? route.parseList(stdout) : []
+        if (code === 0) ids = route.parseList ? route.parseList(stdout) : []
+        else this.ctx.logger?.warn?.(`llm-cli: could not list models for route "${provider}" (exit ${code ?? 'null'})`)
       } catch (error) {
         this.ctx.logger?.warn?.(`llm-cli: could not list models for route "${provider}"`)
       }
@@ -1939,6 +2752,32 @@ class CliAdapter {
     const configuredContext = configured?.contextWindow
     const configuredMax = configured?.maxOutputTokens
     const maxField = configuredMax === undefined ? {} : { maxOutputTokens: configuredMax }
+    if (provider === 'hermes') {
+      return {
+        contextWindow: configuredContext ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        ...maxField,
+        source:
+          configuredContext !== undefined
+            ? 'configured for this model'
+            : route?.contextWindow ? 'configured for this route'
+              : 'harness default: Hermes CLI publishes no per-model limits',
+      }
+    }
+    if (provider === 'omp') {
+      const native = this.ompModelInfo?.byModel?.[model]
+      const nativeContext = native?.contextWindow > 0 ? native.contextWindow : undefined
+      return {
+        contextWindow: configuredContext ?? nativeContext ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        providerContextWindow: nativeContext,
+        maxOutputTokens: configuredMax ?? (native?.maxOutputTokens > 0 ? native.maxOutputTokens : undefined),
+        source:
+          configuredContext !== undefined
+            ? 'configured for this model'
+            : nativeContext ? 'omp model catalog'
+              : route?.contextWindow ? 'configured for this route'
+                : 'harness default: omp model catalog unavailable',
+      }
+    }
     if (provider === 'opencode') {
       const native = this.opencodeModelInfo?.byModel?.[model]
       const nativeContext = native?.contextWindow > 0 ? native.contextWindow : undefined
@@ -2023,9 +2862,11 @@ class CliAdapter {
     // second-long child processes behind the dashboard's first paint.
     const entries = await Promise.all(Object.entries(this.config.providers).map(async ([id, route]) => {
       const configured = modelEntries(route.models)
-      const signedIn = this.signIn
-        ? await this.signIn.status(id).then((status) => status.signedIn).catch(() => null)
-        : null
+      const signedIn = route.signedInFromCatalog
+        ? await this.loadOmpModelInfo().then(() => Object.keys(this.ompModelInfo?.byModel ?? {}).length > 0)
+        : this.signIn
+          ? await this.signIn.status(id).then((status) => status.signedIn).catch(() => null)
+          : null
       // No model filter is configured, so the route offers whatever the CLI
       // lists (listModels already falls back to the default model).
       const listedModels = configured.length > 0
@@ -2075,6 +2916,9 @@ class CliAdapter {
     this.listCache.clear()
     this.opencodeModelInfo = undefined
     this.opencodeModelInfoPending = undefined
+    this.ompModelInfo = undefined
+    this.ompModelInfoPending = undefined
+    ompSessionCache.clear()
   }
 
   async cliUsage(days = 0, { force = false } = {}) {
@@ -2092,6 +2936,8 @@ class CliAdapter {
       grok: null,
       opencode: null,
       codex: null,
+      omp: null,
+      hermes: null,
       plans: {},
       windowDays,
       windowLabel: windowLabelFor(windowDays),
@@ -2099,6 +2945,8 @@ class CliAdapter {
     }
     let fullGrok = null
     let fullCodex = null
+    let fullOmp = null
+    let fullHermes = null
     if (this.config.providers.grok) {
       try {
         fullGrok = readGrokCliUsage(this.config.grokUsageDir)
@@ -2141,6 +2989,46 @@ class CliAdapter {
         fullCodex.liveQuotaError = String(error.message).slice(0, 300)
       }
     }
+    if (this.config.providers.omp) {
+      try {
+        fullOmp = readOmpCliUsage(this.config.ompUsageDir)
+      } catch (error) {
+        fullOmp = {
+          ...blankCliUsage('omp session files', { cost: true, rateLimits: true, perStep: false }),
+          quotas: [],
+          note: String(error?.message ?? error),
+        }
+      }
+      // Quota windows are independent of recorded sessions, so report them
+      // even on a fresh install whose session directory is still empty.
+      try {
+        fullOmp.quotas = await readOmpQuotas(this.config.providers.omp, this.config.cwd)
+        fullOmp.quotasCheckedAt = Date.now()
+      } catch (error) {
+        fullOmp.quotas = []
+        fullOmp.quotaError = String(error?.message ?? error).slice(0, 300)
+      }
+    }
+    if (this.config.providers.hermes) {
+      try {
+        fullHermes = await readHermesCliUsage(this.config.providers.hermes, this.config.cwd, windowDays)
+      } catch (error) {
+        fullHermes = {
+          ...blankCliUsage('hermes insights', { cost: false, cache: false, cacheReason: 'Hermes insights reports no cache-read counter', rateLimits: true, perStep: false }),
+          quotas: [],
+          note: String(error?.message ?? error).slice(0, 300),
+        }
+      }
+      // The account windows are independent of recorded sessions, so report
+      // them even when `hermes insights` has no turns for the window.
+      try {
+        fullHermes.quotas = await readHermesQuotas(this.config.providers.hermes, this.config.cwd)
+        fullHermes.quotasCheckedAt = Date.now()
+      } catch (error) {
+        fullHermes.quotas = []
+        fullHermes.quotaError = String(error?.message ?? error).slice(0, 300)
+      }
+    }
     if (this.config.providers.opencode) {
       try {
         value.opencode = await readOpencodeCliUsage(
@@ -2158,18 +3046,41 @@ class CliAdapter {
       }
     }
     try {
-      value.plans = await computePlans(this.config.plan, { grok: fullGrok, opencode: value.opencode }, this, now)
+      value.plans = await computePlans(
+        this.config.plan,
+        { grok: fullGrok, opencode: value.opencode, omp: fullOmp },
+        this,
+        now,
+      )
     } catch {
       value.plans = {}
     }
     const since = windowDays > 0 ? now - windowDays * 86400000 : 0
     value.grok = fullGrok ? windowGrokUsage(fullGrok, since, windowDays) : null
     value.codex = fullCodex ? windowCliUsage(fullCodex, since, 'codex', windowDays) : null
+    value.omp = fullOmp ? windowCliUsage(fullOmp, since, 'omp', windowDays) : null
+    // Hermes reports the requested whole-day window itself, so it needs no
+    // post-filter: it carries aggregate totals rather than a session timeline.
+    value.hermes = fullHermes
     this.cliUsageCache.set(windowDays, { at: now, value })
     return value
   }
 
   async reasoningOptions(provider, model) {
+    if (provider === 'hermes') {
+      const configured = Array.isArray(this.config.providers.hermes?.reasoningLevels)
+        ? this.config.providers.hermes.reasoningLevels
+        : HERMES_REASONING_LEVELS
+      const levels = [...new Set(configured.filter((id) => HERMES_REASONING_LEVELS.includes(id)))]
+      return levels.map((id) => ({ id, name: effortName(id), execution: { effort: id } }))
+    }
+    if (provider === 'omp') {
+      await this.loadOmpModelInfo()
+      const levels = this.ompModelInfo?.byModel?.[model]?.thinking ?? []
+      return levels
+        .filter((id) => Object.hasOwn(EFFORT_NAMES, id))
+        .map((id) => ({ id, name: effortName(id), execution: { effort: id } }))
+    }
     if (provider === 'opencode') {
       await this.loadOpencodeModelInfo()
       const variants = this.opencodeModelInfo?.byModel[model]?.variants ?? []
@@ -2197,13 +3108,17 @@ class CliAdapter {
 
   async resolveModel(provider, model) {
     if (provider === 'opencode') await this.loadOpencodeModelInfo()
+    if (provider === 'omp') await this.loadOmpModelInfo()
     const route = this.config.providers[provider]
     const limits = this.limitsFor(provider, model)
     const efforts = (await this.reasoningOptions(provider, model)).map(({ id, name }) => ({ id, name }))
     return {
       provider,
       id: model,
-      name: modelEntries(route?.models).find((entry) => entry.id === model)?.name ?? model,
+      name:
+        modelEntries(route?.models).find((entry) => entry.id === model)?.name ??
+        (provider === 'omp' ? this.ompModelInfo?.byModel?.[model]?.name : undefined) ??
+        model,
       ...(efforts.length && { reasoning: { efforts } }),
       context: {
         contextWindow: limits.contextWindow ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
@@ -2288,7 +3203,10 @@ class CliAdapter {
     const removePromptDir = () => { if (promptDir) { try { rmSync(promptDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
     try {
       const taskMode = typeof options.taskPrompt === 'string'
-      const imageLimit = provider === 'opencode' ? 1 : 8
+      // omp's conservative unspecified-provider budget is five images; the
+      // other file-path routes already advertise eight. A route may override
+      // the limit when its CLI accepts a different number.
+      const imageLimit = route.imageLimit ?? (provider === 'opencode' ? 1 : provider === 'omp' ? 5 : 8)
       const messages = options.messages ?? []
       const messageImages = messages.map((message) => Array.isArray(message?.content)
         ? message.content.filter((block) => block?.type === 'image')
@@ -2299,9 +3217,11 @@ class CliAdapter {
       // are attached when the route has room; they must not make every later
       // turn fail after the account has sent more than one image.
       if (currentImages.length > imageLimit) {
-        throw new Error('llm-cli: this route supports at most ' + (provider === 'opencode' ? 'one image' : '8 images') + ' in one message')
+        const allowed = imageLimit === 1 ? 'one image' : `${imageLimit} images`
+        throw new Error(`llm-cli: this route supports at most ${allowed} in one message`)
       }
-      const blocks = messageImages.flat().slice(-imageLimit)
+      // slice(-0) would mean "all"; an explicit zero limit attaches none.
+      const blocks = imageLimit > 0 ? messageImages.flat().slice(-imageLimit) : []
       const attachedImages = new Set(blocks)
       const prompt = (taskMode ? options.taskPrompt : buildPrompt(options, this.config.includeSystemPrompt === true, attachedImages)) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
       const images = []
@@ -2331,9 +3251,9 @@ class CliAdapter {
           })
         }
       }
-      // Codex's app-server and Grok's ACP receive the prompt on stdin, so a
-      // transcript file would only add an unused multi-megabyte write.
-      const promptFileUsed = !(
+      // Codex's app-server, Grok's ACP and omp's stdin transport receive the
+      // prompt on stdin, so a transcript file would only add an unused write.
+      const promptFileUsed = !route.promptStdin && !(
         (provider === 'codex' && route.appServer) ||
         (provider === 'grok' && images.length && route.imageTransport === 'acp')
       )
@@ -2345,15 +3265,25 @@ class CliAdapter {
       options.signal?.throwIfAborted()
       if (provider === 'grok' && images.length && route.imageTransport === 'acp') acpPrompt = [{ type: 'text', text: prompt }, ...imageContent]
       if (provider === 'codex' && route.appServer) codexInput = [{ type: 'text', text: prompt }, ...images.map(path => ({ type: 'localImage', path }))]
-      const args = codexInput ? (route.appServerArgs ?? ['app-server', '--listen', 'stdio://']) : route.buildArgs(options.model, prompt, promptFile, { cwd, sandbox: route.sandbox, images, ...selection })
+      const args = codexInput ? (route.appServerArgs ?? ['app-server', '--listen', 'stdio://']) : route.buildArgs(options.model, prompt, promptFile, {
+        cwd,
+        sandbox: route.sandbox,
+        images,
+        provider: route.provider,
+        yolo: route.yolo === true,
+        source: route.source,
+        ...selection,
+      })
       if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
         throw new Error('llm-cli: the route produced an invalid CLI argument list')
       }
       child = spawnCommand(route, args, {
         cwd, windowsHide: true, env: process.env,
-        stdio: [acpPrompt || codexInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        stdio: [acpPrompt || codexInput || route.promptStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       })
       child.stdin?.on('error', () => {})
+      // omp reads a piped prompt until EOF; closing stdin starts the turn.
+      if (route.promptStdin && !acpPrompt && !codexInput) child.stdin?.end(prompt)
     } catch (error) {
       removePromptDir()
       this.recordFailure(provider, options.model, turnStartedAt, error.message)
@@ -2418,6 +3348,9 @@ class CliAdapter {
     let acpCompleted = false
     let acpStopReason
     let cliStopReason
+    let finalTextFromMessage = ''
+    let sawTerminalResult = false
+    const parseLine = route.parseLine
 
     try {
       const closed = new Promise((resolve) => {
@@ -2494,17 +3427,22 @@ class CliAdapter {
               : { jsonrpc: '2.0', id: packet.id, error: { code: -32601, message: 'Client method not supported' } })
           }
         }
-        const parsed = codexInput ? codexParsed : route.parseLine ? route.parseLine(trimmed) : null
+        const parsed = codexInput ? codexParsed : parseLine ? parseLine(trimmed) : null
         if (firstResponseTimer && (parsed?.text || parsed?.reasoning || parsed?.usage || codexWorkStarted)) {
           clearTimeout(firstResponseTimer)
           firstResponseTimer = undefined
         }
+        if (parsed?.terminal) sawTerminalResult = true
+        if (parsed?.stopReason) cliStopReason = parsed.stopReason
+        if (typeof parsed?.finalText === 'string' && parsed.finalText.length > 0) finalTextFromMessage = parsed.finalText
         if (parsed?.error) {
           cliError = String(parsed.error).slice(0, 400)
           retryAt = Number.isSafeInteger(parsed.retryAfterMs) && parsed.retryAfterMs > 0
             && parsed.retryAfterMs <= 8.64e15 - Date.now() ? Date.now() + parsed.retryAfterMs : undefined
+        } else if (parsed?.recovered) {
+          cliError = ''
+          retryAt = undefined
         }
-        if (parsed?.stopReason) cliStopReason = parsed.stopReason
         if (parsed?.usage) {
           // A route that reports usage per agent step accumulates it. A route
           // that reports one total for the turn replaces it, so nothing is
@@ -2569,6 +3507,10 @@ class CliAdapter {
         throw new Error(message)
       }
 
+      if (route.terminalEvent && !sawTerminalResult && !cliError && !aborted && !timedOut) {
+        cliError = 'the CLI exited without its terminal result'
+      }
+
       if (cliError || (text.length > 0 && exit?.code !== 0)) {
         const detail = cliError || stderr.trim().slice(0, 500) || 'the CLI did not complete'
         const hint = FAILURE_HINTS[classifyFailure(detail)]
@@ -2577,7 +3519,21 @@ class CliAdapter {
         throw new Error([message, retryAt ? `Retry after ${new Date(retryAt).toISOString()}.` : hint].filter(Boolean).join(' '))
       }
 
-      if (text.length === 0 && exit?.code === 0) {
+      if (text.length === 0 && finalTextFromMessage.length > 0 && exit?.code === 0) text = finalTextFromMessage
+      // A replay gap stops deltas early but the terminal record still carries
+      // the whole reply. Append only the missing suffix, and only when the
+      // streamed prefix agrees, so a completed turn is not silently truncated.
+      if (
+        text.length > 0 &&
+        finalTextFromMessage.length > text.length &&
+        finalTextFromMessage.startsWith(text) &&
+        exit?.code === 0
+      ) {
+        const suffix = finalTextFromMessage.slice(text.length)
+        text += suffix
+        if (textIndex >= 0) yield { type: 'text-delta', index: textIndex, text: suffix }
+      }
+      if (text.length === 0 && exit?.code === 0 && route.plainTextFallback !== false) {
         const answer = plainTextAnswer(stdout, stderr)
         if (answer.length > 0) text = answer
       }
@@ -2673,9 +3629,14 @@ class CliSubagentProvider {
     if (task.trim().length === 0) throw new Error(`llm-cli: the ${this.provider} subagent task is empty`)
     if (request.signal?.aborted) throw new Error(`llm-cli: the ${this.provider} subagent was aborted before it started`)
 
-    const model = typeof route.subagentModel === 'string' && route.subagentModel.length > 0
+    let model = typeof route.subagentModel === 'string' && route.subagentModel.length > 0
       ? route.subagentModel
       : route.defaultModel ?? modelEntries(route.models)[0]?.id
+    if (!model) {
+      // Routes whose only catalog is discovered at runtime (Hermes reads its
+      // configured default) still need a model for a delegated child.
+      model = (await this.adapter.listModels(this.provider))[0]?.id
+    }
     if (!model) throw new Error(`llm-cli: the ${this.provider} route names no subagent model`)
 
     const parentCwd = request.parent?.session?.header?.cwd
@@ -2765,7 +3726,7 @@ function buildSubagentTool(subagents, routeNames) {
   return {
     name: 'cli_subagent',
     description:
-      'Delegate one self-contained task to a CLI agent on this host. The child runs in the current workspace with its own agent loop, model and tools, and does not see this conversation. Use it to isolate work on OpenCode, Grok or Codex and return only the final answer.',
+      'Delegate one self-contained task to a CLI agent on this host. The child runs in the current workspace with its own agent loop, model and tools, and does not see this conversation. Use it to isolate work on OpenCode, Grok, Codex, OMP or Hermes and return only the final answer.',
     parameters: {
       type: 'object',
       properties: {
@@ -2847,6 +3808,43 @@ const LOGIN = {
     signedIn: (out) => /logged in|signed in|authenticated/i.test(out) && !/not logged in|not signed in|no credentials/i.test(out),
     note: 'Signs in with your ChatGPT account using a device code (uses your Codex subscription).',
   },
+  omp: {
+    // omp aggregates many providers; openai-codex is the default sign-in here.
+    // A profile can override loginArgs to use `anthropic`, `xai-oauth`, etc.
+    loginArgs: ['login', 'openai-codex-device'],
+    statusArgs: ['models', '--json'],
+    // omp can write config/extension warnings to stderr after printing the
+    // catalog; the JSON probe must read stdout alone.
+    signedInStdout: true,
+    signedIn: (out) => {
+      try {
+        const start = out.indexOf('{')
+        const payload = JSON.parse(start >= 0 ? out.slice(start) : out)
+        return Array.isArray(payload?.models) && payload.models.length > 0
+      } catch {
+        return false
+      }
+    },
+    note: 'Opens browser sign-in for omp’s openai-codex provider. Set providers.omp.loginArgs to choose another provider.',
+  },
+  hermes: {
+    // Hermes aggregates many providers. The default signs in to the Codex
+    // device flow; a profile can override loginArgs for another provider.
+    loginArgs: ['auth', 'add', 'openai-codex', '--type', 'oauth', '--no-browser'],
+    // The default `status` prints a one-screen summary whose provider list has
+    // no ✓ rows; --full prints the per-provider rows this predicate reads.
+    statusArgs: ['status', '--full'],
+    // `hermes status` can write config warnings to stderr; read stdout only.
+    signedInStdout: true,
+    signedIn: (out) => {
+      const text = stripAnsi(out)
+      // OAuth rows say `logged in`/`configured`; API-key rows print a redacted
+      // key after the check mark. Both are usable, while a `✗` row is not.
+      const providers = 'OpenAI Codex|Qwen OAuth|MiniMax OAuth|xAI OAuth|Nous Portal|OpenRouter|OpenAI|Google \\/ Gemini|DeepSeek|xAI \\/ Grok|NVIDIA NIM|Z\\.AI|Kimi|StepFun|MiniMax|DeepInfra|Anthropic'
+      return new RegExp(`(?:${providers})[^\\n]*✓\\s+(?!(?:not|no|missing|off|disabled|expired|invalid|failed|error|revoked)\\b)(?!\\()\\S`, 'i').test(text)
+    },
+    note: 'Starts Hermes device sign-in for its openai-codex provider. Set providers.hermes.loginArgs to choose another provider.',
+  },
 }
 
 /** Pull the page and short code out of a CLI device-code prompt. */
@@ -2888,8 +3886,17 @@ class CliSetupManager {
 
   target(provider) {
     const root = join(this.config.cliInstallDir, provider)
-    return provider === 'grok' ? join(root, process.platform === 'win32' ? 'grok.exe' : 'grok')
-      : join(root, 'node_modules', '.bin', provider + (process.platform === 'win32' ? '.cmd' : ''))
+    const windows = process.platform === 'win32'
+    if (provider === 'grok' || provider === 'omp') return join(root, provider + (windows ? '.exe' : ''))
+    if (provider === 'hermes') {
+      // Hermes publishes its launcher into its own home, not a directory this
+      // plugin controls. Prefer whatever the installer actually wrote.
+      const candidates = windows
+        ? [hermesHomePath('bin', 'hermes.exe'), hermesHomePath('bin', 'hermes.cmd'), localAppDataPath('hermes', 'bin', 'hermes.exe'), localAppDataPath('hermes', 'bin', 'hermes.cmd')]
+        : [hermesHomePath('bin', 'hermes'), profilePath('.local', 'bin', 'hermes'), profilePath('.hermes', 'bin', 'hermes')]
+      return candidates.filter(Boolean).find((file) => existsSync(file)) ?? candidates.filter(Boolean)[0] ?? 'hermes'
+    }
+    return join(root, 'node_modules', '.bin', provider + (windows ? '.cmd' : ''))
   }
 
   adopt(provider, file, prefix) {
@@ -2926,35 +3933,82 @@ class CliSetupManager {
     this.errors.delete(provider)
     let command = route.installCommand
     let scriptDir
+    const defaultTarget = this.target(provider)
     try {
-      if (!command && provider !== 'grok') {
+      if (!command && provider !== 'grok' && provider !== 'omp' && provider !== 'hermes') {
         const npm = executablePath('npm') ?? join(dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm')
-        command = { bin: npm, args: ['install', '--prefix', root, '--no-audit', '--no-fund', '--package-lock=false', provider === 'codex' ? '@openai/codex' : '@opencode/cli'], binPath: this.target(provider) }
-      } else if (!command) {
+        command = { bin: npm, args: ['install', '--prefix', root, '--no-audit', '--no-fund', '--package-lock=false', provider === 'codex' ? '@openai/codex' : '@opencode/cli'], binPath: defaultTarget }
+      } else if (!command && provider === 'hermes') {
         const windows = process.platform === 'win32'
-        const response = await fetch(`https://x.ai/cli/install.${windows ? 'ps1' : 'sh'}`, { signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(30000)]) })
-        if (!response.ok) throw new Error(`llm-cli: Grok installer download failed (HTTP ${response.status})`)
-        const script = await response.text()
-        if (!script.length || script.length > 1024 * 1024) throw new Error('llm-cli: invalid Grok installer download')
+        const url = `https://hermes-agent.nousresearch.com/install.${windows ? 'ps1' : 'sh'}`
+        const response = await fetch(url, {
+          redirect: 'error',
+          signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(30000)]),
+        })
+        if (!response.ok) throw new Error(`llm-cli: Hermes installer download failed (HTTP ${response.status})`)
+        const declared = Number(response.headers.get('content-length'))
+        if (Number.isFinite(declared) && declared > 1024 * 1024) throw new Error('llm-cli: invalid Hermes installer download')
+        const script = await readBodyTextLimited(response, 1024 * 1024)
+        if (!script.length) throw new Error('llm-cli: invalid Hermes installer download')
+        const expectedHash = typeof route.installSha256 === 'string' ? route.installSha256.trim().toLowerCase() : ''
+        if (expectedHash) {
+          if (!/^[0-9a-f]{64}$/.test(expectedHash)) throw new Error('llm-cli: providers.hermes.installSha256 must be a 64-character SHA-256 hex digest')
+          const actualHash = createHash('sha256').update(script, 'utf8').digest('hex')
+          if (actualHash !== expectedHash) throw new Error('llm-cli: Hermes installer checksum does not match providers.hermes.installSha256')
+        }
         scriptDir = mkdtempSync(join(tmpdir(), 'dsh-cli-install-'))
         const file = join(scriptDir, windows ? 'install.ps1' : 'install.sh')
         writeFileSync(file, script, { mode: 0o600 })
-        command = { bin: windows ? 'powershell.exe' : 'bash', args: windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file] : [file], env: { ...process.env, GROK_BIN_DIR: root }, binPath: this.target(provider) }
+        // Use the installer's own home and launcher locations so the running
+        // profile sees the same credentials as an interactive Hermes user.
+        command = {
+          bin: windows ? 'powershell.exe' : 'bash',
+          args: windows
+            ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file, '-NonInteractive']
+            : [file, '--non-interactive'],
+          binPath: defaultTarget,
+        }
+      } else if (!command) {
+        const windows = process.platform === 'win32'
+        const url = provider === 'omp'
+          ? `https://omp.sh/${windows ? 'install.ps1' : 'install'}`
+          : `https://x.ai/cli/install.${windows ? 'ps1' : 'sh'}`
+        const response = await fetch(url, { signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(30000)]) })
+        if (!response.ok) throw new Error(`llm-cli: ${provider} installer download failed (HTTP ${response.status})`)
+        const script = await response.text()
+        if (!script.length || script.length > 1024 * 1024) throw new Error(`llm-cli: invalid ${provider} installer download`)
+        scriptDir = mkdtempSync(join(tmpdir(), 'dsh-cli-install-'))
+        const file = join(scriptDir, windows ? 'install.ps1' : 'install.sh')
+        writeFileSync(file, script, { mode: 0o600 })
+        const installEnv = provider === 'omp'
+          ? { ...process.env, PI_INSTALL_DIR: root }
+          : { ...process.env, GROK_BIN_DIR: root }
+        command = { bin: windows ? 'powershell.exe' : 'bash', args: windows ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file] : [file], env: installEnv, binPath: defaultTarget }
       }
       if (typeof command.bin !== 'string' || !Array.isArray(command.args) || !command.args.every(arg => typeof arg === 'string') || typeof command.binPath !== 'string') throw new Error('llm-cli: invalid installCommand configuration')
       const executable = executablePath(command.bin) ?? command.bin
       const launch = resolveWindowsShim(executable)
       if (!launch) throw new Error('llm-cli: cannot resolve installer executable')
-      const result = await runCapture({ bin: launch.bin, binArgs: launch.prefix }, command.args, { cwd: root, env: command.env ?? process.env, signal: this.controller.signal, timeoutMs: this.config.installTimeoutMs })
+      const installTimeout = provider === 'hermes'
+        ? Math.max(this.config.installTimeoutMs, 15 * 60 * 1000)
+        : this.config.installTimeoutMs
+      const result = await runCapture({ bin: launch.bin, binArgs: launch.prefix }, command.args, { cwd: root, env: command.env ?? process.env, signal: this.controller.signal, timeoutMs: installTimeout })
       if (result.code !== 0) throw new Error(`llm-cli: ${provider} installation failed (exit ${result.code ?? 'timeout'}); check network and file permissions`)
       const previous = { bin: route.bin, binArgs: route.binArgs, launchError: route.launchError }
+      if (command.binPath === defaultTarget) command.binPath = this.target(provider)
       if (!this.adopt(provider, command.binPath, command.binArgs)) throw new Error(`llm-cli: ${provider} installer completed but its executable is missing`)
       try {
         const version = await runCapture(route, ['--version'], { cwd: root, timeoutMs: 30000, signal: this.controller.signal })
         if (version.code !== 0 || !version.stdout.trim()) throw new Error(`llm-cli: installed ${provider} failed its version check`)
       } catch (error) { Object.assign(route, previous); throw error }
       return { ...this.status(provider), installing: false }
-    } finally { if (scriptDir) rmSync(scriptDir, { recursive: true, force: true }) }
+    } finally {
+      // A just-executed script can stay locked by Windows AV/indexing; cleanup
+      // must not turn a successful install into a failure.
+      if (scriptDir) {
+        try { rmSync(scriptDir, { recursive: true, force: true }) } catch { /* best effort */ }
+      }
+    }
   }
 
   dispose() { this.controller.abort() }
@@ -2982,13 +4036,14 @@ class SignInManager {
       loginArgs: route.loginArgs ?? login.loginArgs,
       statusArgs: route.statusArgs ?? login.statusArgs,
       signedIn: route.signedIn ?? login.signedIn,
+      signedInStdout: route.signedInStdout ?? login.signedInStdout === true,
       note: route.signInNote ?? login.note,
     }
   }
 
   /** Ask the CLI itself whether it is already signed in. */
   async status(provider) {
-    const { route, signedIn, statusArgs } = this.routeFor(provider)
+    const { route, signedIn, statusArgs, signedInStdout } = this.routeFor(provider)
     if (this.setup && !this.setup.status(provider).installed) return { signedIn: false, text: 'CLI not installed' }
     const { code, stdout, stderr } = await runCapture(route, statusArgs, {
       cwd: this.config.cwd,
@@ -2997,7 +4052,7 @@ class SignInManager {
     const text = `${stdout}\n${stderr}`
     // A status probe must both succeed and identify an authenticated account.
     // OpenCode's negative-text predicate alone also accepts empty/error output.
-    return { signedIn: code === 0 && signedIn(text), text: text.trim(), error: this.failures.get(provider) ?? '' }
+    return { signedIn: code === 0 && signedIn(signedInStdout ? stdout : text), text: text.trim(), error: this.failures.get(provider) ?? '' }
   }
 
   /**
@@ -3814,7 +4869,7 @@ async function describeRoutes(adapter, ledger, days = 0, { force = false } = {})
   if (force) adapter.invalidateCaches()
   const summary = ledger.summary()
   const routes = await adapter.routeFacts()
-  let cliUsage = { grok: null, opencode: null, plans: {}, windowDays: 0 }
+  let cliUsage = { grok: null, opencode: null, codex: null, omp: null, hermes: null, plans: {}, windowDays: 0 }
   try {
     cliUsage = await adapter.cliUsage(days)
   } catch {
@@ -3830,7 +4885,7 @@ async function describeRoutes(adapter, ledger, days = 0, { force = false } = {})
     windowLabel: cliUsage.windowLabel ?? '',
     routes,
     limitsNotice:
-      'A CLI-backed route reports only what its CLI publishes. The Grok CLI persists per-session token and cost accounting locally (read here for its own totals) and caches per-model context limits, but it exposes no subscription quota, no remaining-request count and no reset time, so any "plan" gauge is your own configured budget. The OpenCode CLI publishes usage through `opencode stats` and model limits through `opencode api GET /api/model`; unavailable model limits use the labelled harness default. Token counts and cost under "this harness" are measured from this harness\u2019s own turns.',
+      'A CLI-backed route reports only what its CLI publishes. The Grok CLI persists per-session token and cost accounting locally (read here for its own totals) and caches per-model context limits, but it exposes no subscription quota, no remaining-request count and no reset time, so any "plan" gauge is your own configured budget. The OpenCode CLI publishes usage through `opencode stats` and model limits through `opencode api GET /api/model`; unavailable model limits use the labelled harness default. The omp CLI publishes its chat catalog, per-request session accounting and provider usage windows, which are shown as reported quotas. The Hermes CLI reports whole-day token and estimated-cost totals through `hermes insights` and account windows through `hermes usage --json`; per-day and per-request history is unavailable. Token counts and cost under "this harness" are measured from this harness\u2019s own turns.',
   }
 }
 
@@ -3953,6 +5008,8 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
   const grokCli = cliUsage?.grok
   const opencodeCli = cliUsage?.opencode
   const codexCli = cliUsage?.codex
+  const ompCli = cliUsage?.omp
+  const hermesCli = cliUsage?.hermes
   const cliCards = []
   // A CLI that could not answer, or that never reports a figure, gets a dash.
   // Printing 0 claims a measurement the CLI never made.
@@ -3982,6 +5039,33 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
         `<div class="card"><div class="k">Codex cost</div><div class="v">${dash}</div><div class="k">${escapeHtml(
           codexCli.capabilities?.costReason ?? 'the Codex CLI reports no cost',
         )}</div></div>`,
+    )
+  }
+  if (ompCli?.available !== undefined) {
+    cliCards.push(
+      `<div class="card"><div class="k">OMP CLI tokens</div><div class="v">${ompCli.available ? compact(ompCli.totalTokens) : dash}</div><div class="k">${
+        ompCli.available
+          ? `${ompCli.sessionCount} sessions \u00b7 ${compact(ompCli.inputTokens)} in / ${compact(ompCli.outputTokens)} out`
+          : escapeHtml(ompCli.note ?? 'unavailable')
+      }</div></div>` +
+        `<div class="card"><div class="k">OMP CLI cost</div><div class="v">${ompCli.available ? `$${(ompCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
+          ompCli.available ? 'from omp session usage' : escapeHtml(ompCli.capabilities?.costReason ?? ompCli.note ?? 'unavailable')
+        }</div></div>`,
+    )
+  }
+  if (hermesCli?.available !== undefined) {
+    const costKnown = hermesCli.capabilities?.cost === true
+    cliCards.push(
+      `<div class="card"><div class="k">Hermes CLI tokens</div><div class="v">${hermesCli.available ? compact(hermesCli.totalTokens) : dash}</div><div class="k">${
+        hermesCli.available
+          ? `${hermesCli.sessionCount} sessions \u00b7 ${compact(hermesCli.inputTokens)} in / ${compact(hermesCli.outputTokens)} out \u00b7 whole-day window`
+          : escapeHtml(hermesCli.note ?? 'unavailable')
+      }</div></div>` +
+        `<div class="card"><div class="k">Hermes estimated cost</div><div class="v">${hermesCli.available && costKnown ? (hermesCli.costApprox || ((hermesCli.costUsd ?? 0) > 0 && (hermesCli.costUsd ?? 0) < 0.01) ? '< $0.01' : `$${(hermesCli.costUsd ?? 0).toFixed(2)}`) : dash}</div><div class="k">${
+          hermesCli.available && costKnown
+            ? 'from hermes insights'
+            : escapeHtml(hermesCli.capabilities?.costReason ?? hermesCli.note ?? 'unavailable')
+        }</div></div>`,
     )
   }
   if (opencodeCli?.available !== undefined) {
@@ -4026,6 +5110,38 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
       `<div class="card"><div class="k">OpenCode plan (${plans.opencode.metric})</div><div class="v">${used} / ${budget}</div>${gaugeHtml(plans.opencode.percent, `${(plans.opencode.percent * 100).toFixed(1)}% used \u00b7 last ${plans.opencode.periodDays}d`)}</div>`,
     )
   }
+  if (plans?.omp) {
+    const tokenPlan = plans.omp.metric === 'tokens'
+    const used = tokenPlan ? compact(plans.omp.usedTokens) : `$${plans.omp.usedUsd.toFixed(2)}`
+    const budget = tokenPlan ? compact(plans.omp.budgetTokens) : `$${plans.omp.budgetUsd.toFixed(2)}`
+    planCards.push(
+      `<div class="card"><div class="k">OMP plan (${plans.omp.metric})</div><div class="v">${used} / ${budget}</div>${gaugeHtml(plans.omp.percent, `${(plans.omp.percent * 100).toFixed(1)}% used \u00b7 resets day ${plans.omp.resetDay}`)}</div>`,
+    )
+  }
+  for (const report of ompCli?.quotas ?? []) {
+    for (const limit of report.limits ?? []) {
+      const known = Number.isFinite(limit.usedPercent)
+      planCards.push(
+        `<div class="card"><div class="k">${escapeHtml(report.provider)} \u00b7 ${escapeHtml(limit.label)} (reported by omp)</div><div class="v">${known ? `${Math.round(limit.usedPercent)}% used` : 'Usage not reported'}</div>${
+          known
+            ? gaugeHtml(limit.usedPercent / 100, `resets ${stamp(limit.resetsAt)}${report.plan ? ` \u00b7 ${escapeHtml(report.plan)}` : ''} \u00b7 account ${escapeHtml(report.account)}`)
+            : `<div class="k">The provider reported no usage percentage. ${escapeHtml(report.plan ? `${report.plan} \u00b7 ` : '')}account ${escapeHtml(report.account)}</div>`
+        }</div>`,
+      )
+    }
+  }
+  for (const report of hermesCli?.quotas ?? []) {
+    for (const limit of report.limits ?? []) {
+      const known = Number.isFinite(limit.usedPercent)
+      planCards.push(
+        `<div class="card"><div class="k">${escapeHtml(report.provider)} \u00b7 ${escapeHtml(limit.label)} (reported by Hermes)</div><div class="v">${known ? `${Math.round(limit.usedPercent)}% used` : 'Usage not reported'}</div>${
+          known
+            ? gaugeHtml(limit.usedPercent / 100, `resets ${stamp(limit.resetsAt)}${report.plan ? ` \u00b7 ${escapeHtml(report.plan)}` : ''}${report.account ? ` \u00b7 account ${escapeHtml(report.account)}` : ''}`)
+            : `<div class="k">The provider reported no usage percentage.${report.plan ? ` ${escapeHtml(report.plan)}.` : ''}${report.account ? ` Account ${escapeHtml(report.account)}.` : ''}</div>`
+        }</div>`,
+      )
+    }
+  }
   const grokDaily = (grokCli?.daily ?? []).slice(-30)
   const grokChart = grokDaily.length
     ? `<h2>Grok daily tokens (CLI)</h2><div class="chart">${barChartSvg(
@@ -4045,6 +5161,13 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
     ? `<h2>Codex daily tokens (CLI)</h2><div class="chart">${barChartSvg(
         codexDaily.map((day) => ({ label: day.date, short: day.date.slice(5), value: day.totalTokens })),
         { format: compact },
+      )}</div>`
+    : ''
+  const ompDaily = (ompCli?.daily ?? []).slice(-30)
+  const ompChart = ompDaily.length
+    ? `<h2>OMP daily tokens (CLI)</h2><div class="chart">${barChartSvg(
+        ompDaily.map((day) => ({ label: day.date, short: day.date.slice(5), value: day.totalTokens })),
+        { color: '#c7a0ff', format: compact },
       )}</div>`
     : ''
   const grokModelRows = (grokCli?.models ?? [])
@@ -4086,6 +5209,19 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
       ]),
     )
     .join('')
+  const ompModelRows = (ompCli?.models ?? [])
+    .map((model) =>
+      row([
+        escapeHtml(model.id),
+        model.turns || '',
+        compact(model.inputTokens),
+        compact(model.outputTokens),
+        compact(model.cacheReadTokens),
+        compact(model.totalTokens),
+        `$${(model.costUsd ?? 0).toFixed(4)}`,
+      ]),
+    )
+    .join('')
   // The unit column is "Steps" only for OpenCode; Grok and Codex count turns.
   const cliModelTable = (heading, rowsHtml, emptyNote, unit = 'Steps') =>
     `<h2>${heading}</h2><div class="wrap"><table><thead><tr><th>Model</th><th>${unit}</th><th>In</th><th>Out</th><th>Cache read</th><th>Total</th><th>Cost</th></tr></thead><tbody>${rowsHtml || `<tr><td colspan="7">${emptyNote}</td></tr>`}</tbody></table></div>`
@@ -4093,12 +5229,14 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
     (cliCards.length || planCards.length) > 0
       ? `<h2>CLI-recorded usage</h2><div class="cards">${cliCards.join('')}</div>${
           planCards.length ? `<h2>Usage plans and subscription limits</h2><div class="cards">${planCards.join('')}</div>` : ''
-        }${grokChart}${codexChart}${opencodeChart}${
-          grokModelRows || opencodeModelRows || codexModelRows
+        }${grokChart}${codexChart}${ompChart}${opencodeChart}${
+          grokModelRows || opencodeModelRows || codexModelRows || ompModelRows
             ? `<div class="cli-models">${
                 grokModelRows ? cliModelTable('Grok usage by model', grokModelRows, 'No grok model usage recorded.', 'Turns') : ''
               }${
                 codexModelRows ? cliModelTable('Codex usage by model', codexModelRows, 'No codex model usage recorded.', 'Turns') : ''
+              }${
+                ompModelRows ? cliModelTable('OMP usage by model', ompModelRows, 'No OMP model usage recorded.', 'Turns') : ''
               }${
                 opencodeModelRows
                   ? cliModelTable('OpenCode usage by model', opencodeModelRows, 'No OpenCode model usage recorded.')
@@ -4212,7 +5350,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
 <div id="du-root" class="dsh-dashboard"></div>
 <details class="du-static-management" open><summary>Host management &amp; retained records</summary>
 <h1>CLI provider usage</h1>
-<div class="sub">OpenCode, Grok and Codex CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? 'refreshes every 20s and keeps your place' : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
+<div class="sub">OpenCode, Grok, Codex, OMP and Hermes CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? 'refreshes every 20s and keeps your place' : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
 <p class="note">The date filter applies only to CLI-recorded usage.</p>
 <h2>This Harness · All time</h2>
 <div class="cards">
@@ -4292,7 +5430,7 @@ const SIGNIN_PARAMS = {
   properties: {
     provider: {
       type: 'string',
-      description: 'Which CLI to sign in: "grok" (Grok Build), "opencode" (OpenCode CLI), or "codex" (OpenAI Codex CLI).',
+      description: 'Which CLI to sign in: "grok", "codex", "opencode", "omp", or "hermes".',
     },
   },
   required: ['provider'],
@@ -4306,7 +5444,7 @@ function buildTools(manager) {
     {
       name: 'provider_signin',
       description:
-        'Install a missing provider CLI when automatic installation is enabled, then start account sign-in. Returns a real URL and device code for browser approval. Supports Grok, Codex and OpenCode.',
+        'Install a missing provider CLI when automatic installation is enabled, then start account sign-in. Returns a real URL and device code for browser approval. Supports Grok, Codex, OpenCode, OMP and Hermes.',
       parameters: SIGNIN_PARAMS,
       output: { schema: { type: 'string' }, render },
       async execute(args, exec) {
@@ -4417,6 +5555,11 @@ function normalizeConfig(raw) {
     if (id === 'codex' && merged.sandbox !== undefined && !['read-only', 'workspace-write'].includes(merged.sandbox)) {
       throw new Error('llm-cli: providers.codex.sandbox must be read-only or workspace-write')
     }
+    if (id === 'hermes') {
+      // `hermes chat --image` takes one path; a larger configured limit would
+      // accept images that are never sent.
+      merged.imageLimit = 1
+    }
     providers[id] = merged
   }
   return {
@@ -4442,6 +5585,10 @@ function normalizeConfig(raw) {
       typeof config.codexUsageDir === 'string' && config.codexUsageDir.length > 0
         ? config.codexUsageDir
         : profilePath('.codex', 'sessions'),
+    ompUsageDir:
+      typeof config.ompUsageDir === 'string' && config.ompUsageDir.length > 0
+        ? config.ompUsageDir
+        : profilePath('.omp', 'agent', 'sessions'),
     // Empty means remote reads are refused; loopback never needs it.
     dashboardToken: typeof config.dashboardToken === 'string' ? config.dashboardToken.trim() : '',
     signInTtlMs:
@@ -4773,6 +5920,10 @@ export {
   readGrokCliUsage,
   readGrokModelLimits,
   readCodexCliUsage,
+  readOmpCliUsage,
+  readHermesCliUsage,
+  readHermesQuotas,
+  parseHermesInsights,
   resolveWindowsShim,
   updateCommand,
   UpdateManager,
