@@ -17,7 +17,7 @@ assertEqual((await selected.resolveModel('codex','test-codex')).reasoning.effort
 assertMatch((await drain(selected,{...turn('opencode','opencode/free'),reasoningEffort:'--auto'})).error,/Unsupported reasoning option/,'unsupported options fail before launching a CLI')
 const preferenceRoutes = selected.config.providers
 assertEqual(preferenceRoutes.opencode.buildArgs('opencode/free','hello',undefined,{variant:'low'}).slice(0,3),['run','--model','opencode/free#low'],'OpenCode gets its native variant selector')
-assertEqual(preferenceRoutes.grok.buildArgs('grok-4.7','hello',undefined,{effort:'high',images:['fixture.png']}).slice(0,3),['--reasoning-effort','high','agent'],'Grok image turns retain the effort flag')
+assertEqual(preferenceRoutes.grok.buildArgs('grok-4.7','hello',undefined,{effort:'high',images:['fixture.png']}),['agent','--reasoning-effort','high','-m','grok-4.7','stdio'],'Grok agent mode receives effort after the subcommand')
 assertEqual(preferenceRoutes.codex.buildArgs('test-codex','hello',undefined,{effort:'low',serviceTier:'priority'}).slice(0,5),['exec','-c','service_tier=\"priority\"','-c','model_reasoning_effort=\"low\"'],'Codex exec receives its separate tier and effort settings')
 
 const m=mount({providers:{opencode:{bin:process.execPath},grok:false,codex:false}})
@@ -96,4 +96,29 @@ assertEqual(prompt.prompt.find(b=>b.type==='image').data,data.toString('base64')
 assertEqual(JSON.parse(readFileSync(captured+'.new')).cwd,grok.root,'ACP session initialization uses the selected workspace')
 writeFileSync(acp,"process.exit(0)")
 assertMatch((await drain(grok.adapter,imageTurn('grok'))).error,/before completing/,'an early successful process exit is still a failed ACP turn')
+
+// OpenCode reasoning events stream when --thinking is passed, and reasoning is
+// counted as produced output.
+const thinkCli=join(m.root,'think.mjs')
+writeFileSync(thinkCli,[
+  `console.log(JSON.stringify({type:'reasoning',part:{text:'PLAN'}}))`,
+  `console.log(JSON.stringify({type:'text',part:{text:'OK'}}))`,
+  `console.log(JSON.stringify({type:'step_finish',part:{tokens:{input:3,output:1,reasoning:2,cache:{read:0,write:0}},cost:0.01}}))`,
+].join('\n'))
+const think=mount({providers:{grok:false,codex:false,opencode:{bin:process.execPath,buildArgs:()=>[thinkCli]}}})
+const reasoned=await drain(think.adapter,turn('opencode','m'))
+assertEqual(reasoned.error,null,'a reasoning event does not fail the turn')
+assertEqual(reasoned.chunks.find(c=>c.type==='reasoning-delta')?.text,'PLAN','OpenCode reasoning streams in Harness')
+assertEqual(reasoned.chunks.find(c=>c.type==='usage')?.usage.outputTokens,3,'reasoning counts as output usage')
+const opencodeDefaults=mount({providers:{grok:false,codex:false,opencode:{bin:process.execPath}}}).adapter.config.providers.opencode
+const opencodeArgs=opencodeDefaults.buildArgs('m','prompt',undefined,{})
+assert(opencodeArgs.includes('--thinking')&&opencodeArgs.includes('--archived'),'OpenCode run enables thinking and archived sessions')
+
+// A free OpenCode route must not start a device sign-in for an empty turn.
+let loginStarted=false
+m.adapter.signIn={async status(){return{signedIn:false}},async start(){loginStarted=true;return{}}}
+const optionalEmpty=await m.adapter.describeEmptyTurn(m.adapter.config.providers.opencode,'opencode',{code:0},'',undefined)
+assertEqual(loginStarted,false,'optional sign-in is not started for a free route')
+assertMatch(optionalEmpty,/produced no reply/,'the plain empty-turn explanation is returned')
+
 console.log('ok  capabilities.test')

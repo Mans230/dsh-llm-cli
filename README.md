@@ -77,9 +77,10 @@ doesn't forward MCP connections directly.
   context from the effective Harness context. Explicit per-model configuration
   takes precedence over discovered limits.
 - **Image input:** With a vision-capable model, attach PNG, JPEG, WebP, or GIF
-  files up to 20 MiB each. OpenCode and Hermes accept one image per request; OMP
-  accepts five; Grok and Codex accept up to eight. The plugin removes its
-  temporary attachment files after the turn.
+  files up to 20 MiB each; OpenCode's `--file` transport accepts 10 MiB.
+  OpenCode and Hermes accept one image per request; OMP accepts five; Grok
+  and Codex accept up to eight. The plugin removes its temporary attachment
+  files after the turn.
 - **Codex sandbox:** Defaults to `read-only`. A profile may request
   `workspace-write`; Codex's host policy still applies.
 - **Hermes approvals:** Runs are headless, so an interactive approval prompt
