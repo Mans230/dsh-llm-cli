@@ -30,6 +30,10 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Fixed
 
+- Keep Grok's `max_tokens` stop reason, show a dash instead of `$0.00` when a
+  session reports no cost, and recognize API-key/deployment-key sign-in.
+- Pass Grok's reasoning effort inside `agent` mode and probe the POSIX
+  `~/.grok/bin/grok` launcher.
 - Retry a cold empty OpenCode model catalog instead of pinning every model to
   the harness default for the full cache TTL.
 - Use OpenCode's catalog for model listing, so the picker and dashboard do not
