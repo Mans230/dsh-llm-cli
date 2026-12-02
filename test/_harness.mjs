@@ -33,6 +33,9 @@ export function mount(config = {}, services = {}) {
   // omp sessions or spawn the installed binary; omp tests configure it.
   const providers = { ...(config.providers ?? {}) }
   if (providers.omp === undefined) providers.omp = false
+  // Legacy suites opt out of the hermes route so they never read the host's
+  // real Hermes config or spawn the installed binary; hermes tests configure it.
+  if (providers.hermes === undefined) providers.hermes = false
   let adapter
   let routes
   const webRoutes = []

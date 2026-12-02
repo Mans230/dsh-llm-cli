@@ -3,7 +3,7 @@ export const WINDOWS = [
   { label: '24h', value: 1 }, { label: '7d', value: 7 },
   { label: '30d', value: 30 }, { label: '90d', value: 90 }, { label: 'All time', value: 0 },
 ]
-export const CLI_NAMES = { codex: 'Codex', opencode: 'OpenCode', grok: 'Grok', omp: 'OMP' }
+export const CLI_NAMES = { codex: 'Codex', opencode: 'OpenCode', grok: 'Grok', omp: 'OMP', hermes: 'Hermes' }
 export const FIELDS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'reasoningTokens', 'totalTokens', 'costUsd', 'turns', 'steps']
 export const number = value => Number.isFinite(Number(value)) ? Number(value) : 0
 export const compact = value => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 }).format(number(value))
@@ -39,6 +39,9 @@ export function selectUsage(data, { provider = 'all', model = 'all', days = 7 } 
     return { id, name: CLI_NAMES[id], usage, totals, events, available: usage?.available === true, measured: usage?.available === true && (model === 'all' || matching.length > 0) }
   })
   const measured = sources.filter(source => source.measured)
+  // A source that does not publish cache counters must not turn an absent
+  // measurement into a confident zero.
+  const cacheAvailable = measured.some(source => source.usage?.capabilities?.cache !== false)
   const totals = measured.reduce((sum, source) => add(sum, source.totals), empty())
   const reportedCost = measured.filter(source => source.usage.capabilities?.cost !== false)
   totals.costUsd = reportedCost.reduce((sum, source) => sum + number(source.totals.costUsd), 0)
@@ -73,8 +76,9 @@ export function selectUsage(data, { provider = 'all', model = 'all', days = 7 } 
     if (!source.available) return [`${source.name}: ${source.usage.note || 'no recorded usage in this range'}.`]
     const notes = []
     if (source.id === 'opencode') notes.push(`OpenCode provides whole-day totals and daily steps. Hourly and per-model token history are unavailable.${source.usage.scopeDays > days && days > 0 ? ` Totals cover ${source.usage.scopeDays} full day(s).` : ''}`)
+    if (source.id === 'hermes') notes.push(`Hermes reports whole-day token and estimated-cost totals from its session store. Hourly, per-day, per-model and per-request history is unavailable.${days > 0 && days < 1 ? ' A range shorter than one day reads the current day.' : ''}`)
     if (source.usage.timelinePrecision === 'session' || source.usage.timelinePrecision === 'mixed') notes.push(`${source.name} history includes session totals grouped by last activity where exact timestamps are unavailable.`)
     return notes
   })
-  return { sources, totals, models, series: [...buckets.values()], hourly, hasData: measured.length > 0, costAvailable: reportedCost.length > 0, partialCost: reportedCost.length < measured.length, warnings }
+  return { sources, totals, models, series: [...buckets.values()], hourly, hasData: measured.length > 0, cacheAvailable, costAvailable: reportedCost.length > 0, partialCost: reportedCost.length < measured.length, warnings }
 }

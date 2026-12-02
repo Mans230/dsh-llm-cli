@@ -1,6 +1,6 @@
 # dsh-llm-cli
 
-**Use OpenCode, Grok Build, OpenAI Codex, and omp as model routes in DeepSeek Harness.**
+**Use OpenCode, Grok Build, OpenAI Codex, OMP, and Hermes Agent as model routes in DeepSeek Harness.**
 The plugin runs each CLI on the Harness host, streams replies into your session,
 and adds a dashboard for token usage, reported costs, and available quotas.
 
@@ -37,9 +37,9 @@ Harness, so if Harness runs in a VM, set up the CLIs there.
    }
    ```
 
-3. Restart the Harness profile. Pick an OpenCode, Grok, Codex, or OMP model in
+3. Restart the Harness profile. Pick an OpenCode, Grok, Codex, OMP, or Hermes model in
    the model picker. Open **Settings → LLM usage** to see the dashboard, or find
-   the same panel under **Plugins → Grok + Codex + OpenCode + OMP (CLI)**.
+   the same panel under **Plugins → Grok + Codex + OpenCode + OMP + Hermes (CLI)**.
 
 By default, the first turn or sign-in request can install a missing default
 CLI. For explicit setup, open **Host management** from a browser on the Harness
@@ -60,6 +60,7 @@ standalone dashboard; the bundle manifest is required for the embedded panel.
 | `grok` | Grok Build CLI | Uses streaming JSON for text turns and ACP for image input. Sign in with `grok login --device-auth`. |
 | `codex` | OpenAI Codex CLI | Uses `codex app-server` over stdio by default. Sign in with `codex login --device-auth`. |
 | `omp` | omp CLI | Runs `omp -p --mode json` with the prompt on stdin. The picker reads omp's published chat catalog, so model IDs are omp selectors such as `openai-codex/gpt-6.1-sol`. Sign in with `omp login openai-codex-device`, or override `providers.omp.loginArgs` for another upstream provider. |
+| `hermes` | Hermes Agent CLI | Runs `hermes chat --query-file … --format stream-json --oneshot`. The picker reads the configured `model.default`; pin `providers.hermes.models` to offer more. Sign in with `hermes auth add openai-codex --type oauth`, or override `providers.hermes.loginArgs` for another provider. |
 
 The selected CLI handles authentication, inference, and its own agent loop.
 Harness supplies the session workspace and, by default, its system and developer
@@ -69,17 +70,22 @@ permissions and returns the correlated results on the next turn. The relay
 doesn't forward MCP connections directly.
 
 - **Model controls:** Where supported, the model picker exposes reasoning
-  options and Codex Standard/Fast speed. **Default** preserves the CLI's
-  settings. Keep model IDs exactly as the CLI accepts them.
+  options, Hermes' documented `--reasoning` levels, and Codex Standard/Fast
+  speed. **Default** preserves the CLI's settings. Keep model IDs exactly as
+  the CLI accepts them.
 - **Context limits:** The dashboard distinguishes the provider's published
   context from the effective Harness context. Explicit per-model configuration
   takes precedence over discovered limits.
 - **Image input:** With a vision-capable model, attach PNG, JPEG, WebP, or GIF
-  files up to 20 MiB each. OpenCode accepts one image per request; OMP accepts
-  five; Grok and Codex accept up to eight. The plugin removes its temporary
-  attachment files after the turn.
+  files up to 20 MiB each. OpenCode and Hermes accept one image per request; OMP
+  accepts five; Grok and Codex accept up to eight. The plugin removes its
+  temporary attachment files after the turn.
 - **Codex sandbox:** Defaults to `read-only`. A profile may request
   `workspace-write`; Codex's host policy still applies.
+- **Hermes approvals:** Runs are headless, so an interactive approval prompt
+  cannot be answered. Configure Hermes' own approval policy for the tools you
+  need, or set `providers.hermes.yolo: true` only for a host where you accept
+  auto-approved commands.
 
 ### Subagents
 
@@ -124,6 +130,7 @@ don't add them together.
 | Grok | Session `usage.json` files under `~/.grok/sessions` | Reports tokens and cost by session and model. Date attribution follows session activity. A weekly premium gauge uses a configured value or an available local snapshot. |
 | Codex | `token_count` events under `~/.codex/sessions` | Attributes token deltas to the model active at each event. Rollouts missing timestamps are labeled as session approximations. Quota is read from the signed-in CLI, with recorded snapshots as a fallback. Cost isn't reported. |
 | OMP | Session JSONL files under `~/.omp/agent/sessions` plus `omp usage --json` | Attributes each assistant request to its model and exact timestamp, including subagent transcripts. Provider quota windows are reported per account. Harness turns use `--no-session`, so they stay in the plugin ledger instead of polluting omp's session picker. |
+| Hermes | `hermes insights --days N` plus `hermes usage --json` | Reports whole-day token and estimated-cost totals from Hermes' session store, including sessions started outside Harness. Account rate-limit windows are reported from the configured upstream provider. Per-day, per-model, per-request and cache-read history isn't exposed. |
 
 A dash means the source didn't report a value. Optional budgets are
 operator-defined targets. Codex's reported 5-hour and weekly quota windows
@@ -152,6 +159,11 @@ Use `false` to disable it or `models` to pin the picker to a known list.
       omp:
         models:
           - openai-codex/gpt-6.1-sol
+      hermes:
+        models:
+          - anthropic/claude-sonnet-4.6
+        # provider: anthropic      # pass --provider for an unambiguous route
+        # yolo: false              # keep approvals fail-closed (the default)
     plan:
       opencode:
         monthlyBudgetTokens: 100000000
@@ -168,9 +180,13 @@ available to you.
 | `providers.<id>.models` | Model IDs or objects with `id`, `name`, `contextWindow`, and `maxOutputTokens`. Optional fields may be omitted. |
 | `providers.opencode.{contextWindowCap,preserveFreeContext}` | OpenCode's default cap is 500,000 tokens. Published smaller limits are retained, and qualifying `*-free` models with at least one million tokens keep their native context by default. |
 | `timeoutMs`, `autoInstall`, `cliInstallDir`, `installTimeoutMs` | Per-turn timeout and CLI installer settings. Managed binaries default to `~/.dsh/clis`. |
+| `providers.<id>.installCommand` | Replace automatic installation with a reviewed command (`bin`, `args`, `binPath`). Hermes' vendor installer is fetched at install time; pin it here if the host requires reviewed installers. |
+| `providers.hermes.installSha256` | Require the downloaded Hermes installer to match this 64-character SHA-256 hex digest before it runs. |
 | `includeSystemPrompt`, `toolBridge` | Set either to `false` to stop forwarding instructions or disable the JSON tool relay, respectively. |
 | `usageFile`, `grokUsageDir`, `codexUsageDir`, `ompUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`; `ompUsageDir` defaults to `~/.omp/agent/sessions`. |
 | `providers.omp.{loginArgs,statusArgs,quotaArgs,modelInfoArgs}` | omp's sign-in provider, status probe, `omp usage --json` caller, and catalog command. The defaults use `openai-codex-device`, `models --json`, `usage --json`, and `models --json`. |
+| `providers.hermes.{loginArgs,statusArgs,quotaArgs,insightsArgs}` | Hermes' sign-in provider, `hermes status` probe, account-window caller, and insights command. Defaults use `auth add openai-codex --type oauth --no-browser`, `status`, `usage --json`, and `insights --days N`. |
+| `providers.hermes.{provider,yolo,reasoningLevels,imageLimit}` | Pass `--provider` for the run, opt into auto-approved commands, restrict the reasoning levels offered in the picker, or change the one-image limit. |
 | `codexModelsCache`, `providers.codex.appServer`, `providers.codex.liveQuota` | Override the Codex model catalog path, use legacy `exec --json`, or disable live quota reads. |
 | `plan.<route>` | Optional budget gauges using `monthlyBudgetUsd`, `monthlyBudgetTokens`, and `resetDay` (1–28). `plan.grok.weeklyPremium` can supply a manual quota snapshot. |
 | `dashboardToken` | Legacy dashboard access when the host doesn't provide owner-session authentication. Use a token of at least 16 characters. |

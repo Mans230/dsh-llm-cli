@@ -79,7 +79,7 @@ apply(
     inject() {},
     effect() {},
   },
-  { cwd: root, usageFile: join(root, 'default-ledger.json'), providers: { grok: false, codex: false, opencode: false } },
+  { cwd: root, usageFile: join(root, 'default-ledger.json'), providers: { grok: false, codex: false, opencode: false, hermes: false } },
 )
 assertEqual(defaultRoutes, ['omp'], 'omp is an enabled default route')
 

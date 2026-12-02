@@ -8,6 +8,13 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Added
 
+- Add the `hermes` CLI as a fifth model route. It streams
+  `hermes chat --query-file … --format stream-json`, reads the configured
+  `model.default` (pin `models` for more), forwards the documented reasoning
+  levels, accepts one image, and reports `hermes insights` whole-day totals plus
+  `hermes usage --json` account windows in the dashboard. Sign-in drives
+  `hermes auth add openai-codex --type oauth`; a profile can override
+  `loginArgs` for another provider.
 - Add the `omp` CLI as a fourth model route. It reads omp's published chat
   catalog for selectors, context/output limits and thinking levels, streams
   print-mode JSON, accepts up to five image attachments, uses its stdin prompt

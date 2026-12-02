@@ -157,7 +157,7 @@ const { root: mountRoot, webRoutes } = mount({
   cwd: root,
   updateSource: source,
   updateInstall: { method: 'git', dir: applyDir },
-  providers: { grok: { bin: process.execPath, statusArgs: ['-e', 'process.exit(0)'], models: ['grok-4.7'] }, opencode: false, codex: false },
+  providers: { grok: { bin: process.execPath, statusArgs: ['-e', 'process.exit(0)'], models: ['grok-4.7'] }, opencode: false, codex: false, hermes: false },
 })
 const updateRoutes = webRoutes.filter((route) => route.path.startsWith('/llm-cli/update'))
 assertEqual(updateRoutes.length, 2, 'both update routes are registered')

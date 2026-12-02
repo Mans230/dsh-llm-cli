@@ -49,6 +49,8 @@ tools and the dashboard, but not the panel card. In the profile's
               - opencode/deepseek-v4.1-flash-free
           codex: {}
           grok: {}
+          omp: {}
+          hermes: {}
 ```
 
 Point `usageFile` somewhere of your own so a test profile cannot mix its turns
