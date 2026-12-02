@@ -239,6 +239,22 @@ assertEqual(continuation.sessionCount, 2, 'the continuation is listed as its own
 assertEqual(continuation.timeline.length, 3, 'copied continuation rows are not counted again')
 assertEqual(continuation.totalTokens, 33, 'only the parent and the continuation own request count')
 
+writeFileSync(
+  join(continuationDir, 'continuation-with-marker.jsonl'),
+  [
+    session('cont-with-marker', {
+      timestamp: new Date(continuationForkAt).toISOString(),
+      continuationOf: 'cont-parent',
+      inheritedThroughEntryId: 'cp2',
+    }),
+    event('cp2', now - 3600000, 'nous', 'm1', usage(10, 1, 0, 0.001)),
+    event('cn2', continuationForkAt, 'nous', 'm1', usage(10, 1, 0, 0.001)),
+  ].map(line).join('\n'),
+  'utf8',
+)
+assertEqual(readOmpCliUsage(join(root, 'continuation')).totalTokens, 44,
+  'a request after an explicit fork marker counts even when its timestamp equals the fork time')
+
 const recent = windowCliUsage(full, now - 45 * 60000, 'omp', 0.03125)
 assertEqual(recent.totalTokens, 555, 'a trailing window keeps only events inside it')
 assertEqual(recent.sessionCount, 2, 'only sessions with events inside the window remain listed')

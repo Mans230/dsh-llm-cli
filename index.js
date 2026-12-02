@@ -1018,7 +1018,9 @@ function parseOmpSession(file) {
     if (event?.type === 'model_usage') return Date.parse(event.timestamp ?? '') || 0
     return 0
   }
-  const continuationAt = header?.continuationOf ? (Date.parse(header.timestamp ?? '') || 0) : 0
+  const continuationAt = !inheritedThrough && header?.continuationOf
+    ? (Date.parse(header.timestamp ?? '') || 0)
+    : 0
   let inheriting = inheritedThrough.length > 0
   for (const event of entries) {
     if (inheriting) {
