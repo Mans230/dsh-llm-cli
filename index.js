@@ -1964,6 +1964,18 @@ function parseGrokLine(line) {
   if (event?.type === 'usage' && event.usage && typeof event.usage === 'object') {
     return { usage: grokUsage(event.usage), ...(stopReason && { stopReason }) }
   }
+  // An ACP session update can arrive as a bare JSON-RPC response: the result
+  // object carries the stop reason, and it has no `type` to match below.
+  if (event?.type === undefined && event.result && typeof event.result === 'object') {
+    const result = event.result
+    const raw = result.stopReason ?? result.stop_reason
+    const resultStop = typeof raw === 'string'
+      ? (['length', 'max_tokens', 'max-tokens'].includes(raw) ? 'max_tokens' : raw)
+      : undefined
+    const cost = firstNumber(result.total_cost_usd, result.cost_usd, result.cost)
+    const usage = result.usage && typeof result.usage === 'object' ? grokUsage(result.usage) : undefined
+    if (cost !== undefined || usage || resultStop) return { cost, usage, stopReason: resultStop }
+  }
   if (event?.type === 'end' || event?.type === 'result') {
     const cost = firstNumber(event.total_cost_usd, event.cost_usd, event.cost)
     const usage = event.usage && typeof event.usage === 'object' ? grokUsage(event.usage) : undefined
@@ -3313,7 +3325,9 @@ class CliAdapter {
     const timer = timeoutMs ? setTimeout(() => { timedOut = true; child.kill() }, timeoutMs) : undefined
     const firstResponseTimeoutMs = route.firstResponseTimeoutMs ?? 45000
     let firstResponseTimedOut = false
-    let firstResponseTimer = codexInput && Number.isFinite(firstResponseTimeoutMs)
+    // Every route can stall silently before its first parsed event, not only
+    // Codex's app-server, so arm the no-response guard for all of them.
+    let firstResponseTimer = Number.isFinite(firstResponseTimeoutMs)
       && firstResponseTimeoutMs > 0 && firstResponseTimeoutMs < timeoutMs
       ? setTimeout(() => { firstResponseTimedOut = true; child.kill() }, firstResponseTimeoutMs)
       : undefined
@@ -3797,9 +3811,15 @@ const LOGIN = {
   grok: {
     loginArgs: ['login', '--device-auth'],
     statusArgs: ['models'],
-    // API-key and deployment-key accounts are usable without an OAuth login.
-    signedIn: (out) => /logged in|signed in|authenticated|using .*api[_ -]?key|deployment key/i.test(out)
-      && !/not (?:logged in|signed in|authenticated)|no credentials|not authenticated/i.test(out),
+    // A reachable model list is the strongest signal; banner wording alone can
+    // read "authenticated" inside a signed-out notice.
+    signedIn: (out) => {
+      const text = stripAnsi(out)
+      const modelList = /available models:\s*\*?\s*[^\s*][^\n]*/i.test(text)
+      const authWord = /logged in|signed in|using .*api[_ -]?key|deployment key/i.test(text)
+      const negative = /not (?:logged in|signed in|authenticated)|no credentials|not authenticated/i.test(text)
+      return !negative && (modelList || authWord)
+    },
     note: 'Signs in with your Grok / X Premium account using a device code.',
   },
   codex: {
@@ -4422,6 +4442,8 @@ function stamp(at) {
 function compareVersions(a, b) {
   const parse = (value) =>
     String(value ?? '')
+      .trim()
+      .replace(/^[v=]+/i, '')
       .split('-')[0]
       .split('.')
       .map((part) => Number.parseInt(part, 10) || 0)
@@ -4735,24 +4757,28 @@ function isLoopbackRequest(request) {
   return address === '::1' || address === 'localhost' || address.startsWith('127.')
 }
 
-/** Read a dashboard token from a header, the query string, or the cookie. */
-function tokenFromRequest(request) {
+/** Every credential candidate a request carries, in preference order. */
+function tokenCandidates(request) {
+  const values = []
   const header = request?.headers?.['x-llm-cli-token']
-  if (typeof header === 'string' && header.length > 0) return header
-  let params
+  if (typeof header === 'string' && header.length > 0) values.push(header)
   try {
-    params = new URL(request?.url ?? '', 'http://localhost').searchParams
+    const query = new URL(request?.url ?? '', 'http://localhost').searchParams.get('token')
+    if (query) values.push(query)
   } catch {
-    params = null
+    /* an unparseable URL carries no query credential */
   }
-  const query = params?.get('token')
-  if (query) return query
   for (const part of String(request?.headers?.cookie ?? '').split(';')) {
     const trimmed = part.trim()
     if (!trimmed.startsWith('llm_cli_token=')) continue
-    try { return decodeURIComponent(trimmed.slice('llm_cli_token='.length)) } catch { return '' }
+    try {
+      const value = decodeURIComponent(trimmed.slice('llm_cli_token='.length))
+      if (value.length > 0) values.push(value)
+    } catch {
+      /* a malformed cookie is skipped rather than shadowing a valid one */
+    }
   }
-  return ''
+  return values
 }
 
 /**
@@ -4769,9 +4795,12 @@ function authorizeDashboard(request, token) {
       reason: `remote dashboard access needs a dashboardToken of ${MIN_DASHBOARD_TOKEN}+ characters in the plugin config`,
     }
   }
-  const given = Buffer.from(tokenFromRequest(request))
   const expected = Buffer.from(token)
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+  const matches = tokenCandidates(request).some((candidate) => {
+    const given = Buffer.from(candidate)
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  })
+  if (!matches) {
     return { ok: false, code: 'dashboard-token-required', reason: 'a valid dashboard token is required, as ?token=, an x-llm-cli-token header, or the llm_cli_token cookie' }
   }
   let fromQuery = false
@@ -4784,9 +4813,10 @@ function authorizeDashboard(request, token) {
   const remember = typeof header === 'string' && header.length > 0 && request.headers['x-llm-cli-remember'] === '1'
   return {
     ok: true,
-    // Keep legacy URL bootstrap working; the inline form only remembers over HTTPS.
+    // Keep legacy URL bootstrap working; an explicit remember survives the
+    // browser session, and both forms are HTTPS-only.
     setCookie: fromQuery || remember
-      ? `llm_cli_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/llm-cli${remember ? '; Secure' : ''}`
+      ? `llm_cli_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/llm-cli${remember ? '; Max-Age=2592000; Secure' : ''}`
       : undefined,
   }
 }
@@ -4859,6 +4889,26 @@ function windowLabelFor(days) {
   if (!(days > 0)) return 'lifetime'
   if (days < 1) return `last ${Math.round(days * 24)}h`
   return `last ${days} day${days === 1 ? '' : 's'}`
+}
+
+/**
+ * Remove host-only detail before a non-loopback reader sees the payload: the
+ * ledger path and each route's binary path are deployment internals.
+ */
+function withoutHostPaths(payload, local) {
+  if (local) return payload
+  const { ledgerFile, ...rest } = payload
+  const cliUsage = payload.cliUsage && typeof payload.cliUsage === 'object'
+    ? Object.fromEntries(Object.entries(payload.cliUsage).map(([key, value]) => [
+      key,
+      value && typeof value === 'object' ? (({ dir, ...detail }) => detail)(value) : value,
+    ]))
+    : payload.cliUsage
+  return {
+    ...rest,
+    cliUsage,
+    routes: (payload.routes ?? []).map(({ bin, ...route }) => route),
+  }
 }
 
 /**
@@ -5720,7 +5770,37 @@ export function apply(ctx, config) {
   ctx.inject(['webServer'], (child) => {
     // Newer web servers supply an authenticated peer. Older servers omit it
     // and continue to use the plugin's loopback/token access rules.
+    const failView = (response, error, json) => {
+      try {
+        if (response.headersSent) { response.end(); return }
+        response.writeHead(500, {
+          'content-type': json ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        response.end(json
+          ? JSON.stringify({ error: String(error?.message ?? error) })
+          : `llm-cli: could not build the usage view: ${String(error?.message ?? error)}`)
+      } catch {
+        /* the socket is already gone; nothing else can be reported */
+      }
+    }
     const guard = (handler) => async (request, response, peer) => {
+      // A cross-site page can load these URLs, but `check`/`force` make the host
+      // fetch or spawn work. Only same-origin or direct navigation may ask.
+      if (request?.headers?.['sec-fetch-site'] === 'cross-site') {
+        let sideEffect = false
+        try {
+          const params = new URL(request?.url ?? '', 'http://localhost').searchParams
+          sideEffect = params.has('check') || params.get('force') === '1'
+        } catch {
+          sideEffect = false
+        }
+        if (sideEffect) {
+          response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-llm-cli-dashboard-error': 'cross-site-refused' })
+          response.end('llm-cli: cross-site refreshes are refused\n')
+          return
+        }
+      }
       if (peer?.principal?.kind === 'owner' && peer.signal?.aborted === false) {
         return handler(request, response)
       }
@@ -5784,11 +5864,16 @@ export function apply(ctx, config) {
               url = new URL('http://localhost/llm-cli/usage')
             }
             if (url.searchParams.has('check')) await updates.check({ force: true })
-            const payload = await describeRoutes(adapter, ledger, windowDaysFromUrl(request?.url), { force: forceUsageFromUrl(request?.url) })
-            // Another machine may read the numbers with a token, but the update
-            // action token stays on this host.
+            const local = isLoopbackRequest(request)
+            const payload = withoutHostPaths(await describeRoutes(adapter, ledger, windowDaysFromUrl(request?.url), { force: forceUsageFromUrl(request?.url) }), local)
+            // Another machine may read the numbers with a token, but host paths,
+            // install details and the update action token stay on this host.
             const updateView = updates.status()
-            if (!isLoopbackRequest(request)) updateView.actionToken = ''
+            if (!local) {
+              updateView.actionToken = ''
+              delete updateView.install
+              delete updateView.lastResult
+            }
             response.writeHead(200, {
               'content-type': 'text/html; charset=utf-8',
               'cache-control': 'no-store',
@@ -5800,8 +5885,7 @@ export function apply(ctx, config) {
               }),
             )
           } catch (error) {
-            response.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
-            response.end(`llm-cli: could not build the usage view: ${String(error?.message ?? error)}`)
+            failView(response, error, false)
           }
         }),
       }),
@@ -5811,15 +5895,17 @@ export function apply(ctx, config) {
         auth: 'required',
         handler: guard(async (request, response) => {
           try {
-            const payload = await describeRoutes(adapter, ledger, windowDaysFromUrl(request?.url), { force: forceUsageFromUrl(request?.url) })
+            const payload = withoutHostPaths(
+              await describeRoutes(adapter, ledger, windowDaysFromUrl(request?.url), { force: forceUsageFromUrl(request?.url) }),
+              isLoopbackRequest(request),
+            )
             response.writeHead(200, {
               'content-type': 'application/json; charset=utf-8',
               'cache-control': 'no-store',
             })
             response.end(JSON.stringify(payload))
           } catch (error) {
-            response.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
-            response.end(JSON.stringify({ error: String(error?.message ?? error) }))
+            failView(response, error, true)
           }
         }),
       }),

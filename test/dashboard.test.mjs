@@ -110,7 +110,7 @@ assert(!viaHeader.written['set-cookie'], 'API callers do not get a cookie by def
 const inlineHeaders = { 'x-llm-cli-token': TOKEN, 'x-llm-cli-remember': '1' }
 const inline = await call(json, fakeRequest('/llm-cli/usage.json', { address: '192.168.1.20', headers: inlineHeaders }))
 assertEqual(inline.status, 200, 'inline sign-in returns usage on the same request')
-assertMatch(inline.written['set-cookie'], /llm_cli_token=.*; HttpOnly; SameSite=Strict; Path=\/llm-cli; Secure$/, 'inline sign-in remembers access over HTTPS')
+assertMatch(inline.written['set-cookie'], /llm_cli_token=.*; HttpOnly; SameSite=Strict; Path=\/llm-cli; Max-Age=\d+; Secure$/, 'inline sign-in remembers access over HTTPS')
 const badInline = await call(json, fakeRequest('/llm-cli/usage.json', { address: '192.168.1.20', headers: { ...inlineHeaders, 'x-llm-cli-token': 'invalid' } }))
 assertEqual(badInline.status, 403, 'an invalid inline token is refused')
 assert(!badInline.written['set-cookie'], 'an invalid token is never remembered')
