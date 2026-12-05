@@ -731,7 +731,9 @@ function windowCliUsage(full, sinceMs, what = 'cli', windowDays = 0) {
       events.push(event)
     }
     // Fold once per session id in timeline order, so model rows keep the same
-    // first-seen order as a single fold over the filtered events.
+    // first-seen order as a single fold over the filtered events. Two
+    // transcripts can carry one id; emit a single row so totals do not double.
+    const seen = new Set()
     const scopedById = new Map()
     for (const id of sessionOrder) {
       const cached = sessionAggregateOf(full, id)
@@ -744,6 +746,8 @@ function windowCliUsage(full, sinceMs, what = 'cli', windowDays = 0) {
     const sessions = full.sessions.flatMap(session => {
       const events = bySession.get(session.id)
       if (!events?.length) return []
+      if (seen.has(session.id)) return []
+      seen.add(session.id)
       const scoped = scopedById.get(session.id)
       return [{
         ...session,
@@ -761,6 +765,11 @@ function windowCliUsage(full, sinceMs, what = 'cli', windowDays = 0) {
       available: sessions.length > 0,
       sessionCount: sessions.length,
       totalSessions: full.sessionCount ?? 0,
+      // omp tracks whether every request in the window reported a cost, so a
+      // known lifetime total must not make an unknown window look complete.
+      capabilities: full.source === 'omp session files'
+        ? ompCostCapabilities(full.capabilities, sessions)
+        : full.capabilities,
       note: sessions.length ? '' : full.available === false && full.note ? full.note : `no ${what} sessions in the ${windowLabelFor(windowDays)}`,
     }
   }
@@ -844,7 +853,19 @@ function foldCodexEvents(events) {
     addUsage(day, event)
     byDay.set(date, day)
   }
+  // A session is cost-known only when every request in it reported a cost.
+  // Codex events carry no `costKnown`, so its views keep their own capability.
+  withCostKnown(totals, events)
   return { totals, byModel, byDay }
+}
+
+/** Record cost completeness on a fold that has any OMP request events. */
+function withCostKnown(totals, events) {
+  const states = events.map((event) => event?.costKnown)
+  if (events.length > 0 && states.every((state) => typeof state === 'boolean')) {
+    totals.costKnown = states.every(Boolean)
+  }
+  return totals
 }
 
 const sortedModels = (byModel) => [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens)
@@ -854,6 +875,7 @@ const sortedDaily = (byDay) => [...byDay.values()].sort((a, b) => a.date.localeC
 function summarizeCodexEvents(events) {
   summarizeCodexEventsCalls += 1
   const { totals, byModel, byDay } = foldCodexEvents(events)
+  withCostKnown(totals, events)
   return { totals, models: sortedModels(byModel), daily: sortedDaily(byDay) }
 }
 
@@ -863,6 +885,7 @@ function summarizeCodexEvents(events) {
  */
 function cachedEventSummary(events) {
   const { totals, byModel, byDay } = foldCodexEvents(events)
+  withCostKnown(totals, events)
   return { totals, models: [...byModel.values()], daily: [...byDay.values()] }
 }
 
@@ -883,6 +906,12 @@ function mergeEventSummary(target, summary) {
     const day = target.byDay.get(row.date) ?? { date: row.date, ...blankUsage() }
     addUsage(day, row)
     target.byDay.set(row.date, day)
+  }
+  // Merge completeness so a windowed total stays unknown when any file is.
+  if (summary.totals.costKnown !== undefined) {
+    target.totals.costKnown = target.totals.costKnown === undefined
+      ? summary.totals.costKnown
+      : target.totals.costKnown && summary.totals.costKnown
   }
   return target
 }
@@ -1272,13 +1301,17 @@ const ompSessionCache = new BoundedUsageCache(OMP_SESSION_CACHE_MAX)
 function ompSessionUsage(usage) {
   const cacheRead = toCount(usage?.cacheRead)
   const cacheWrite = toCount(usage?.cacheWrite)
+  // An explicit $0 is a reported cost; an absent cost is not free. Keep the
+  // two apart so the dashboard can show a dash instead of a confident $0.00.
+  const costKnown = typeof usage?.cost?.total === 'number' && Number.isFinite(usage.cost.total)
   const mapped = {
     inputTokens: toCount(usage?.input) + cacheRead + cacheWrite,
     outputTokens: toCount(usage?.output),
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
     reasoningTokens: toCount(usage?.reasoningTokens),
-    costUsd: finiteOr(usage?.cost?.total, 0),
+    costUsd: costKnown ? usage.cost.total : undefined,
+    costKnown,
   }
   mapped.totalTokens = tokenMix(mapped, { cacheInInput: true }).total
   return mapped
@@ -1457,15 +1490,23 @@ function parseOmpSession(file) {
     }
     const usage = ompSessionUsage(usageSource)
     if (usage.totalTokens <= 0) continue
-    const model = rawModel && provider && !rawModel.startsWith(`${provider}/`)
-      ? `${provider}/${rawModel}`
-      : rawModel || 'omp'
+    // A model id that already carries its provider is shown as-is. Only a
+    // bare id is qualified, and an empty id falls back to the provider.
+    const model = rawModel.includes('/')
+      ? rawModel
+      : rawModel
+        ? provider
+          ? `${provider}/${rawModel}`
+          : rawModel
+        : provider || 'omp'
+    const auxiliary = event.type === 'model_usage'
     value.events.push({
       at,
       model,
       ...usage,
       // Every assistant message is one model request, including tool steps.
-      turns: 1,
+      // model_usage is a model call but not a user-visible turn.
+      turns: auxiliary ? 0 : 1,
       modelCalls: 1,
     })
     if (at > value.endedAt) value.endedAt = at
@@ -1478,10 +1519,22 @@ function parseOmpSession(file) {
   return value
 }
 
+function ompCostCapabilities(capabilities, sessions) {
+  const cost = sessions.length > 0 && sessions.every((session) => session.costKnown === true)
+  return {
+    ...capabilities,
+    cost,
+    costReason: cost ? undefined : sessions.length > 0
+      ? 'the omp transcript did not report a cost for every request'
+      : 'no omp sessions were recorded in this range',
+  }
+}
+
 function readOmpCliUsage(dir) {
   const empty = {
     ...blankCliUsage('omp session files', {
-      cost: true,
+      cost: false,
+      costReason: 'no omp sessions were recorded in this range',
       rateLimits: true,
       perStep: false,
     }),
@@ -1546,7 +1599,7 @@ function readOmpCliUsage(dir) {
     timelineAttribution: 'per-session',
     timelinePrecision: 'event',
     note: available ? '' : 'no omp turns recorded yet',
-    capabilities: { ...empty.capabilities, cost: available, rateLimits: available },
+    capabilities: { ...ompCostCapabilities(empty.capabilities, sessions), rateLimits: available },
   }
   return attachSessionAggregates(result, sessionAggregates, ambiguousSessions)
 }
@@ -2032,7 +2085,11 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
   const omp = plan.omp
   const ompTokenBudget = finiteOr(omp?.monthlyBudgetTokens, 0)
   const ompCostBudget = finiteOr(omp?.monthlyBudgetUsd, 0)
-  if (omp && (ompTokenBudget > 0 || ompCostBudget > 0)) {
+  // A dollar budget needs a reported cost. When any request omitted its cost,
+  // the spend total is incomplete, so do not present a confident cost plan.
+  const ompCostKnown = cliUsage?.omp?.capabilities?.cost === true
+  const ompCostPlan = ompTokenBudget === 0 && ompCostBudget > 0 && !ompCostKnown
+  if (omp && (ompTokenBudget > 0 || ompCostBudget > 0) && !ompCostPlan) {
     try {
       const { start } = periodWindow(omp.resetDay, now)
       const period = blankUsage()
@@ -5565,14 +5622,17 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
     )
   }
   if (ompCli?.available !== undefined) {
+    const ompCostKnown = ompCli.capabilities?.cost === true
     cliCards.push(
       `<div class="card"><div class="k">OMP CLI tokens</div><div class="v">${ompCli.available ? compact(ompCli.totalTokens) : dash}</div><div class="k">${
         ompCli.available
           ? `${ompCli.sessionCount} sessions \u00b7 ${compact(ompCli.inputTokens)} in / ${compact(ompCli.outputTokens)} out`
           : escapeHtml(ompCli.note ?? 'unavailable')
       }</div></div>` +
-        `<div class="card"><div class="k">OMP CLI cost</div><div class="v">${ompCli.available ? `$${(ompCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
-          ompCli.available ? 'from omp session usage' : escapeHtml(ompCli.capabilities?.costReason ?? ompCli.note ?? 'unavailable')
+        `<div class="card"><div class="k">OMP CLI cost</div><div class="v">${ompCli.available && ompCostKnown ? `$${(ompCli.costUsd ?? 0).toFixed(2)}` : dash}</div><div class="k">${
+          ompCli.available && ompCostKnown
+            ? 'from omp session usage'
+            : escapeHtml(ompCli.capabilities?.costReason ?? ompCli.note ?? 'unavailable')
         }</div></div>`,
     )
   }
@@ -5743,7 +5803,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
         compact(model.outputTokens),
         compact(model.cacheReadTokens),
         compact(model.totalTokens),
-        `$${(model.costUsd ?? 0).toFixed(4)}`,
+        ompCli?.capabilities?.cost === true ? `$${(model.costUsd ?? 0).toFixed(4)}` : dash,
       ]),
     )
     .join('')
