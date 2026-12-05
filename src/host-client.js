@@ -207,7 +207,7 @@ window.__ModuleLoader__.load({
       const needsDashboardAccess = state.code === 'dashboard-token-required' || state.code === 'dashboard-token-unconfigured'
       React.useEffect(() => {
         if (!auto || needsDashboardAccess || props?.view === 'summary') return undefined
-        const id = setInterval(() => setTick((value) => value + 1), 30000)
+        const id = setInterval(() => setTick((value) => value + 1), UsageExplorer.AUTO_REFRESH_MS ?? 30000)
         return () => clearInterval(id)
       }, [auto, needsDashboardAccess, props?.view])
 
