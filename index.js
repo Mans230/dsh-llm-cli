@@ -35,7 +35,7 @@ import {
 } from 'node:fs'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 
@@ -549,24 +549,34 @@ function readGrokCliUsage(dir) {
         row.turns += toCount(entry.modelCalls) || 1
         byModel.set(model, row)
       }
+      const sessionTurns = []
       for (const turn of Array.isArray(parsed.turns) ? parsed.turns : []) {
-        const day = String(turn?.endedAt ?? parsed.updatedAt ?? '').slice(0, 10)
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue
-        const row = byDay.get(day) ?? { date: day, ...blankUsage() }
-        addUsage(row, grokSessionUsage(turn))
-        row.turns += 1
-        byDay.set(day, row)
+        // The turn's own stamp is kept so a later window can filter turns
+        // before day bucketing; a turn without one falls back to the session
+        // stamp, and one with neither time stays out of the daily chart.
+        const at = firstNumber(turn?.endedAt, Date.parse(turn?.endedAt ?? ''), Date.parse(parsed.updatedAt ?? '')) ?? 0
+        if (!(at > 0)) continue
+        const turnUsage = grokSessionUsage(turn)
+        const date = new Date(at).toISOString().slice(0, 10)
+        const day = byDay.get(date) ?? { date, ...blankUsage() }
+        addUsage(day, turnUsage)
+        day.turns += 1
+        byDay.set(date, day)
+        sessionTurns.push({ at, date, ...turnUsage })
       }
       sessions.push({
         id,
         workspace: basename(workspace),
-        endedAt: Date.parse(parsed.updatedAt ?? '') || 0,
+        endedAt: Date.parse(parsed.updatedAt ?? '') || Date.parse(block.endedAt ?? '') || 0,
         model: typeof block.primaryModelId === 'string' ? block.primaryModelId : '',
         models: Object.entries(block.modelUsage ?? {}).map(([modelId, entry]) => ({
           id: modelId,
           ...grokSessionUsage(entry),
           turns: toCount(entry.modelCalls) || 1,
         })),
+        // The turns as timestamped rows, so a window can rebuild its day chart
+        // from exactly the sessions the window keeps.
+        turnEvents: sessionTurns,
         ...usage,
         turns: toCount(block.turnCount) || 1,
       })
@@ -613,14 +623,30 @@ function grokCostCapabilities(capabilities, sessions) {
 /**
  * Project the full Grok usage onto a trailing window (for example the last 7
  * days). The per-model totals and the recent list are recomputed over the same
- * window so they agree with the headline numbers. A non-positive window means
- * "all". The full session list is kept so plans can still measure their own
- * billing period.
+ * window so they agree with the headline numbers. The day chart is rebuilt from
+ * each windowed session's timestamped turns — filtering sessions before day
+ * bucketing keeps pre-cutoff sessions out of the chart and makes the daily sums
+ * equal the window total, while each turn still lands on its own day. A
+ * non-positive window means "all". The full session list is kept so plans can
+ * still measure their own billing period.
  */
 function windowGrokUsage(full, sinceMs, windowDays = 0) {
   const window = windowCliUsage(full, sinceMs, 'grok', windowDays)
   if (!window?.sessions || !(sinceMs > 0)) return window
-  return { ...window, capabilities: grokCostCapabilities(full.capabilities, window.sessions) }
+  const byDay = new Map()
+  for (const session of window.sessions) {
+    for (const event of session.turnEvents ?? []) {
+      const day = byDay.get(event.date) ?? { date: event.date, ...blankUsage() }
+      addUsage(day, event)
+      day.turns += 1
+      byDay.set(event.date, day)
+    }
+  }
+  return {
+    ...window,
+    daily: [...byDay.values()].sort((left, right) => (left.date < right.date ? -1 : 1)),
+    capabilities: grokCostCapabilities(full.capabilities, window.sessions),
+  }
 }
 
 /**
@@ -1046,6 +1072,64 @@ function ompSessionUsage(usage) {
   return mapped
 }
 
+/**
+ * The time of one assistant or model_usage row. Transcripts stamp rows with a
+ * numeric epoch or an ISO string, and either at the top level or inside the
+ * message, so every spelling parses to milliseconds (0 when none survives).
+ */
+function ompRequestTime(event) {
+  if (event?.type === 'message' && event.message?.role === 'assistant') {
+    return firstNumber(
+      event.message.timestamp,
+      Date.parse(event.message.timestamp ?? ''),
+      firstNumber(event.timestamp, Date.parse(event.timestamp ?? '')),
+    ) ?? 0
+  }
+  if (event?.type === 'model_usage') return firstNumber(event.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
+  return 0
+}
+
+/** Does this transcript row carry billed request usage? */
+function isOmpRequest(event) {
+  return (event?.type === 'message' && event.message?.role === 'assistant') || event?.type === 'model_usage'
+}
+
+/**
+ * Files currently resolving their parent's row ids. A continuation chain that
+ * loops must terminate: a file reached while it is itself being resolved falls
+ * back to the timestamp rule instead of recursing forever.
+ */
+const ompParentResolutions = new Set()
+
+/**
+ * The ids of the named parent session's assistant/model_usage rows, or null
+ * when that parent cannot be located. Identity is the primary duplication
+ * signal: a copied continuation row carries its original id, so matching ids
+ * survives clock skew, missing stamps and re-stamped copies. The parent is
+ * looked up in the continuation file's own directory and its subdirectories.
+ */
+function findOmpParentRequestIds(file, parentSession) {
+  if (typeof parentSession !== 'string' || parentSession.length === 0) return null
+  const self = resolve(file)
+  const seen = ompParentResolutions
+  if (seen.has(self)) return null
+  seen.add(self)
+  try {
+    for (const candidate of collectJsonlFiles(dirname(self))) {
+      if (resolve(candidate) === self || seen.has(resolve(candidate))) continue
+      try {
+        const parsed = parseOmpSession(candidate)
+        if (parsed?.id === parentSession) return parsed.requestIds ?? null
+      } catch {
+        /* an unreadable neighbour is not the parent; keep looking */
+      }
+    }
+  } finally {
+    seen.delete(self)
+  }
+  return null
+}
+
 function parseOmpSession(file) {
   let key
   try {
@@ -1093,45 +1177,55 @@ function parseOmpSession(file) {
     if (boundary > 0) inheritedThrough = entries[boundary - 1]?.id ?? ''
   }
   if (inheritedThrough && !ids.has(inheritedThrough)) inheritedThrough = ''
-  // omp 19.3.0 marks a copied continuation with `continuationOf` and the fork
-  // timestamp instead of `inheritedThroughEntryId`. Copied rows predate the
-  // header, so they are skipped; newer rows after the fork still count.
-  const requestAt = (event) => {
-    if (event?.type === 'message' && event.message?.role === 'assistant') {
-      return firstNumber(event.message.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
-    }
-    if (event?.type === 'model_usage') return Date.parse(event.timestamp ?? '') || 0
-    return 0
+  // The identity of this transcript's billed rows, the set a copied
+  // continuation row can be matched against.
+  const requestIds = new Set()
+  for (const event of entries) {
+    if (isOmpRequest(event) && typeof event.id === 'string') requestIds.add(event.id)
   }
-  const continuationAt = !inheritedThrough && header?.continuationOf
-    ? (Date.parse(header.timestamp ?? '') || 0)
-    : 0
+  value.requestIds = requestIds
+  // omp 19.3.0 marks a copied continuation with `continuationOf`. The primary
+  // dedupe rule is identity: copied rows keep the parent's row id, so the ids
+  // of the parent transcript's billed rows are collected and matched — that
+  // survives clock skew, a missing header stamp and re-stamped copies. The
+  // fork timestamp remains only as a fallback for when the parent transcript
+  // cannot be located, and for rows without an id, which identity cannot
+  // judge: stamps at or before the fork are treated as inherited there, and
+  // missing or newer stamps count because there is nothing safer to compare.
+  const continuing = inheritedThrough.length === 0 && typeof header?.continuationOf === 'string'
+  const continuationAt = continuing ? Date.parse(header.timestamp ?? '') || 0 : 0
+  const parentRequestIds = continuing ? findOmpParentRequestIds(file, header.continuationOf) : null
   let inheriting = inheritedThrough.length > 0
   for (const event of entries) {
     if (inheriting) {
       if (event?.id === inheritedThrough) inheriting = false
       continue
     }
-    if (continuationAt > 0) {
-      const inheritedAt = requestAt(event)
-      if (inheritedAt > 0 && inheritedAt <= continuationAt) continue
+    if (continuing) {
+      const eventId = typeof event?.id === 'string' ? event.id : ''
+      if (eventId && parentRequestIds?.has(eventId)) continue
+      if (!eventId || !parentRequestIds) {
+        const inheritedAt = ompRequestTime(event)
+        if (continuationAt > 0 && inheritedAt > 0 && inheritedAt <= continuationAt) continue
+      }
     }
     let usageSource
     let provider = ''
     let rawModel = ''
     let at = 0
-    if (event?.type === 'message' && event.message?.role === 'assistant') {
-      usageSource = event.message.usage
-      provider = typeof event.message.provider === 'string' ? event.message.provider : ''
-      rawModel = typeof event.message.model === 'string' ? event.message.model : ''
-      at = firstNumber(event.message.timestamp, Date.parse(event.timestamp ?? '')) ?? 0
-    } else if (event?.type === 'model_usage') {
+    if (isOmpRequest(event)) {
       // Auxiliary billed requests (titles, summaries, background jobs) have no
-      // assistant message of their own in the transcript.
-      usageSource = event.usage
-      provider = typeof event.provider === 'string' ? event.provider : ''
-      rawModel = typeof event.model === 'string' ? event.model : ''
-      at = Date.parse(event.timestamp ?? '') || 0
+      // assistant message of their own in the transcript; each row shape keeps
+      // its own usage, provider and model spelling.
+      const message = event.type === 'model_usage' ? null : event.message
+      usageSource = message ? message.usage : event.usage
+      provider = message
+        ? (typeof message.provider === 'string' ? message.provider : '')
+        : (typeof event.provider === 'string' ? event.provider : '')
+      rawModel = message
+        ? (typeof message.model === 'string' ? message.model : '')
+        : (typeof event.model === 'string' ? event.model : '')
+      at = ompRequestTime(event)
     } else {
       continue
     }
@@ -5332,7 +5426,9 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
         compact(model.outputTokens),
         compact(model.cacheReadTokens),
         compact(model.totalTokens),
-        `$${(model.costUsd ?? 0).toFixed(4)}`,
+        // The same cost-known rule as the Grok cost card: a cost the CLI did
+        // not report is a dash, never a confident $0.0000.
+        grokCli?.capabilities?.cost === true && Number.isFinite(model.costUsd) ? `$${model.costUsd.toFixed(4)}` : dash,
       ]),
     )
     .join('')
