@@ -2189,7 +2189,9 @@ function parseCodexLine(line) {
     return { error: event?.error?.message ?? event?.message ?? 'the codex turn failed' }
   }
   if (itemType === 'error' && typeof item.message === 'string' && item.message.length > 0) {
-    return { error: item.message }
+    // `codex exec --json` reports nonfatal metadata fallbacks as item errors;
+    // the turn's own top-level error/exit status decides failure.
+    return { diagnostic: item.message }
   }
   if ((itemType === 'agent_message' || itemType === 'assistant_message') && typeof item.text === 'string' && item.text.length > 0) {
     return { text: item.text }
@@ -3352,13 +3354,14 @@ class CliAdapter {
     let reasoningIndex = -1
     let reasoningText = ''
     let cliError = ''
+    const cliWarnings = []
     let retryAt
     let stdout = ''
     let codexCompleted = false
     let codexTurnStarted = false
     let codexThreadId
     let codexTurnId
-    const codexTextItems = new Set()
+    const codexTextItems = new Map()
     let acpCompleted = false
     let acpStopReason
     let cliStopReason
@@ -3415,10 +3418,31 @@ class CliAdapter {
           codexWorkStarted = packet?.method === 'item/started' && [
             'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch',
           ].includes(packet.params?.item?.type)
-          if (packet?.method === 'item/agentMessage/delta') codexTextItems.add(packet.params?.itemId)
-          if (packet?.method === 'item/completed' && packet.params?.item?.type === 'agentMessage' && !codexTextItems.has(packet.params.item.id)) {
-            codexTextItems.add(packet.params.item.id)
-            codexParsed = { text: packet.params.item.text }
+          if (packet?.method === 'item/agentMessage/delta') {
+            const id = packet.params?.itemId
+            codexTextItems.set(id, (codexTextItems.get(id) ?? '') + (packet.params?.delta ?? ''))
+          }
+          if (packet?.method === 'item/completed' && packet.params?.item?.type === 'agentMessage') {
+            const item = packet.params.item
+            const streamed = codexTextItems.get(item.id) ?? ''
+            const full = typeof item.text === 'string' ? item.text : ''
+            if (full.length === 0) {
+              /* an empty completed item adds nothing */
+            } else if (streamed.length === 0) {
+              codexTextItems.set(item.id, full)
+              codexParsed = { text: full }
+            } else if (full.length > streamed.length && full.startsWith(streamed)) {
+              // The terminal item is authoritative; emit only the missing suffix.
+              codexTextItems.set(item.id, full)
+              codexParsed = { text: full.slice(streamed.length) }
+            } else if (full !== streamed) {
+              // A disagreeing replay cannot be appended safely; keep the full
+              // text for the final reconciliation instead of truncating silently.
+              finalTextFromMessage = full
+              codexParsed = null
+            } else {
+              codexParsed = null
+            }
           }
         }
         if (acpPrompt) {
@@ -3449,6 +3473,7 @@ class CliAdapter {
         if (parsed?.terminal) sawTerminalResult = true
         if (parsed?.stopReason) cliStopReason = parsed.stopReason
         if (typeof parsed?.finalText === 'string' && parsed.finalText.length > 0) finalTextFromMessage = parsed.finalText
+        if (parsed?.diagnostic) cliWarnings.push(String(parsed.diagnostic).slice(0, 300))
         if (parsed?.error) {
           cliError = String(parsed.error).slice(0, 400)
           retryAt = Number.isSafeInteger(parsed.retryAfterMs) && parsed.retryAfterMs > 0
@@ -3553,9 +3578,10 @@ class CliAdapter {
       }
 
       if (text.length === 0) {
+        const reported = cliWarnings.length > 0 ? ` The CLI reported: ${cliWarnings.join(' ')}` : ''
         const message = cliError
-          ? `llm-cli: "${route.displayName}" returned an error instead of an answer: ${cliError}`
-          : await this.describeEmptyTurn(route, provider, exit, stderr, options.signal)
+          ? `llm-cli: "${route.displayName}" returned an error instead of an answer: ${cliError}${reported}`
+          : `${await this.describeEmptyTurn(route, provider, exit, stderr, options.signal)}${reported}`
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
       }
