@@ -37,6 +37,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 
 export const name = 'llm-cli'
 export const inject = ['llm']
@@ -2965,30 +2966,6 @@ class CliAdapter {
         }
       }
     }
-    const codexRoute = this.config.providers.codex
-    if (fullCodex && codexRoute?.liveQuota) {
-      try {
-        const live = await readLiveCodexLimits(codexRoute, this.config.cwd)
-        const observedAt = Date.now()
-        fullCodex.limits = {}
-        fullCodex.limitsObservedAt = {}
-        fullCodex.limitsStale = {}
-        for (const key of ['primary', 'secondary']) {
-          const window = live[key]
-          fullCodex.limits[key] = window ? {
-            usedPercent: finiteOr(window.usedPercent, null),
-            windowMinutes: finiteOr(window.windowDurationMins, null),
-            resetsAt: typeof window.resetsAt === 'number' && Number.isFinite(window.resetsAt) ? window.resetsAt * 1000 : null,
-          } : null
-          fullCodex.limitsObservedAt[key] = window ? observedAt : null
-          fullCodex.limitsStale[key] = false
-        }
-        fullCodex.limitsSource = 'live'
-      } catch (error) {
-        fullCodex.limitsSource = 'recorded'
-        fullCodex.liveQuotaError = String(error.message).slice(0, 300)
-      }
-    }
     if (this.config.providers.omp) {
       try {
         fullOmp = readOmpCliUsage(this.config.ompUsageDir)
@@ -2999,50 +2976,94 @@ class CliAdapter {
           note: String(error?.message ?? error),
         }
       }
-      // Quota windows are independent of recorded sessions, so report them
-      // even on a fresh install whose session directory is still empty.
-      try {
-        fullOmp.quotas = await readOmpQuotas(this.config.providers.omp, this.config.cwd)
-        fullOmp.quotasCheckedAt = Date.now()
-      } catch (error) {
-        fullOmp.quotas = []
-        fullOmp.quotaError = String(error?.message ?? error).slice(0, 300)
-      }
     }
-    if (this.config.providers.hermes) {
-      try {
-        fullHermes = await readHermesCliUsage(this.config.providers.hermes, this.config.cwd, windowDays)
-      } catch (error) {
-        fullHermes = {
-          ...blankCliUsage('hermes insights', { cost: false, cache: false, cacheReason: 'Hermes insights reports no cache-read counter', rateLimits: true, perStep: false }),
-          quotas: [],
-          note: String(error?.message ?? error).slice(0, 300),
-        }
-      }
-      // The account windows are independent of recorded sessions, so report
-      // them even when `hermes insights` has no turns for the window.
-      try {
-        fullHermes.quotas = await readHermesQuotas(this.config.providers.hermes, this.config.cwd)
-        fullHermes.quotasCheckedAt = Date.now()
-      } catch (error) {
-        fullHermes.quotas = []
-        fullHermes.quotaError = String(error?.message ?? error).slice(0, 300)
-      }
-    }
-    if (this.config.providers.opencode) {
-      try {
-        value.opencode = await readOpencodeCliUsage(
+    const codexRoute = this.config.providers.codex
+    // Each probe owns its own failure, so they can run together: a slow or
+    // broken quota command only blanks that route's section.
+    const codexLiveProbe = fullCodex && codexRoute?.liveQuota
+      ? readLiveCodexLimits(codexRoute, this.config.cwd).then((live) => {
+          const observedAt = Date.now()
+          fullCodex.limits = {}
+          fullCodex.limitsObservedAt = {}
+          fullCodex.limitsStale = {}
+          for (const key of ['primary', 'secondary']) {
+            const window = live[key]
+            fullCodex.limits[key] = window ? {
+              usedPercent: finiteOr(window.usedPercent, null),
+              windowMinutes: finiteOr(window.windowDurationMins, null),
+              resetsAt: typeof window.resetsAt === 'number' && Number.isFinite(window.resetsAt) ? window.resetsAt * 1000 : null,
+            } : null
+            fullCodex.limitsObservedAt[key] = window ? observedAt : null
+            fullCodex.limitsStale[key] = false
+          }
+          fullCodex.limitsSource = 'live'
+        }).catch((error) => {
+          fullCodex.limitsSource = 'recorded'
+          fullCodex.liveQuotaError = String(error.message).slice(0, 300)
+        })
+      : Promise.resolve()
+
+    const ompQuotaProbe = this.config.providers.omp
+      ? readOmpQuotas(this.config.providers.omp, this.config.cwd).then((quotas) => {
+          fullOmp.quotas = quotas
+          fullOmp.quotasCheckedAt = Date.now()
+        }).catch((error) => {
+          fullOmp.quotas = []
+          fullOmp.quotaError = String(error?.message ?? error).slice(0, 300)
+        })
+      : Promise.resolve()
+
+    const hermesUsageProbe = this.config.providers.hermes
+      ? readHermesCliUsage(this.config.providers.hermes, this.config.cwd, windowDays).then((result) => {
+          fullHermes = result
+        }).catch((error) => {
+          fullHermes = {
+            ...blankCliUsage('hermes insights', { cost: false, cache: false, cacheReason: 'Hermes insights reports no cache-read counter', rateLimits: true, perStep: false }),
+            quotas: [],
+            note: String(error?.message ?? error).slice(0, 300),
+          }
+        })
+      : Promise.resolve()
+
+    // `hermes usage` is independent of `hermes insights`, so it may land first.
+    // Hold its result until both probes settle, then attach it to the usage row.
+    let hermesQuotas = null
+    let hermesQuotasCheckedAt = 0
+    let hermesQuotaError = ''
+    const hermesQuotaProbe = this.config.providers.hermes
+      ? readHermesQuotas(this.config.providers.hermes, this.config.cwd).then((quotas) => {
+          hermesQuotas = quotas
+          hermesQuotasCheckedAt = Date.now()
+        }).catch((error) => {
+          hermesQuotaError = String(error?.message ?? error).slice(0, 300)
+        })
+      : Promise.resolve()
+
+    const opencodeProbe = this.config.providers.opencode
+      ? readOpencodeCliUsage(
           this.config.providers.opencode,
           this.config.cwd,
           30000,
           daysArg,
           statsDays,
-        )
-      } catch (error) {
-        value.opencode = {
-          ...blankCliUsage('opencode stats', { cost: true, rateLimits: false, perStep: true }),
-          note: String(error?.message ?? error),
-        }
+        ).then((usage) => {
+          value.opencode = usage
+        }).catch((error) => {
+          value.opencode = {
+            ...blankCliUsage('opencode stats', { cost: true, rateLimits: false, perStep: true }),
+            note: String(error?.message ?? error),
+          }
+        })
+      : Promise.resolve()
+
+    await Promise.all([codexLiveProbe, ompQuotaProbe, hermesUsageProbe, hermesQuotaProbe, opencodeProbe])
+    if (fullHermes) {
+      if (hermesQuotas !== null) {
+        fullHermes.quotas = hermesQuotas
+        fullHermes.quotasCheckedAt = hermesQuotasCheckedAt
+      } else {
+        fullHermes.quotas = []
+        fullHermes.quotaError = hermesQuotaError
       }
     }
     try {
@@ -4868,16 +4889,20 @@ function windowLabelFor(days) {
 async function describeRoutes(adapter, ledger, days = 0, { force = false } = {}) {
   if (force) adapter.invalidateCaches()
   const summary = ledger.summary()
-  const routes = await adapter.routeFacts()
-  let cliUsage = { grok: null, opencode: null, codex: null, omp: null, hermes: null, plans: {}, windowDays: 0 }
-  try {
-    cliUsage = await adapter.cliUsage(days)
-  } catch {
-    /* the ledger view still renders without the CLIs' own accounting */
-  }
+  // Route facts (sign-in/models) and CLI usage (quota/stats) are independent.
+  // Running them together keeps first paint behind the slower group, not the
+  // sum of both. A CLI-usage failure still leaves the ledger view renderable.
+  const [routes, probedUsage] = await Promise.all([
+    adapter.routeFacts(),
+    adapter.cliUsage(days).catch(() => null),
+  ])
+  const cliUsage = probedUsage ?? { grok: null, opencode: null, codex: null, omp: null, hermes: null, plans: {}, windowDays: 0 }
   return {
     ...summary,
-    generatedAt: Date.now(),
+    // The CLI snapshot is cached for up to a minute. Reuse its timestamp so
+    // the same underlying data serializes to the same bytes (and ETag) until
+    // that snapshot is actually rebuilt.
+    generatedAt: cliUsage.generatedAt ?? Date.now(),
     totalCostUsd: summary.providers.reduce((sum, row) => sum + row.costUsd, 0),
     cliUsage,
     plans: cliUsage.plans ?? {},
@@ -4927,12 +4952,64 @@ function gaugeHtml(percent, label) {
 }
 
 let dashboardAssets
+function contentHash(text) {
+  return createHash('sha256').update(text).digest('hex').slice(0, 16)
+}
+
+/**
+ * The dashboard bundle and stylesheet as content-addressed static assets. The
+ * hashed names make a year-long immutable cache safe: a new build gets a new
+ * URL, so a browser can never pair new HTML with an old script.
+ */
 function readDashboardAssets() {
-  if (!dashboardAssets) dashboardAssets = {
-    css: readFileSync(new URL('./dist/dashboard.css', import.meta.url), 'utf8'),
-    script: readFileSync(new URL('./dist/standalone.js', import.meta.url), 'utf8'),
+  if (!dashboardAssets) {
+    const css = readFileSync(new URL('./dist/dashboard.css', import.meta.url), 'utf8')
+    const script = readFileSync(new URL('./dist/standalone.js', import.meta.url), 'utf8')
+    const cssHash = contentHash(css)
+    const scriptHash = contentHash(script)
+    dashboardAssets = {
+      css: {
+        path: `/llm-cli/assets/dashboard-${cssHash}.css`,
+        body: css,
+        type: 'text/css; charset=utf-8',
+        etag: `"${cssHash}"`,
+      },
+      script: {
+        path: `/llm-cli/assets/standalone-${scriptHash}.js`,
+        body: script,
+        type: 'text/javascript; charset=utf-8',
+        etag: `"${scriptHash}"`,
+      },
+    }
   }
   return dashboardAssets
+}
+
+const ASSET_CACHE_CONTROL = 'public, max-age=31536000, immutable'
+
+/** An If-None-Match check using the weak comparison RFC 9110 requires here. */
+function ifNoneMatchMatches(header, etag) {
+  if (typeof header !== 'string' || header.length === 0) return false
+  const bare = String(etag).replace(/^W\//, '')
+  return header.split(',').some((part) => {
+    const candidate = part.trim()
+    return candidate === '*' || candidate.replace(/^W\//, '') === bare
+  })
+}
+
+function serveDashboardAsset(request, response, asset) {
+  const headers = { etag: asset.etag, 'cache-control': ASSET_CACHE_CONTROL }
+  if (ifNoneMatchMatches(request?.headers?.['if-none-match'], asset.etag)) {
+    response.writeHead(304, headers)
+    response.end()
+    return
+  }
+  response.writeHead(200, {
+    ...headers,
+    'content-type': asset.type,
+    'content-length': Buffer.byteLength(asset.body),
+  })
+  response.end(String(request?.method ?? 'GET').toUpperCase() === 'HEAD' ? undefined : asset.body)
 }
 
 /** The self-contained usage dashboard page, with a shared React view and HTML fallback. */
@@ -5333,7 +5410,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
   .btn { font: inherit; font-size: 12px; padding: 4px 12px; border-radius: 7px; border: 1px solid #2a3140; background: #1b202a; color: inherit; cursor: pointer; }
   .log { background: #12151c; border: 1px solid #232833; border-radius: 8px; padding: 8px; font-size: 11px; max-height: 200px; overflow: auto; white-space: pre-wrap; }
 </style>
-<style>${assets.css.replace(/<\/style/gi, '<\\/style')}</style>
+<link rel="stylesheet" href="${assets.css.path}">
 <style>
   :root { color-scheme: light dark; }
   body { background: light-dark(#fafafa,#111); color: light-dark(#202124,#ededed); max-width: 1328px; margin: auto; padding: 28px 32px; }
@@ -5350,7 +5427,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
 <div id="du-root" class="dsh-dashboard"></div>
 <details class="du-static-management" open><summary>Host management &amp; retained records</summary>
 <h1>CLI provider usage</h1>
-<div class="sub">OpenCode, Grok, Codex, OMP and Hermes CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? 'refreshes every 20s and keeps your place' : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
+<div class="sub">OpenCode, Grok, Codex, OMP and Hermes CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? `refreshes every ${DASHBOARD_REFRESH_SECONDS}s and keeps your place` : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
 <p class="note">The date filter applies only to CLI-recorded usage.</p>
 <h2>This Harness · All time</h2>
 <div class="cards">
@@ -5412,13 +5489,13 @@ ${
       if (document.documentElement.classList.contains('du-enhanced')) return
       sessionStorage.setItem(key, String(window.scrollY))
       location.reload()
-    }, 20000)
+    }, ${DASHBOARD_REFRESH_MS})
   })()
 </script>`
     : ''
 }
 <script id="du-payload" type="application/json">${dashboardPayload}</script>
-<script>${assets.script.replace(/<\/script/gi, '<\\/script')}</script>
+<script src="${assets.script.path}" defer></script>
 </body>
 </html>
 `
@@ -5733,7 +5810,15 @@ export function apply(ctx, config) {
       if (auth.setCookie) response.setHeader?.('set-cookie', auth.setCookie)
       return handler(request, response)
     }
+    const dashboardAssetsForRoutes = readDashboardAssets()
     const disposers = [
+      ...[dashboardAssetsForRoutes.css, dashboardAssetsForRoutes.script].map((asset) =>
+        child.webServer.register({
+          kind: 'exact',
+          path: asset.path,
+          handler: (request, response) => serveDashboardAsset(request, response, asset),
+        }),
+      ),
       child.webServer.register({
         kind: 'exact', path: '/llm-cli/setup.json',
         handler: async (request, response) => {
@@ -5812,11 +5897,22 @@ export function apply(ctx, config) {
         handler: guard(async (request, response) => {
           try {
             const payload = await describeRoutes(adapter, ledger, windowDaysFromUrl(request?.url), { force: forceUsageFromUrl(request?.url) })
+            const body = JSON.stringify(payload)
+            // A strong validator over the exact bytes returned. `no-cache`
+            // keeps the payload private and forces reauthorization and a
+            // revalidation on every reuse, without forbidding the 304.
+            const etag = `"${createHash('sha256').update(body).digest('base64url')}"`
+            const headers = { 'cache-control': 'private, no-cache', etag }
+            if (ifNoneMatchMatches(request?.headers?.['if-none-match'], etag)) {
+              response.writeHead(304, headers)
+              response.end()
+              return
+            }
             response.writeHead(200, {
               'content-type': 'application/json; charset=utf-8',
-              'cache-control': 'no-store',
+              ...headers,
             })
-            response.end(JSON.stringify(payload))
+            response.end(body)
           } catch (error) {
             response.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
             response.end(JSON.stringify({ error: String(error?.message ?? error) }))

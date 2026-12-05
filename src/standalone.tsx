@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import { UsageExplorer } from './dashboard'
+import { DASHBOARD_REFRESH_MS } from '../refresh.js'
 
 // Parse the server payload once for the module, not on every render. A large
 // retained timeline used to be decoded again on each range/refresh state change.
@@ -27,7 +28,7 @@ function Standalone() {
     force.current = false
     return () => abort.abort()
   }, [days, tick])
-  React.useEffect(() => { if (!auto) return; const timer = setInterval(() => setTick(value => value + 1), 30000); return () => clearInterval(timer) }, [auto])
+  React.useEffect(() => { if (!auto) return; const timer = setInterval(() => setTick(value => value + 1), DASHBOARD_REFRESH_MS); return () => clearInterval(timer) }, [auto])
   const changeDays = value => {
     setDays(value)
     const url = new URL(location.href); url.searchParams.delete('hours'); url.searchParams.set('days', String(value || 'all')); history.replaceState(null, '', url)
