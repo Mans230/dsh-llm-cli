@@ -170,6 +170,30 @@ try {
     assertEqual(reopened.get('dsh-1', 'grok').cliSessionId, 'grok-1', 'grok persists across reload')
   }
 
+  // A non-writing sibling must observe a later write through `get`, not just
+  // through its own next write. Both instances are created before the file
+  // exists, and the second write deliberately has the same byte length as the
+  // first so size alone cannot reveal it; coarse filesystem timestamps must not
+  // hide it either.
+  {
+    const file = join(dir, 'cross-read.json')
+    const reader = createSessionMap({ file })
+    const writer = createSessionMap({ file, now: () => 1000 })
+    assertEqual(reader.get('dsh-1', 'omp'), undefined, 'reader starts empty before the file exists')
+
+    writer.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'cli-first' }))
+    assertEqual(reader.get('dsh-1', 'omp').cliSessionId, 'cli-first', 'reader sees the first sibling write')
+
+    writer.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'cli-secon' }))
+    assertEqual(reader.get('dsh-1', 'omp').cliSessionId, 'cli-secon', 'reader sees a same-size second write')
+
+    // Two back-to-back writes before the reader looks: only the final content
+    // matters, and the signature must still mark the file as changed.
+    writer.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'cli-cccc' }))
+    writer.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'cli-dddd' }))
+    assertEqual(reader.get('dsh-1', 'omp').cliSessionId, 'cli-dddd', 'reader sees a same-size rapid rewrite')
+  }
+
   // A removal from one instance must not be undone by a sibling's stale write.
   {
     const file = join(dir, 'cross-removal.json')

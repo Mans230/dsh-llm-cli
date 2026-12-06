@@ -7,12 +7,29 @@
  * a crash cannot leave a half-written map. A corrupt or absent file degrades to
  * an empty map rather than failing the host.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 /** Entries beyond this limit are dropped oldest-`updatedAt` first. */
 export const MAX_SESSION_ENTRIES = 500
+
+/**
+ * Files up to this size get a content digest in their change signature.
+ * A capped session map is far smaller than this, so the digest is always
+ * available in practice; the cap only bounds the work for a pathological file.
+ */
+const SIGNATURE_DIGEST_LIMIT_BYTES = 1024n * 1024n
+
+/** FNV-1a over the raw text: cheap, stable, and only used for change detection. */
+function digestOf(text) {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16)
+}
 
 /** The default store used when no file is supplied. */
 export function defaultSessionMapFile() {
@@ -34,7 +51,9 @@ function normalizeRef(value) {
 
 /**
  * Create a session map backed by `file` (default `~/.dsh/llm-cli-sessions.json`).
- * The current contents are loaded eagerly; `load` re-reads the file later.
+ * The current contents are loaded eagerly; `load` re-reads the file later, and
+ * `get` re-reads it whenever the file's signature changed, so sibling instances
+ * over the same file observe each other's writes.
  */
 export function createSessionMap({ file = defaultSessionMapFile(), now = Date.now } = {}) {
   const target = file
@@ -48,13 +67,66 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
     for (let index = 0; index < excess; index += 1) refs.delete(oldestFirst[index][0])
   }
 
+  /**
+   * Stat fields that identify one version of the file. `mtimeNs` alone is not
+   * enough on every platform (Windows reports the same nanosecond timestamp for
+   * two same-size writes in quick succession), so `ctimeNs`, the inode, and the
+   * size are part of the identity too.
+   */
+  const statBase = () => {
+    try {
+      const stat = statSync(target, { bigint: true, throwIfNoEntry: false })
+      if (!stat) return { key: 'missing', size: 0n }
+      return {
+        key: `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`,
+        size: stat.size,
+      }
+    } catch {
+      return { key: 'missing', size: 0n }
+    }
+  }
+
+  const signatureOf = (base, text) => {
+    if (base.key === 'missing') return 'missing'
+    const digest = base.size <= SIGNATURE_DIGEST_LIMIT_BYTES ? digestOf(text) : ''
+    return `${base.key}#${digest}`
+  }
+
+  /**
+   * The signature of what is on disk right now. A read failure keeps the stat
+   * key, so an unreadable file does not force a reload on every `get`.
+   */
+  const currentSignature = () => {
+    const base = statBase()
+    if (base.key === 'missing') return 'missing'
+    try {
+      return signatureOf(base, readFileSync(target, 'utf8'))
+    } catch {
+      return base.key
+    }
+  }
+
+  /** Signature of the version this instance last read or wrote. */
+  let signature
+
   const load = () => {
     refs.clear()
+    const base = statBase()
+    let text
+    try {
+      text = readFileSync(target, 'utf8')
+    } catch {
+      signature = base.key // absent or unreadable: a stable empty map is valid.
+      return
+    }
+    // Record the signature before parsing so a corrupt file is signed with its
+    // real content and is not re-read on every `get()`.
+    signature = signatureOf(base, text)
     let parsed
     try {
-      parsed = JSON.parse(readFileSync(target, 'utf8'))
+      parsed = JSON.parse(text)
     } catch {
-      return // absent, unreadable, or corrupt JSON: an empty map is valid.
+      return // corrupt JSON: an empty map is valid.
     }
     const sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sessions) ? parsed.sessions : []
     for (const raw of sessions) {
@@ -67,17 +139,35 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
   const save = () => {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     const payload = { version: 1, sessions: [...refs.values()] }
+    const text = `${JSON.stringify(payload, null, 2)}\n`
     const temp = `${target}.tmp`
     // The map names CLI sessions that carry conversation content; keep it
     // private to the host user. The rename preserves the temp file's mode.
-    writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+    writeFileSync(temp, text, { mode: 0o600 })
     renameSync(temp, target)
+    // Sign the payload we actually wrote, paired with the file identity after
+    // the rename. If a sibling wrote in between, the on-disk signature will not
+    // match this one and the next `get()` reloads instead of serving our refs.
+    const base = statBase()
+    signature = base.key === 'missing' ? 'unknown' : signatureOf(base, text)
+  }
+
+  /**
+   * Disk is the shared source of truth. Provider adapters each own an instance
+   * over the same file, so a read must notice a sibling's write instead of
+   * serving this instance's stale snapshot.
+   */
+  const reloadIfChanged = () => {
+    if (currentSignature() === signature) return false
+    load()
+    return true
   }
 
   load()
 
   return {
     get(dshSessionId, provider) {
+      reloadIfChanged()
       const ref = refs.get(keyOf(dshSessionId, provider))
       return ref ? { ...ref } : undefined
     },
