@@ -90,7 +90,7 @@ Each workstream gets its own subagent session and worktree. CLI branches rebase 
 **Interfaces:**
 - Produces: `SessionMap` with `get(dshSessionId, provider)`, `set(...)`, `removeForSession(dshSessionId)`, and `needsReplay(ref, lastSeq)`.
 
-- [ ] **Step 1: Write failing tests** for persistence, per-provider isolation, replay on a new ref, no replay when the watermark is current, and cleanup.
+- [ ] **Step 1: Write failing tests** for persistence, per-provider isolation, replay on a new ref, no replay when the watermark is current, a compaction/branch reset that forces a full replay, and cleanup.
 - [ ] **Step 2: Run**; expect failure.
 - [ ] **Step 3: Implement** a JSON-backed map under the plugin's profile data directory with atomic writes.
 - [ ] **Step 4: Run**; expect PASS.
@@ -198,8 +198,9 @@ Each workstream gets its own subagent session and worktree. CLI branches rebase 
 - Modify: `CHANGELOG.md`
 
 - [ ] **Step 1: Document the bridge, scoping, reserved names, and "Open in CLI" fallback.**
-- [ ] **Step 2: Add an `Unreleased` changelog entry.**
-- [ ] **Step 3: Commit** `docs(command-bridge): describe the bridge`.
+- [ ] **Step 2: Document that a prefixed CLI command such as `/omp:model` changes only the CLI working session; DSH reasserts its own model on the next turn.**
+- [ ] **Step 3: Add an `Unreleased` changelog entry.**
+- [ ] **Step 4: Commit** `docs(command-bridge): describe the bridge`.
 
 ### Task C11: Interactive-command fallback
 
