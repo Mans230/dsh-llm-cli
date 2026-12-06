@@ -286,7 +286,9 @@ function defaultRoutes() {
       // Always write the transcript to a file: Hermes reads it verbatim and
       // the Windows command line stays far below its length limit.
       promptMode: 'file',
-      imageLimit: 1,
+      // The gateway chat path rejects --image (hermes >= 0.23.6); image turns
+      // belong to the Hermes TUI/Desktop. Reject them here with a clear limit.
+      imageLimit: 0,
       // The documented protocol always ends with a `result`; a process that
       // exits after partial deltas is a failed turn, not a short answer.
       terminalEvent: true,
@@ -306,7 +308,8 @@ function defaultRoutes() {
           args.push('--max-turns', String(Math.floor(execution.maxTurns)))
         }
         if (execution.yolo) args.push('--yolo')
-        if (execution.images?.length) args.push('--image', execution.images[0])
+        // `--image` is also rejected by the gateway chat path; the route's zero
+        // image limit stops attachments before a spawn.
         return args
       },
     },
@@ -6935,9 +6938,8 @@ function normalizeConfig(raw) {
       throw new Error('llm-cli: providers.codex.sandbox must be read-only or workspace-write')
     }
     if (id === 'hermes') {
-      // `hermes chat --image` takes one path; a larger configured limit would
-      // accept images that are never sent.
-      merged.imageLimit = 1
+      // The gateway chat path rejects --image, so Hermes accepts no images here.
+      merged.imageLimit = 0
       // Hermes keeps its picker catalog on disk; read it instead of assuming
       // the configured default is the only model.
       const hermesConfig = readHermesConfig(merged)

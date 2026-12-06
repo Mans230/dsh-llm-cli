@@ -14,6 +14,9 @@ All notable changes to this plugin are documented here. The format follows
   now lives in Hermes' own config as `agent.run_budget_seconds` (set it to 90%
   of the route timeout, e.g. 810 for the 15-minute default); `--max-turns`
   remains a supported launch option.
+- Stop advertising Hermes image input: the same gateway chat path rejects
+  `--image`, so the route has a zero image limit and fails fast instead of
+  spawning a turn that exits 2. Image turns belong to the Hermes TUI/Desktop.
 
 ## [0.8.2]
 
