@@ -41,6 +41,7 @@ import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 import { acquireSessionLock } from './src/command-bridge/session-lock.js'
 import { createOmpSessions, defaultOmpSessionRoot } from './src/command-bridge/providers/omp-session.js'
 import { defaultSessionMapFile } from './src/command-bridge/session-map.js'
+import { createCommandBridge, setCommandBridge } from './src/command-bridge/bridge.js'
 
 export const name = 'llm-cli'
 export const inject = ['llm']
@@ -7393,6 +7394,9 @@ function normalizeConfig(raw) {
         : profilePath('.dsh', 'llm-cli-usage.json'),
     includeSystemPrompt: config.includeSystemPrompt !== false,
     subagents: config.subagents !== false,
+    // The slash-command bridge is opt-out: it is inert until an agent selects
+    // one of the registered CLI routes, so the default does no host work.
+    commandBridge: config.commandBridge !== false,
     resolveCwd: typeof config.resolveCwd === 'function' ? config.resolveCwd : undefined,
     toolBridge: config.toolBridge === false ? false : 'json',
     plan: config.plan && typeof config.plan === 'object' ? config.plan : {},
@@ -7804,6 +7808,26 @@ export function apply(ctx, config) {
     })
     ctx.logger?.info?.('llm-cli: usage dashboard at /llm-cli/usage')
   })
+
+  // The slash-command bridge is deliberately last: a missing host service
+  // disables only the bridge and must never take the routes down with it.
+  if (normalized.commandBridge) {
+    try {
+      const commandBridge = createCommandBridge({ ctx, logger: ctx.logger })
+      setCommandBridge(ctx, commandBridge)
+      ctx.effect?.(() => () => {
+        setCommandBridge(ctx, undefined)
+        return commandBridge.dispose()
+      })
+      ctx.logger?.info?.(
+        `llm-cli: command bridge ready (${Object.keys(commandBridge.providers).length} provider bridges)`,
+      )
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `llm-cli: command bridge disabled: ${String(error?.message ?? error)}`,
+      )
+    }
+  }
 
   ctx.logger?.info?.(
     `llm-cli: registered routes ${routeNames.join(', ')}`,
