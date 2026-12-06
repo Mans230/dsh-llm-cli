@@ -602,6 +602,17 @@ function liveCatalog() {
   }
 }
 
+function liveCatalogWithEditor() {
+  return {
+    provider: 'opencode',
+    commands: [
+      { name: 'status', execution: 'protocol' },
+      { name: 'editor', execution: 'interactive' },
+    ],
+    version: '2.4.2',
+  }
+}
+
 test('a hung startup settles into the shipped menu before the bridge catalog bound', async () => {
   const { fetch } = fetchFor()
   const { spawnProcess, spawns } = scriptedSpawn(async () => {})
@@ -850,6 +861,102 @@ test('a failed local lease close is retained and retried by host dispose', async
   await assert.rejects(host.dispose(), /cleanup failure|local close exploded/i)
   await host.dispose()
   assert.equal(closeCalls, 2, 'host dispose retried the retained local lease close')
+})
+
+test('a transient refresh failure keeps the held lease and its healthy server alive', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(readyScript({ port: 32210 }))
+  const manager = managerFor({ spawnProcess }, { fetch })
+  let failCatalog = false
+  const host = createManagedOpencodeBridge({
+    manager,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => {
+      if (failCatalog) throw new Error('transient catalog failure')
+      return liveCatalogWithEditor()
+    },
+  })
+  const agent = registrableAgent('opencode', 'dsh-held-refresh', CWD)
+  try {
+    await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    assert.equal(spawns[0].child.killed, false)
+    failCatalog = true
+    const fallback = await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    assert(fallback.commands.length > 0, 'the failed refresh still exposes a menu')
+    assert.equal(spawns[0].child.killed, false, 'a reused held lease is not discarded on refresh failure')
+    const result = await host.runCommand({
+      provider: 'opencode',
+      command: { name: 'editor' },
+      agent,
+    })
+    assert.match(result.text, /Open in CLI/i, 'the same held session can still be used')
+  } finally {
+    await host.dispose()
+  }
+  assert.equal(spawns[0].child.killed, true)
+})
+
+test('two distinct leases for one key release the manager server only at the last release', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(readyScript({ port: 32211 }))
+  const manager = managerFor({ spawnProcess }, { fetch })
+  const host = createManagedOpencodeBridge({
+    manager,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => {
+      await delay(30)
+      return liveCatalogWithEditor()
+    },
+  })
+  const agent = registrableAgent('opencode', 'dsh-two-leases', CWD)
+  try {
+    const loading = host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    const running = host.runCommand({
+      provider: 'opencode',
+      command: { name: 'editor' },
+      agent,
+    })
+    await Promise.all([loading, running])
+    assert.equal(spawns.length, 1)
+    assert.equal(spawns[0].child.killed, false, 'the catalog lease still keeps the server alive')
+  } finally {
+    await host.dispose()
+  }
+  assert.equal(spawns[0].child.killed, true, 'the last of both leases closes the manager server')
+})
+
+test('two concurrent catalog leases for one key are both tracked and released', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(readyScript({ port: 32212 }))
+  const manager = managerFor({ spawnProcess }, { fetch })
+  let loads = 0
+  const host = createManagedOpencodeBridge({
+    manager,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => {
+      loads += 1
+      await delay(loads === 1 ? 10 : 60)
+      return liveCatalogWithEditor()
+    },
+  })
+  const agent = registrableAgent('opencode', 'dsh-two-catalog-leases', CWD)
+  try {
+    await Promise.all([
+      host.loadCatalog('opencode', undefined, { agent, cwd: CWD }),
+      host.loadCatalog('opencode', undefined, { agent, cwd: CWD }),
+    ])
+    assert.equal(spawns.length, 1)
+    assert.equal(spawns[0].child.killed, false)
+  } finally {
+    await host.dispose()
+  }
+  assert.equal(spawns[0].child.killed, true, 'both same-key leases are released so the server closes')
 })
 
 test('catalog failure keeps the shipped menu and reports a sanitized catalog-only reason', async () => {

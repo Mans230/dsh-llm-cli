@@ -97,7 +97,7 @@ export function createManagedOpencodeBridge(options = {}) {
   const fallback = configuredCatalog == null ? fallbackProviderState.catalog : configuredCatalog
   const inner = createOpencodeBridge({ ...providerOptions, catalog: fallback })
 
-  /** key -> {lease, reasons:Set<string>}. */
+  /** key -> {leases: Map<lease, Set<reason>>}. */
   const holds = new Map()
   /** key -> latest successful live catalog state (supports refresh). */
   const states = new Map()
@@ -162,40 +162,59 @@ export function createManagedOpencodeBridge(options = {}) {
   }
 
   function heldLease(key) {
-    return holds.get(key)?.lease
+    const entry = holds.get(key)
+    if (entry === undefined) return undefined
+    for (const lease of entry.leases.keys()) return lease
+    return undefined
   }
 
   function hold(key, lease, reason) {
     let entry = holds.get(key)
     if (entry === undefined) {
-      entry = { lease, reasons: new Set() }
+      entry = { leases: new Map() }
       holds.set(key, entry)
     }
-    entry.reasons.add(reason)
+    let reasons = entry.leases.get(lease)
+    if (reasons === undefined) {
+      reasons = new Set()
+      entry.leases.set(lease, reasons)
+    }
+    reasons.add(reason)
     return entry
   }
 
-  async function releaseReason(key, reason) {
+  async function releaseLeaseReason(key, lease, reason) {
     const entry = holds.get(key)
     if (entry === undefined) return
-    entry.reasons.delete(reason)
-    if (entry.reasons.size > 0) return
-    holds.delete(key)
-    await entry.lease.release()
+    const reasons = entry.leases.get(lease)
+    if (reasons === undefined) return
+    reasons.delete(reason)
+    if (reasons.size > 0) return
+    entry.leases.delete(lease)
+    if (entry.leases.size === 0) holds.delete(key)
+    await lease.release()
   }
 
-  async function dropKey(key) {
+  async function releaseReason(key, reason, lease) {
     const entry = holds.get(key)
     if (entry === undefined) return
-    holds.delete(key)
-    await entry.lease.release()
+    const leases = lease === undefined ? [...entry.leases.keys()] : [lease]
+    let failure
+    for (const candidate of leases) {
+      try {
+        await releaseLeaseReason(key, candidate, reason)
+      } catch (error) {
+        failure ??= error
+      }
+    }
+    if (failure !== undefined) throw failure
   }
 
   async function discardLease(key, lease) {
     const entry = holds.get(key)
-    if (entry !== undefined && entry.lease === lease) {
-      await dropKey(key)
-      return
+    if (entry !== undefined && entry.leases.has(lease)) {
+      entry.leases.delete(lease)
+      if (entry.leases.size === 0) holds.delete(key)
     }
     await lease.release()
   }
@@ -306,8 +325,9 @@ export function createManagedOpencodeBridge(options = {}) {
       return inner.loadCatalog(provider, signal, context)
     }
     let lease
+    let found
     try {
-      const found = await leaseFor({ ...context, signal })
+      found = await leaseFor({ ...context, signal })
       lease = found.lease
       const catalog = await inner.loadCatalog(provider, signal, withServer(context, lease))
       const state = stateFromCatalog(catalog)
@@ -318,7 +338,7 @@ export function createManagedOpencodeBridge(options = {}) {
       hold(key, lease, 'catalog')
       return catalog
     } catch (error) {
-      if (lease !== undefined) {
+      if (found?.acquired === true && lease !== undefined) {
         try {
           await discardLease(key, lease)
         } catch {
@@ -392,8 +412,8 @@ export function createManagedOpencodeBridge(options = {}) {
         catalog: stateFor(key),
       })
     } finally {
-      await releaseReason(key, 'command')
-      await releaseReason(key, 'session')
+      await releaseReason(key, 'command', found?.lease)
+      await releaseReason(key, 'session', found?.lease)
     }
   }
 
@@ -431,13 +451,16 @@ export function createManagedOpencodeBridge(options = {}) {
       const entries = [...holds.entries()]
       const failures = []
       for (const [key, entry] of entries) {
-        try {
-          await entry.lease.release()
-          if (holds.get(key) === entry) holds.delete(key)
-        } catch (error) {
-          // Keep the hold so a later dispose() retries the same local close.
-          failures.push(error)
+        for (const lease of [...entry.leases.keys()]) {
+          try {
+            await lease.release()
+            entry.leases.delete(lease)
+          } catch (error) {
+            // Keep the hold so a later dispose() retries the same close.
+            failures.push(error)
+          }
         }
+        if (entry.leases.size === 0) holds.delete(key)
       }
       if (manager !== undefined && typeof manager.dispose === 'function') {
         try {

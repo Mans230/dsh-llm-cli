@@ -1,10 +1,10 @@
 /**
  * OpenCode private-server lifecycle.
  *
- * The command bridge owns no server by default. This module starts one only
- * when a catalog or command actually needs it, keys it by the profile route and
- * working directory, and closes a manager-created process after its last lease
- * is released (or on disposal). Configured `opencodeServer` handles are borrowed
+ * The bridge starts one lazily for a catalog or command when autostart is
+ * enabled (the host default), keys it by the profile route and working
+ * directory, and closes a manager-created process after its last lease is
+ * released (or on disposal). Configured `opencodeServer` handles are borrowed
  * unless the caller explicitly transfers ownership with `owned: true`.
  *
  * Startup grammar is the externally probed OpenCode 2.4.2 form:
