@@ -51,7 +51,10 @@ import {
   createOpencodeBridge,
 } from './src/command-bridge/providers/opencode.js'
 import { createHermesBridge } from './src/command-bridge/providers/hermes.js'
-import { createCodexBridge } from './src/command-bridge/providers/codex.js'
+import {
+  createCodexBridge,
+  createCodexProtocolClient,
+} from './src/command-bridge/providers/codex.js'
 import { createSessionMap, defaultSessionMapFile } from './src/command-bridge/session-map.js'
 import { createCommandBridge, setCommandBridge } from './src/command-bridge/bridge.js'
 
@@ -3653,13 +3656,58 @@ class CliAdapter {
   }
 
   /**
+   * Create a durable Codex thread through the same app-server path a turn uses.
+   * A command can arrive before any turn, so the shared thread store needs a
+   * creator of its own instead of failing with "no Codex thread creator".
+   */
+  defaultCodexStartThread() {
+    const route = this.config.providers?.codex
+    if (!route) return undefined
+    const spawn = (_bin, args, options) => spawnCommand(
+      route,
+      route.appServerArgs ?? args,
+      options,
+    )
+    return async ({ model, cwd, signal } = {}) => {
+      const directory = typeof cwd === 'string' && cwd.length > 0 ? cwd : this.config.cwd
+      const protocol = createCodexProtocolClient({
+        bin: route.bin,
+        spawn,
+        cwd: directory,
+        env: process.env,
+      })
+      const result = await protocol.request({
+        method: 'thread/start',
+        params: {
+          ...(typeof model === 'string' && model.length > 0 ? { model } : {}),
+          cwd: directory,
+          sandbox: route.sandbox ?? 'read-only',
+          approvalPolicy: 'never',
+          // Durable on purpose: the command bridge and the TUI resume it.
+          ephemeral: false,
+        },
+        signal,
+      })
+      const threadId = result?.thread?.id
+      if (typeof threadId !== 'string' || threadId.length === 0) {
+        throw new Error('Codex thread creator returned no thread id')
+      }
+      return {
+        threadId,
+        cwd: directory,
+        ...(typeof model === 'string' && model.length > 0 ? { model } : {}),
+      }
+    }
+  }
+
+  /**
    * Lazily create the Codex thread map: a mount without a Codex turn must not
    * read or create the host's real `~/.dsh` session file.
    */
   get codexSessions() {
     this._codexSessions ??= createCodexSessions({
       file: this.config.sessionMapFile,
-      startThread: this.config.codexStartThread,
+      startThread: this.config.codexStartThread ?? this.defaultCodexStartThread(),
     })
     return this._codexSessions
   }
@@ -7593,12 +7641,15 @@ function normalizeConfig(raw) {
       typeof config.commandTerminalType === 'string' && config.commandTerminalType.trim() !== ''
         ? config.commandTerminalType.trim()
         : undefined,
-    // An OpenCode private server handle (`baseUrl`, optional token/password) is
-    // injected by the host; the bridge never starts an unmanaged server.
+    // An OpenCode private server handle (`baseUrl`, optional token/password) or
+    // a factory that resolves one is injected by the host; the bridge never
+    // starts an unmanaged server.
     opencodeServer:
-      config.opencodeServer && typeof config.opencodeServer === 'object'
+      typeof config.opencodeServer === 'function'
         ? config.opencodeServer
-        : undefined,
+        : config.opencodeServer && typeof config.opencodeServer === 'object'
+          ? config.opencodeServer
+          : undefined,
     opencodeVersion:
       typeof config.opencodeVersion === 'string' && config.opencodeVersion.length > 0
         ? config.opencodeVersion
@@ -7664,6 +7715,42 @@ function catalogOnlyOpencode(bridge) {
       } catch (error) {
         throw clarify(error)
       }
+    },
+  }
+}
+
+/**
+ * Inject the configured OpenCode private server into the host's menu load.
+ * The provider factory resolves a server for command dispatch itself, but its
+ * exposed `loadCatalog` only reads the context, so the host passes the resolved
+ * handle (or awaits the configured factory) for every catalog load.
+ */
+function withOpencodeServerContext(bridge, { server, version, cwd }) {
+  return {
+    ...bridge,
+    async loadCatalog(provider, signal, context) {
+      const resolved = typeof server === 'function' ? await server() : server
+      const baseUrl = resolved?.baseUrl ?? resolved?.url ?? resolved?.serverUrl
+      return bridge.loadCatalog(provider, signal, {
+        ...(context ?? {}),
+        ...(resolved !== undefined && resolved !== null
+          ? {
+              server: resolved,
+              ...(typeof baseUrl === 'string' && baseUrl.length > 0 ? { baseUrl } : {}),
+              ...(typeof resolved.password === 'string' && resolved.password.length > 0
+                ? { password: resolved.password }
+                : {}),
+              ...(typeof resolved.token === 'string' && resolved.token.length > 0
+                ? { token: resolved.token }
+                : {}),
+              ...(resolved.headers && typeof resolved.headers === 'object'
+                ? { headers: resolved.headers }
+                : {}),
+            }
+          : {}),
+        ...(typeof version === 'string' && version.length > 0 ? { version } : {}),
+        ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
+      })
     },
   }
 }
@@ -8111,6 +8198,7 @@ export function apply(ctx, config) {
       if (opencodeRoute) {
         registerSafely('opencode', () => {
           const server = normalized.opencodeServer
+          const serverConfigured = server !== undefined
           const version = normalized.opencodeVersion ?? OPENCODE_PROBE_VERSION
           const options = {
             sessions: sharedSessions,
@@ -8119,12 +8207,12 @@ export function apply(ctx, config) {
             binArgs: opencodeRoute.binArgs,
             version,
           }
-          if (server !== undefined) options.server = server
+          if (serverConfigured) options.server = server
           if (tuiOptions.pty !== undefined) {
             options.pty = tuiOptions.pty
             options.terminalType = tuiOptions.terminalType
           }
-          if (server === undefined) {
+          if (!serverConfigured) {
             // Catalog-only: serve the shipped TUI menu so the `/` list is
             // populated without a private server. A command that needs the
             // server or a PTY returns a clear error instead of leaving the
@@ -8141,25 +8229,53 @@ export function apply(ctx, config) {
             options.loadCatalog = async () => state.catalog
           }
           const provider = createOpencodeBridge(options)
-          return server === undefined ? catalogOnlyOpencode(provider) : provider
+          if (!serverConfigured) return catalogOnlyOpencode(provider)
+          return withOpencodeServerContext(provider, {
+            server,
+            version,
+            cwd: normalized.cwd,
+          })
         })
       }
 
       const hermesRoute = normalized.providers.hermes
       if (hermesRoute) {
-        registerSafely('hermes', () => createHermesBridge({
-          sessions: sharedSessions,
-          bin: hermesRoute.bin,
-          binArgs: hermesRoute.binArgs,
-          cwd: normalized.cwd,
-          profile: hermesRoute.profile,
-          ...tuiOptions,
-        }))
+        registerSafely('hermes', () => {
+          // `spawnCommand` supplies the route's shim prefix. The provider adds
+          // the profile flag itself, so the spawn route deliberately omits it.
+          // The Hermes headless runner already prepends `binArgs`; strip that
+          // copy so `spawnCommand` applies the shim prefix exactly once.
+          const hermesPrefix = hermesRoute.binArgs ?? []
+          const hermesSpawnRoute = { bin: hermesRoute.bin, binArgs: hermesPrefix }
+          const hermesSpawn = (_bin, args, options) => {
+            const alreadyPrefixed = hermesPrefix.length > 0
+              && hermesPrefix.every((arg, index) => args[index] === arg)
+            return spawnCommand(
+              hermesSpawnRoute,
+              alreadyPrefixed ? args.slice(hermesPrefix.length) : args,
+              options,
+            )
+          }
+          return createHermesBridge({
+            sessions: sharedSessions,
+            bin: hermesRoute.bin,
+            binArgs: hermesRoute.binArgs,
+            spawn: hermesSpawn,
+            cwd: normalized.cwd,
+            profile: hermesRoute.profile,
+            ...tuiOptions,
+          })
+        })
       }
 
       const codexRoute = normalized.providers.codex
       if (codexRoute) {
         registerSafely('codex', () => {
+          const codexSpawn = (_bin, args, options) => spawnCommand(
+            codexRoute,
+            codexRoute.appServerArgs ?? args,
+            options,
+          )
           // The same C3 map and thread seam the Codex turn adapter uses, so a
           // command resumes the thread a turn created.
           const codexSessions = {
@@ -8173,6 +8289,7 @@ export function apply(ctx, config) {
             sessions: codexSessions,
             ensureThread: (input) => adapter.codexSessions.ensureThread(input),
             bin: codexRoute.bin,
+            spawn: codexSpawn,
             cwd: normalized.cwd,
             ...tuiOptions,
           })

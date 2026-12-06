@@ -354,23 +354,21 @@ test('ensureThread accepts X3 input and creates/persists through startThread', a
   assertEqual(calls.length, 1, 'a mapped thread does not call startThread again')
 })
 
-test('ensureThread fails clearly when no thread creator is configured', async () => {
+test('ensureThread uses the default app-server creator when none is configured', async () => {
   const h = mountCodex('nocreator')
-  let error
-  try {
-    await h.adapter.codexSessions.ensureThread({
-      provider: 'codex',
-      agent: { session: { id: 'dsh-none' } },
-      dshSessionId: 'dsh-none',
-      cwd: root,
-      signal: new AbortController().signal,
-    })
-  } catch (caught) {
-    error = caught
-  }
-  assertMatch(error?.message ?? '', /no Codex thread creator configured/i, 'a missing creator is an explicit error')
-  const persisted = existsSync(h.mapFile) ? mapRef(h.mapFile, 'dsh-none') : undefined
-  assertEqual(persisted, undefined, 'no placeholder mapping is written')
+  const created = await h.adapter.codexSessions.ensureThread({
+    provider: 'codex',
+    agent: { session: { id: 'dsh-default' } },
+    dshSessionId: 'dsh-default',
+    cwd: root,
+    signal: new AbortController().signal,
+  })
+  assertMatch(created.threadId, /^thr-/, 'the default creator returns a durable thread id')
+  const run = lastRun(h.logFile)
+  assert(methods(run).includes('thread/start'), 'the default creator opened a thread through app-server')
+  const persisted = mapRef(h.mapFile, 'dsh-default')
+  assert(persisted, 'the default-created thread is persisted')
+  assertEqual(persisted.cliSessionId, created.threadId, 'the persisted id matches the created thread')
 })
 
 test('ensureThread exposes the same map instance a turn writes', async () => {

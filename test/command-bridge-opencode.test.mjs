@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   OPENCODE_BUILTIN_NAMES,
+  OPENCODE_TUI_SNAPSHOT,
   catalogKey,
   catalogScope,
   classifyExecution,
@@ -24,6 +25,20 @@ import {
 const fixture = JSON.parse(
   readFileSync(new URL('./probes/fixtures/opencode-commands.json', import.meta.url), 'utf8'),
 )
+
+test('the shipped TUI fixture matches the probe snapshot', () => {
+  const probeTui = parseTuiMenu(fixture).map((command) => ({
+    name: command.name,
+    description: command.description,
+    aliases: command.aliases ?? [],
+  }))
+  const shipped = OPENCODE_TUI_SNAPSHOT.map((command) => ({
+    name: command.name,
+    description: command.description,
+    aliases: command.aliases ?? [],
+  }))
+  assert.deepEqual(shipped, probeTui, 'the shipped TUI fixture and the probe agree')
+})
 
 function names(commands) {
   return commands.map((command) => command.name)

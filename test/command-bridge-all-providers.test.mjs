@@ -8,9 +8,12 @@
  * error instead of disabling the whole bridge.
  *
  * Dispatch is exercised through each factory with fake catalogs and transports,
- * so no CLI process is ever spawned. Disposal must remove every registration.
+ * and through the bridge for one agent command per provider. The only child
+ * processes are fake `.cmd`/shell shims in the shim-spawn section, so no real
+ * CLI is launched. Disposal must remove every registration.
  */
-import { mkdtempSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
@@ -72,9 +75,9 @@ function memorySessions(seed = []) {
   }
 }
 
-function seededSession(provider, cliSessionId) {
+function seededSession(provider, cliSessionId, dshSessionId = AGENT.session.id) {
   return {
-    dshSessionId: AGENT.session.id,
+    dshSessionId,
     provider,
     cliSessionId,
     cwd: AGENT.session.header.cwd,
@@ -230,6 +233,81 @@ async function invoke(definitions, name, agent) {
     attachments: [],
     signal: new AbortController().signal,
   })
+}
+
+/**
+ * A cross-platform fake CLI executable. On Windows the entry is a `.cmd` shim
+ * that names `node <script>` so `resolveWindowsShim` has a real shim to follow;
+ * elsewhere it is an executable shell wrapper. The route's spawn adapter must
+ * be what makes either one launchable.
+ */
+function fakeExecutable(name, source) {
+  const directory = mkdtempSync(join(tmpdir(), `dsh-${name}-`))
+  const script = join(directory, `${name}.mjs`)
+  writeFileSync(script, source)
+  if (process.platform === 'win32') {
+    const shim = join(directory, `${name}.cmd`)
+    writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+    return shim
+  }
+  const shim = join(directory, name)
+  writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`)
+  chmodSync(shim, 0o755)
+  return shim
+}
+
+/** A private OpenCode server double: session creation plus a command catalog. */
+async function fakeOpencodeServer() {
+  const requests = []
+  const server = createServer((request, response) => {
+    requests.push(`${request.method} ${request.url}`)
+    const reply = (payload) => {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(payload))
+    }
+    if (request.method === 'POST' && /^\/api\/session(?:\?|$)/.test(request.url ?? '')) {
+      reply({ id: 'ses_factory' })
+      return
+    }
+    if (request.method === 'GET' && /^\/api\/command(?:\?|$)/.test(request.url ?? '')) {
+      reply({
+        data: [
+          { name: 'init', description: 'guided AGENTS.md setup' },
+          { name: 'factory-only', description: 'Only the injected server knows this command' },
+        ],
+      })
+      return
+    }
+    response.writeHead(404)
+    response.end()
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const { port } = server.address()
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
+
+function routesConfig(providers, overrides = {}) {
+  const enabled = { bin: process.execPath }
+  const configured = { opencode: false, grok: false, codex: false, omp: false, hermes: false }
+  for (const [id, value] of Object.entries(providers)) {
+    configured[id] = value === true ? { ...enabled } : value
+  }
+  return {
+    cwd: root,
+    autoInstall: false,
+    usageFile: join(root, `ledger-${Math.random().toString(16).slice(2)}.json`),
+    sessionMapFile: join(root, `sessions-${Math.random().toString(16).slice(2)}.json`),
+    commandBridge: true,
+    providers: configured,
+    ...overrides,
+  }
 }
 
 // --- 1. Every enabled route is registered, and disposal removes them --------
@@ -472,6 +550,187 @@ async function invoke(definitions, name, agent) {
   })
   const share = await omp.runCommand({ command: { name: 'share' }, agent: AGENT })
   assertMatch(share.text, /interactive UI|Open OMP/i, 'the OMP bridge still answers after other providers fail closed')
+}
+
+// --- 4/5. Bridge-level dispatch per provider and a server factory ----------
+{
+  const server = await fakeOpencodeServer()
+  let factoryCalls = 0
+  const ctx = createContext()
+  apply(ctx, routesConfig(
+    { opencode: true, grok: true, codex: true, omp: true, hermes: true },
+    {
+      opencodeServer: () => {
+        factoryCalls += 1
+        return { baseUrl: server.baseUrl }
+      },
+    },
+  ))
+  const bridge = commandBridgeFor(ctx)
+
+  // OMP and Grok would need a real RPC/ACP process for a catalog. Replace only
+  // those two host instances with real factories given fake transports; the
+  // bridge, handler, confirmation and lock remain the production path.
+  const ompCatalog = {
+    provider: 'omp',
+    commands: [{ name: 'share', description: 'Share session', source: 'builtin' }],
+    fetchedAt: 1,
+  }
+  bridge.registerProvider('omp', createOmpBridge({
+    catalog: ompCatalog,
+    loadCatalog: async () => ompCatalog,
+    sessionMap: memorySessions(),
+  }))
+
+  const grokPtyCalls = []
+  bridge.registerProvider('grok', createGrokBridge({
+    catalog: { provider: 'grok', commands: [], fetchedAt: 1 },
+    loadCatalog: async () => ({ provider: 'grok', commands: [], fetchedAt: 1 }),
+    sessions: memorySessions([seededSession('grok', 'grok-1', 'dsh-grok')]),
+    pty: {
+      tui: true,
+      async run() {
+        grokPtyCalls.push(1)
+        return { text: 'GROK BRIDGE', needsInput: false, status: 'completed' }
+      },
+    },
+    terminalType: 'bash',
+    bin: 'grok',
+  }))
+
+  const agents = {
+    omp: createAgent('omp', 'agent-omp', 'dsh-omp'),
+    grok: createAgent('grok', 'agent-grok', 'dsh-grok'),
+    opencode: createAgent('opencode', 'agent-opencode-2', 'dsh-opencode-2'),
+    hermes: createAgent('hermes', 'agent-hermes-2', 'dsh-hermes-2'),
+    codex: createAgent('codex', 'agent-codex-2', 'dsh-codex-2'),
+  }
+  for (const agent of Object.values(agents)) {
+    await ctx.emit('agent/created', { agent })
+  }
+  await bridge.whenSettled()
+
+  assert(factoryCalls >= 1, 'the OpenCode server factory is called for the menu load')
+  assert(
+    server.requests.some((entry) => entry.startsWith('GET /api/command')),
+    'the OpenCode menu came from the injected server',
+  )
+  assert(
+    agents.opencode.definitions.has('factory-only'),
+    'a server-only command is registered, not the static fallback',
+  )
+
+  const ompShare = await invoke(agents.omp.definitions, 'share', agents.omp)
+  assertEqual(ompShare.kind, 'success', 'the OMP bridge-level command succeeds')
+  assertMatch(ompShare.text, /interactive UI/i, 'the OMP bridge-level result is returned')
+
+  const grokFork = await invoke(agents.grok.definitions, 'fork', agents.grok)
+  assertEqual(grokFork.kind, 'success', 'the Grok bridge-level command succeeds')
+  assertMatch(grokFork.text, /GROK BRIDGE/, 'the Grok TUI runner result reaches the conversation')
+  assertEqual(grokPtyCalls.length, 1, 'the Grok runner ran once')
+
+  const opencodeEditor = await invoke(agents.opencode.definitions, 'editor', agents.opencode)
+  assertEqual(opencodeEditor.kind, 'success', 'the OpenCode bridge-level command succeeds')
+  assertMatch(opencodeEditor.text, /Open in CLI/i, 'the OpenCode interactive result is returned')
+
+  const hermesPrompt = await invoke(agents.hermes.definitions, 'prompt', agents.hermes)
+  assertEqual(hermesPrompt.kind, 'success', 'the Hermes bridge-level command succeeds')
+  assertMatch(hermesPrompt.text, /Open in CLI/i, 'the Hermes interactive result is returned')
+
+  const codexPermissions = await invoke(agents.codex.definitions, 'permissions', agents.codex)
+  assertEqual(codexPermissions.kind, 'success', 'the Codex bridge-level command succeeds')
+  assertMatch(codexPermissions.text, /Open in CLI/i, 'the Codex interactive result is returned')
+
+  await ctx.dispose()
+  await server.close()
+}
+
+// --- 6. Shim spawn: Codex default thread creator and Hermes profile --------
+{
+  // Codex: a TUI runner is configured and no thread is mapped. The host's
+  // default app-server creator must open one instead of failing.
+  const codexBin = fakeExecutable('fake-codex', `
+let buffer = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buffer += chunk
+  let index
+  while ((index = buffer.indexOf('\\n')) >= 0) {
+    const line = buffer.slice(0, index)
+    buffer = buffer.slice(index + 1)
+    if (line.trim() === '') continue
+    let message
+    try { message = JSON.parse(line) } catch { continue }
+    if (message.id === 1) {
+      process.stdout.write(JSON.stringify({ id: 1, result: { userAgent: 'fake-codex' } }) + '\\n')
+    } else if (message.id === 2) {
+      process.stdout.write(JSON.stringify({ id: 2, result: { thread: { id: 'thread-default' } } }) + '\\n')
+    }
+  }
+})
+`)
+  const codexPtyCalls = []
+  const codexCtx = createContext()
+  apply(codexCtx, routesConfig(
+    { codex: { bin: codexBin } },
+    {
+      commandPty: {
+        tui: true,
+        async run() {
+          codexPtyCalls.push(1)
+          return { text: 'CODEX PTY THREAD', needsInput: false, status: 'completed' }
+        },
+      },
+      commandTerminalType: 'xterm-256color',
+    },
+  ))
+  const codexBridge = commandBridgeFor(codexCtx)
+  const codexAgent = createAgent('codex', 'agent-codex-thread', 'dsh-codex-thread')
+  await codexCtx.emit('agent/created', { agent: codexAgent })
+  await codexBridge.whenSettled()
+
+  const codexResult = await invoke(codexAgent.definitions, 'agents', codexAgent)
+  assertEqual(codexResult.kind, 'success', 'the Codex PTY command succeeds with no mapped thread')
+  assertMatch(codexResult.text, /CODEX PTY THREAD/, 'the Codex TUI runner result is returned')
+  assertEqual(codexPtyCalls.length, 1, 'the Codex TUI runner ran once after thread creation')
+  await codexCtx.dispose()
+
+  // Hermes: the `.cmd` shim is launchable through the route spawn adapter, and
+  // the profile flag is added exactly once by the provider.
+  const argsFile = join(root, 'hermes-args.json')
+  const hermesBin = fakeExecutable('fake-hermes', `
+import { writeFileSync } from 'node:fs'
+writeFileSync(process.env.DSH_FAKE_HERMES_ARGS, JSON.stringify(process.argv.slice(2)))
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', model: '', session_id: '' }) + '\\n')
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  session_id: 'local-shim',
+  exit_code: 0,
+  text: 'HERMES SHIM',
+  tokens: { input: 1, output: 1, total: 2 },
+}) + '\\n')
+`)
+  process.env.DSH_FAKE_HERMES_ARGS = argsFile
+  try {
+    const hermesCtx = createContext()
+    apply(hermesCtx, routesConfig({ hermes: { bin: hermesBin, profile: 'work' } }))
+    const hermesBridge = commandBridgeFor(hermesCtx)
+    const hermesAgent = createAgent('hermes', 'agent-hermes-shim', 'dsh-hermes-shim')
+    await hermesCtx.emit('agent/created', { agent: hermesAgent })
+    await hermesBridge.whenSettled()
+
+    const hermesResult = await invoke(hermesAgent.definitions, 'status', hermesAgent)
+    assertEqual(hermesResult.kind, 'success', 'the Hermes headless command crossed the shim')
+    assertMatch(hermesResult.text, /HERMES SHIM/, 'the fake Hermes output is returned')
+    assertEqual(
+      JSON.parse(readFileSync(argsFile, 'utf8')),
+      ['-p', 'work', 'chat', '-q', '/status', '--oneshot', '--format', 'stream-json'],
+      'the profile flag is passed exactly once after the shim prefix',
+    )
+    await hermesCtx.dispose()
+  } finally {
+    delete process.env.DSH_FAKE_HERMES_ARGS
+  }
 }
 
 console.log('command-bridge all-providers PASS')

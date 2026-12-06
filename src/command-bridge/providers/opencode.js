@@ -15,6 +15,7 @@
  * unit tests parse the committed probe fixture and never launch the CLI.
  */
 import { Buffer } from 'node:buffer'
+import { readFileSync } from 'node:fs'
 
 export const OPENCODE_PROVIDER = 'opencode'
 export const catalogScope = 'session'
@@ -128,49 +129,17 @@ const SOURCE_MAP = {
  * The canonical TUI menu captured from OpenCode v2.4.2. Alias entries from the
  * probe (`q`/`quit`, `login`/`connect`, ...) are folded into `aliases`.
  * `createCatalogState`/`loadCatalog` may be given a newer `tui` list.
+ *
+ * Shipping the snapshot as a fixture keeps the host's catalog-only fallback
+ * (and `npm pack`) independent of the source tree's `test/` directory. The
+ * probe fixture under `test/probes/fixtures/opencode-commands.json` is the
+ * regeneration source; `test/command-bridge-opencode.test.mjs` checks the two
+ * agree.
  */
-const OPENCODE_TUI_SNAPSHOT = Object.freeze([
-  { name: 'agents', description: 'Switch agent' },
-  { name: 'auth', description: 'Connect an integration', aliases: ['login', 'connect'] },
-  { name: 'automation', description: "create an automation, or list, pause, resume and delete this project's automations" },
-  { name: 'btw', description: "One-shot answer from the session's context without adding to the conversation" },
-  { name: 'cd', description: 'Change working directory' },
-  { name: 'clear', description: 'Clear session' },
-  { name: 'compact', description: 'Compact session' },
-  { name: 'copy', description: 'Copy last assistant message' },
-  { name: 'debug', description: 'View debug info' },
-  { name: 'diff', description: 'Open diff viewer' },
-  { name: 'editor', description: 'Open editor' },
-  { name: 'exit', description: 'Exit the app', aliases: ['q', 'quit'] },
-  { name: 'export', description: 'Export session transcript' },
-  { name: 'fork', description: 'Fork session' },
-  { name: 'goal', description: 'keep working until an objective is met [pause|resume|clear]' },
-  { name: 'help', description: 'Help' },
-  { name: 'highlights', description: 'Show release highlights' },
-  { name: 'init', description: 'guided AGENTS.md setup' },
-  { name: 'mcps', description: 'MCP servers' },
-  { name: 'models', description: 'Switch model' },
-  { name: 'new', description: 'New session' },
-  { name: 'pair', description: 'Pair device', aliases: ['web'] },
-  { name: 'plugins', description: 'Plugins' },
-  { name: 'project', description: 'Open session or project', aliases: ['projects', 'open'] },
-  { name: 'reload', description: 'Reload configuration' },
-  { name: 'rename', description: 'Rename session' },
-  { name: 'review', description: 'review changes [commit|branch|pr], defaults to uncommitted' },
-  { name: 'sessions', description: 'Switch session', aliases: ['continue', 'resume'] },
-  { name: 'settings', description: 'Open settings' },
-  { name: 'skills', description: 'Skills' },
-  { name: 'stats', description: 'Usage statistics' },
-  { name: 'status', description: 'View status' },
-  { name: 'terminal', description: 'New terminal' },
-  { name: 'themes', description: 'Switch theme' },
-  { name: 'thinking', description: 'Switch model variant', aliases: ['effort', 'variants'] },
-  { name: 'timeline', description: 'Jump to message' },
-  { name: 'undo', description: 'Undo previous message' },
-  { name: 'update', description: 'Update OpenCode' },
-  { name: 'usage', description: 'View usage' },
-  { name: 'worktrees', description: 'Manage workspaces' },
-])
+const OPENCODE_TUI_SNAPSHOT = Object.freeze(JSON.parse(readFileSync(
+  new URL('../fixtures/opencode-tui-commands-2.4.2.json', import.meta.url),
+  'utf8',
+)))
 
 const WINDOWS_ABSOLUTE = /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>|]*/g
 const WINDOWS_UNC = /\\\\[^\s"'<>|]+/g

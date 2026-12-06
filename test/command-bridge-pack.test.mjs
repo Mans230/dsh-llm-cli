@@ -69,6 +69,7 @@ for (const file of [
   'src/command-bridge/providers/codex.js',
   'src/command-bridge/providers/codex-session.js',
   'src/command-bridge/fixtures/codex-commands-0.172.0.json',
+  'src/command-bridge/fixtures/opencode-tui-commands-2.4.2.json',
 ]) {
   assert(paths.has(file), `the packed tarball contains ${file}`)
 }
