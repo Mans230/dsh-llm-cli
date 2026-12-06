@@ -92,23 +92,23 @@ export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false
       const installed = providerStatus.find(item => item.id === route.id)?.installed
       const action = providerActions[route.id] ?? {}
       const signedIn = typeof action.signedIn === 'boolean' ? action.signedIn : route.signedIn
-      const status = installed === false ? 'CLI not installed' : signedIn === true ? 'Signed in' : route.signInOptional ? 'Free models need no sign-in' : signedIn === false ? 'Signed out' : 'Sign-in status unknown'
       const busy = action.busy === true
       return <div key={route.id}>
         <strong>{route.displayName || CLI_NAMES[route.id]}</strong>
-        <span>{status}</span>
-        {installed === false ? <small>Install the CLI under Host management.</small> : null}
-        {!canManage && installed !== false && route.signedIn === false && !route.signInOptional ? <small>Sign in on the Harness host under Host management.</small> : null}
+        {installed === false ? <span>CLI not installed</span> : null}
         {canManage && installed !== false ? <span className="du-provider-actions">
-          {signedIn !== true && !action.pending ? <Button variant="outline" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'signin')}>{route.signInOptional ? 'Sign in for paid models' : 'Sign in'}</Button> : null}
-          {signedIn === true ? <Button variant="outline" size="sm" disabled={busy} onClick={() => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName || CLI_NAMES[route.id]} on the host?`)) onProviderAction?.(route.id, 'signout') }}>Sign out</Button> : null}
-          {action.pending ? <Button variant="ghost" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'cancel')}>Cancel sign-in</Button> : null}
+          {action.pending
+            ? <Button variant="ghost" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'cancel')}>Cancel</Button>
+            : signedIn === true
+              ? <Button variant="outline" size="sm" disabled={busy} onClick={() => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName || CLI_NAMES[route.id]} on the host? This removes the credentials the CLI stored.`)) onProviderAction?.(route.id, 'signout') }}>Sign out</Button>
+              : <Button variant="outline" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'signin')}>Sign in</Button>}
           {action.url ? <a href={action.url} target="_blank" rel="noreferrer">Open sign-in page</a> : null}
           {action.code ? <small>Code: <b>{action.code}</b></small> : null}
           {action.pending ? <small>Waiting for browser approval.</small> : null}
           {action.output ? <small>{action.output}</small> : null}
           {action.error ? <small role="alert">{action.error}</small> : null}
         </span> : null}
+        {!canManage && installed !== false ? <small>Sign-in controls are available to the Harness owner.</small> : null}
       </div>
     })}</section>
     {freeLimitFailures.map(entry => <p className="du-scope-warning" key={entry.model}>{entry.model} hit its free usage limit on its last recorded request ({stamp(entry.at)}). Choose another model if it still fails.{entry.retryAt > Date.now() ? ` Provider retry time: ${stamp(entry.retryAt)}.` : ''}</p>)}

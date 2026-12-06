@@ -316,9 +316,12 @@ try{
 const optionalPayload=structuredClone(payload)
 optionalPayload.routes=optionalPayload.routes.filter(route=>route.id==='opencode').map(route=>({...route,signedIn:false,signInOptional:true}))
 const optionalClient=loadClient({0:{status:'ready',data:optionalPayload},6:{actionToken:'fixture',providers:[{id:'opencode',installed:true}]}})
-assert(pageOf(optionalClient).includes('Sign-in optional'),'setup explains that OpenCode free models can run without login')
+assert(pageOf(optionalClient).includes('Sign in'),'a signed-out optional route offers a Sign in action')
+assert(!pageOf(optionalClient).includes('Sign-in optional'),'the status wording is replaced by the action')
 const unknownPayload=structuredClone(optionalPayload);unknownPayload.routes[0].signedIn=null
-assert(pageOf(loadClient({0:{status:'ready',data:unknownPayload},6:{actionToken:'fixture',providers:[{id:'opencode',installed:true}]}})).includes('Sign-in unknown'),'unknown setup status is never presented as signed out')
+const unknownPage=pageOf(loadClient({0:{status:'ready',data:unknownPayload},6:{actionToken:'fixture',providers:[{id:'opencode',installed:true}]}}))
+assert(unknownPage.includes('Sign in'),'an unknown setup status still offers a Sign in action')
+assert(!unknownPage.includes('Sign-in unknown'),'unknown status is not shown as a separate label')
 
 // Refresh must replace an earlier action status once the host sees a new login.
 const freshPayload=structuredClone(payload);freshPayload.routes.forEach(route=>{route.signedIn=true})

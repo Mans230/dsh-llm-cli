@@ -4,6 +4,15 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Show the Sign in or Sign out action in place of the "Signed in" / "Signed out"
+  status label, so each provider row leads with the action it offers.
+- Let a signed-in Harness owner use those controls remotely without entering
+  the separate dashboard token.
+
 ## [0.8.5]
 
 ### Added
@@ -12,9 +21,9 @@ All notable changes to this plugin are documented here. The format follows
   from Host management. Sign-in starts the CLI's own device flow; sign-out
   removes the stored credential through the CLI (`codex logout`,
   `grok logout`, `hermes auth logout`, `opencode auth logout` for each saved
-  account, and omp's own RPC logout for its configured provider). A remote owner
-  holding the dashboard token gets the same controls; installing a binary stays
-  host-only.
+  account, and omp's own RPC logout for its configured provider). A remote
+  owner holding the dashboard token gets the same controls; installing a binary
+  stays host-only.
 
 ## [0.8.4]
 
