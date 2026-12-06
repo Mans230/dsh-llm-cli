@@ -2776,6 +2776,29 @@ function readHermesConfig(route) {
   return null
 }
 
+/** OMP's configured default route from its own `modelRoles` block. */
+function readOmpDefaultModel(route) {
+  const candidates = []
+  if (typeof route?.configPath === 'string' && route.configPath.length > 0) {
+    candidates.push(route.configPath)
+  } else {
+    if (process.env.OMP_HOME) candidates.push(join(process.env.OMP_HOME, 'agent', 'config.yml'))
+    if (process.env.USERPROFILE) candidates.push(join(process.env.USERPROFILE, '.omp', 'agent', 'config.yml'))
+    if (process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, 'omp', 'agent', 'config.yml'))
+  }
+  for (const file of candidates) {
+    try {
+      const text = readFileSync(file, 'utf8')
+      const block = /^modelRoles:[ \t]*\r?\n((?:[ \t]+.*\r?\n?)*)/m.exec(text)
+      const match = block && /^[ \t]+default:[ \t]*['"]?([^\s'"#]+)/m.exec(block[1])
+      if (match) return match[1]
+    } catch {
+      /* no readable OMP config at this location */
+    }
+  }
+  return undefined
+}
+
 /** Hermes' own curated model catalog, written by its interactive picker. */
 function readHermesModelCatalog(route) {
   const config = readHermesConfig(route)
@@ -3513,7 +3536,7 @@ const FAILURE_HINTS = {
   'account-access': 'Check model access and the provider plan for this account.',
   'provider-billing': 'The provider this route is pinned to rejected the request for lack of balance or plan; a funded account elsewhere is used only when the CLI points at it.',
   'provider-auth-expired': 'The CLI\'s stored sign-in has expired; re-authenticate on the Harness host, then send the message again.',
-  'credential-rejected': 'The provider rejected the stored CLI credential (known OpenCode issue #58891). Re-login with `opencode auth logout opencode <credential-id>` then `opencode auth login opencode --method device`; free models need only a free account, not a subscription.',
+  'credential-rejected': 'The provider behind the selected model rejected the stored CLI credential. Choose a model from an authenticated provider, or re-authenticate that CLI on the Harness host.',
   'rate-limit': 'Wait before trying again, or choose another model.',
   upstream: 'Check the provider or gateway connection before retrying.',
   configuration: 'Fix the route arguments or configured binary for this provider; sending the same request again will not help.',
@@ -3695,6 +3718,15 @@ class CliAdapter {
    * own guidance.
    */
   failureAttribution(provider, failure) {
+    if (failure === 'credential-rejected') {
+      if (provider === 'opencode') {
+        return 'This is OpenCode issue #58891: re-login with `opencode auth logout opencode <credential-id>` then `opencode auth login opencode --method device`; free models need only a free account, not a subscription.'
+      }
+      if (provider === 'omp') {
+        const configured = readOmpDefaultModel(this.config.providers.omp)
+        return `OMP's stored credential for the selected model's provider was rejected. Pick a model from an authenticated provider${configured ? ` (OMP's configured default is "${configured}")` : ''}, or run \`omp login openai-codex-device\` on the Harness host.`
+      }
+    }
     if (provider !== 'hermes' || (failure !== 'provider-billing' && failure !== 'provider-auth-expired')) return ''
     const config = readHermesConfig(this.config.providers.hermes)
     const pinned = config?.modelProvider
@@ -3766,7 +3798,12 @@ class CliAdapter {
       // A pinned list still wins; otherwise the CLI's own catalog is the
       // picker, including its display names and exact limits.
       if (configured.length === 0 && ids.length > 0) {
-        return ids.map((id) => ({ provider, id, name: catalog[id].name ?? id }))
+        // Keep OMP's configured default first so a new session does not pick
+        // whichever provider sorts first (often an unauthenticated one).
+        const preferred = route.defaultModel && ids.includes(route.defaultModel)
+          ? [route.defaultModel, ...ids.filter((id) => id !== route.defaultModel)]
+          : ids
+        return preferred.map((id) => ({ provider, id, name: catalog[id].name ?? id }))
       }
     }
     if (provider === 'opencode') {
@@ -6936,6 +6973,11 @@ function normalizeConfig(raw) {
     }
     if (id === 'codex' && merged.sandbox !== undefined && !['read-only', 'workspace-write'].includes(merged.sandbox)) {
       throw new Error('llm-cli: providers.codex.sandbox must be read-only or workspace-write')
+    }
+    if (id === 'omp') {
+      // OMP has its own configured default route; offer it instead of whichever
+      // provider happens to sort first in the catalog.
+      if (!merged.defaultModel) merged.defaultModel = readOmpDefaultModel(merged)
     }
     if (id === 'hermes') {
       // The gateway chat path rejects --image, so Hermes accepts no images here.
