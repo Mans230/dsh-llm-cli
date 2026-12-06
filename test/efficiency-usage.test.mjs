@@ -41,6 +41,7 @@ function usageFields(row) {
     modelCalls: row.modelCalls,
     costUsd: Math.round((row.costUsd ?? 0) * 1e6) / 1e6,
     turns: row.turns,
+    costKnown: row.costKnown,
   }
 }
 

@@ -430,6 +430,13 @@ function addUsage(target, source) {
     const value = source?.[field]
     if (typeof value === 'number' && Number.isFinite(value)) target[field] = (target[field] ?? 0) + value
   }
+  // Completeness is a flag, not a counter: a combined total is known only when
+  // every contributor reported a cost.
+  if (source?.costKnown !== undefined) {
+    target.costKnown = target.costKnown === undefined
+      ? source.costKnown
+      : target.costKnown && source.costKnown
+  }
   return target
 }
 
@@ -1581,6 +1588,8 @@ function readOmpCliUsage(dir) {
   }
   sessions.sort((left, right) => right.endedAt - left.endedAt)
   const totals = merged.totals
+  // The headline is complete only when every counted session reported a cost.
+  if (sessions.length > 0) totals.costKnown = sessions.every((session) => session.costKnown === true)
   const models = sortedModels(merged.byModel)
   const daily = sortedDaily(merged.byDay)
   const mix = tokenMix(totals, { cacheInInput: true })
