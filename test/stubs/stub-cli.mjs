@@ -14,7 +14,9 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const flag = process.env.STUB_FLAG ?? join(here, '.stub-signed-in')
+// A read-only status probe gets a filtered environment, so the test passes the
+// flag path as argv instead of relying on STUB_FLAG surviving the spawn.
+const flag = process.argv[3] ?? process.env.STUB_FLAG ?? join(here, '.stub-signed-in')
 const cmd = process.argv[2]
 
 if (cmd === 'login') {

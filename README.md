@@ -184,16 +184,19 @@ available to you.
 | `providers.opencode.{contextWindowCap,preserveFreeContext}` | OpenCode's default cap is 500,000 tokens. Published smaller limits are retained, and qualifying `*-free` models with at least one million tokens keep their native context by default. |
 | `timeoutMs`, `autoInstall`, `cliInstallDir`, `installTimeoutMs` | Per-turn timeout and CLI installer settings. Managed binaries default to `~/.dsh/clis`. |
 | `providers.<id>.installCommand` | Replace automatic installation with a reviewed command (`bin`, `args`, `binPath`). Hermes' vendor installer is fetched at install time; pin it here if the host requires reviewed installers. |
-| `providers.hermes.installSha256` | Require the downloaded Hermes installer to match this 64-character SHA-256 hex digest before it runs. |
+| `providers.hermes.installSha256` | Mandatory for every automatic Hermes install: the downloaded installer must match this 64-character SHA-256 hex digest before it runs. Without it the install is refused with instructions to set the digest or run the vendor installer manually. |
+| `providers.hermes.configPath` | Optional path to Hermes' `config.yaml`. The picker reads `model.default` and `model.provider` from it directly (default: `$HERMES_HOME/config.yaml`, then `%LOCALAPPDATA%\hermes\config.yaml`, `~/.hermes/config.yaml`, and `$XDG_CONFIG_HOME/hermes/config.yaml`) and falls back to `hermes config get` only when the file is absent or unreadable. |
 | `includeSystemPrompt`, `toolBridge` | Set either to `false` to stop forwarding instructions or disable the JSON tool relay, respectively. |
 | `usageFile`, `grokUsageDir`, `codexUsageDir`, `ompUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`; `ompUsageDir` defaults to `~/.omp/agent/sessions`. |
 | `providers.omp.{loginArgs,statusArgs,quotaArgs,modelInfoArgs}` | omp's sign-in provider, status probe, `omp usage --json` caller, and catalog command. The defaults use `openai-codex-device`, `models --json`, `usage --json`, and `models --json`. |
 | `providers.hermes.{loginArgs,statusArgs,quotaArgs,insightsArgs}` | Hermes' sign-in provider, `hermes status` probe, account-window caller, and insights command. Defaults use `auth add openai-codex --type oauth --no-browser`, `status --full`, `usage --json`, and `insights --days N`. |
-| `providers.hermes.{provider,yolo,reasoningLevels}` | Pass `--provider` for the run, opt into auto-approved commands, or restrict the reasoning levels offered in the picker. Hermes accepts one image per request. |
+| `providers.hermes.{provider,yolo,reasoningLevels,maxTurns}` | Pass `--provider` for the run, opt into auto-approved commands, restrict the reasoning levels offered in the picker, or cap tool-calling turns. Every Hermes chat launch also passes `--run-budget` at 90% of the finite route timeout so it can finish before the harness discards a timed-out turn. Hermes accepts one image per request. |
 | `codexModelsCache`, `providers.codex.appServer`, `providers.codex.liveQuota` | Override the Codex model catalog path, use legacy `exec --json`, or disable live quota reads. |
 | `plan.opencode`, `plan.grok`, `plan.omp` | Optional budget gauges using `monthlyBudgetUsd`, `monthlyBudgetTokens`, and `resetDay` (1–28). `plan.grok.weeklyPremium` can supply a manual quota snapshot. |
 | `dashboardToken` | Legacy dashboard access when the host doesn't provide owner-session authentication. Use a token of at least 16 characters. |
 | `autoUpdate`, `updateIntervalMs`, `updateSource`, `updateInstall` | Optional scheduled version checks or updates. Scheduling is off by default. |
+
+Read-only report probes (`hermes insights`, `hermes usage --json`) and the sign-in `status` probe run with a filtered environment instead of the harness's full environment. They keep `PATH`, `PATHEXT`, `SystemRoot`, `ComSpec`, `TEMP`/`TMP`, `HOME`/`USERPROFILE`, the Windows config roots (`LOCALAPPDATA`, `APPDATA`), `XDG_CONFIG_HOME`/`XDG_DATA_HOME`, and Hermes' own `HERMES_HOME`/`HERMES_CONFIG`/`HERMES_CONFIG_DIR`/`HERMES_PROFILE`. Other variables, including API keys, are not visible to those short-lived children.
 
 ## Access and updates
 

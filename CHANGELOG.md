@@ -1,4 +1,4 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
@@ -29,6 +29,24 @@ All notable changes to this plugin are documented here. The format follows
 - Reconcile Hermes' total tokens: the difference above input + output becomes
   the cache slice (slices still sum to the total) and the reader no longer
   claims no cache counter exists.
+### Changed
+
+- Hermes read-only probes (`insights`, `usage --json`, sign-in `status`) now run
+  with a filtered environment instead of the harness's full environment, so a
+  report-only child cannot read unrelated secrets.
+- The picker reads `model.default`/`model.provider` directly from Hermes'
+  `config.yaml` and falls back to `hermes config get` only when the file is
+  absent; the configured provider is forwarded to `hermes chat --provider`.
+- `hermes insights` and `hermes usage --json` now run concurrently with independent
+  failure isolation, and a quota failure is cached for the same TTL as a success.
+- Hermes chat launches pass `--run-budget` at 90% of the finite route timeout and
+  optionally `--max-turns`, so the CLI can finish before the harness times it out.
+
+### Security
+
+- Automatic Hermes installation now requires `providers.hermes.installSha256`;
+  a missing digest is refused before download with instructions to set it or run
+  the vendor installer manually. Redirect and size checks are unchanged.
 
 ## [0.8.0]
 

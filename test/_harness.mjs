@@ -36,6 +36,11 @@ export function mount(config = {}, services = {}) {
   // Legacy suites opt out of the hermes route so they never read the host's
   // real Hermes config or spawn the installed binary; hermes tests configure it.
   if (providers.hermes === undefined) providers.hermes = false
+  if (providers.hermes && typeof providers.hermes === 'object' && providers.hermes.configPath === undefined) {
+    // Keep the picker's config-file probe inside this scratch directory so a
+    // developer's real %LOCALAPPDATA%\hermes\config.yaml cannot leak in.
+    providers.hermes = { ...providers.hermes, configPath: join(root, 'hermes-config.yaml') }
+  }
   let adapter
   let routes
   const webRoutes = []
