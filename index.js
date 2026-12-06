@@ -8183,9 +8183,9 @@ export function apply(ctx, config) {
           const grokSpawn = (_bin, args, options) => spawnCommand(grokRoute, args, options)
           return createGrokBridge({
             sessions: sharedSessions,
-            // The Grok factory builds its own TUI-aware runner over the shared
-            // Harness terminal service when no runner is injected.
-            terminals: commandBridge.services.terminals,
+            // The named facade owns every PTY this provider spawns and routes
+            // its close through the bridge lifecycle instead of raw terminals.
+            terminals: commandBridge.terminalServiceFor('grok'),
             spawnProcess: grokSpawn,
             bin: grokRoute.bin,
             binArgs: grokRoute.binArgs,

@@ -49,16 +49,37 @@ export function createPtyRunner({ terminals, timeoutMs = 120000 } = {}) {
     /**
      * Run one command in a fresh PTY session.
      * @param {unknown} agent exact terminal owner
-     * @param {{ type: string, cwd?: string, text: string, submit?: boolean, signal?: AbortSignal, timeoutMs?: number }} spec
+     * @param {{ type: string, cwd?: string, text: string, submit?: boolean, signal?: AbortSignal, timeoutMs?: number,
+     *   ownTerminalSession?: (id: string) => (() => void), closeTerminalSession?: (id: string, reason: string) => Promise<boolean> }} spec
      * @returns {Promise<{ text: string, needsInput: boolean, status?: 'completed' | 'cancelled' | 'timeout' }>}
      */
     async run(agent, spec) {
       const { type, cwd, text, submit = true, signal } = spec
       const deadlineMs = spec.timeoutMs ?? timeoutMs
+      // Additive ownership hooks for injected runners. The bridge facade owns
+      // by default; a caller that supplied these hooks is responsible for
+      // recording the session and closing it through the same path.
+      const own = typeof spec.ownTerminalSession === 'function' ? spec.ownTerminalSession : undefined
+      const close = typeof spec.closeTerminalSession === 'function' ? spec.closeTerminalSession : undefined
 
       // A spawn failure has no session to clean up: the terminal service owns
       // rollback of unpublished setup, so the error propagates unchanged.
       const { sessionId } = await terminals.spawn(agent, { type, cwd }, signal)
+
+      let release
+      if (own !== undefined) {
+        try {
+          release = own(sessionId)
+        } catch (error) {
+          // Never leak an unowned session because publication failed.
+          try {
+            await terminals.kill(agent, sessionId, 'command aborted')
+          } catch {
+            // The publication failure is the error the caller must see.
+          }
+          throw error
+        }
+      }
 
       let timer
       let timedOut = false
@@ -128,7 +149,11 @@ export function createPtyRunner({ terminals, timeoutMs = 120000 } = {}) {
           signal.removeEventListener('abort', onAbort)
         }
         try {
-          await terminals.kill(agent, sessionId, killReason)
+          if (close !== undefined) await close(sessionId, killReason)
+          else await terminals.kill(agent, sessionId, killReason)
+          // Ownership is released only after the awaited close succeeded; a
+          // failed close stays tracked so disposal can retry and report it.
+          if (typeof release === 'function') release()
         } catch (error) {
           killFailure = error
         }

@@ -1966,58 +1966,74 @@ export function createGrokPtyRunner({
 
       const { sessionId } = await terminals.spawn(agent, { type, cwd }, signal)
       let timedOut = false
+      let outcome
+      let failure
+      let cleanupFailure
 
       try {
         const launchOutcome = await send(agent, sessionId, launch, deadlineMs, signal)
         if (launchOutcome.error) throw launchOutcome.error
         if (launchOutcome.status !== 'done') {
           timedOut = launchOutcome.status === 'timeout'
-          return { text: '', needsInput: false, status: launchOutcome.status }
-        }
-        if (launchOutcome.result.waitReason === 'session_exit') {
+          outcome = { text: '', needsInput: false, status: launchOutcome.status }
+        } else if (launchOutcome.result.waitReason === 'session_exit') {
           throw new Error('Grok TUI exited before the command could be sent')
-        }
-
-        try {
-          await waitForReady(
-            agent,
-            sessionId,
-            launchOutcome.result.viewport,
-            signal,
-            Math.min(readyTimeoutMs, deadlineMs),
-          )
-        } catch (error) {
-          if (error?.code === 'GROK_TIMEOUT') {
-            timedOut = true
-            return { text: '', needsInput: false, status: 'timeout' }
+        } else {
+          try {
+            await waitForReady(
+              agent,
+              sessionId,
+              launchOutcome.result.viewport,
+              signal,
+              Math.min(readyTimeoutMs, deadlineMs),
+            )
+          } catch (error) {
+            if (error?.code === 'GROK_TIMEOUT') {
+              timedOut = true
+              outcome = { text: '', needsInput: false, status: 'timeout' }
+            } else {
+              throw error
+            }
           }
-          throw error
-        }
 
-        const outcome = await send(agent, sessionId, text, deadlineMs, signal)
-        if (outcome.error) throw outcome.error
-        if (outcome.status !== 'done') {
-          timedOut = outcome.status === 'timeout'
-          return { text: '', needsInput: false, status: outcome.status }
+          if (outcome === undefined) {
+            const commandOutcome = await send(agent, sessionId, text, deadlineMs, signal)
+            if (commandOutcome.error) throw commandOutcome.error
+            if (commandOutcome.status !== 'done') {
+              timedOut = commandOutcome.status === 'timeout'
+              outcome = { text: '', needsInput: false, status: commandOutcome.status }
+            } else {
+              const result = commandOutcome.result
+              const status = result.waitReason === 'timeout'
+                ? 'timeout'
+                : result.waitReason === 'session_exit'
+                  ? 'completed'
+                  : undefined
+              timedOut = status === 'timeout'
+              outcome = {
+                text: boundCommandText(cleanTerminalText(result.viewport)),
+                needsInput: result.waitReason === 'stdin_read',
+                status,
+              }
+            }
+          }
         }
-
-        const result = outcome.result
-        const status = result.waitReason === 'timeout'
-          ? 'timeout'
-          : result.waitReason === 'session_exit'
-            ? 'completed'
-            : undefined
-        timedOut = status === 'timeout'
-        return {
-          text: boundCommandText(cleanTerminalText(result.viewport)),
-          needsInput: result.waitReason === 'stdin_read',
-          status,
-        }
+      } catch (error) {
+        failure = error
       } finally {
         try {
+          // The facade's close path releases ownership only after a successful
+          // awaited kill. A failure must reach the caller instead of being
+          // swallowed, so disposal can still report/retry the record.
           await terminals.kill(agent, sessionId, timedOut ? 'command timeout' : 'command done')
-        } catch { /* the result must survive a cleanup failure */ }
+        } catch (error) {
+          cleanupFailure = error
+        }
       }
+
+      if (failure !== undefined) throw failure
+      if (cleanupFailure !== undefined) throw cleanupFailure
+      return outcome
     },
   }
 }

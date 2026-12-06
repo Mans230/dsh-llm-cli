@@ -202,4 +202,50 @@ function ops(calls) {
   assert(!result.text.includes('HEAD'), 'bounded text drops the oldest output')
 }
 
+// Additive ownership hooks let an injected runner publish and close through
+// the bridge path, releasing only after the awaited close succeeds.
+{
+  const { terminals, calls } = fakeTerminals()
+  const runner = createPtyRunner({ terminals })
+  const order = []
+  const result = await runner.run(agent, {
+    ...spawnRequest,
+    text: '/status',
+    ownTerminalSession(id) {
+      order.push(['own', id])
+      return () => order.push(['release', id])
+    },
+    async closeTerminalSession(id, reason) {
+      order.push(['close', id, reason])
+      return true
+    },
+  })
+
+  assertEqual(result.status, 'completed', 'the hooked run still returns its result')
+  assertEqual(ops(calls), ['spawn', 'startSend'], 'the close hook replaces the raw kill')
+  assertEqual(order, [
+    ['own', 'pty-1'],
+    ['close', 'pty-1', 'command done'],
+    ['release', 'pty-1'],
+  ], 'ownership is published first and released after the awaited close')
+}
+
+// A failing close hook propagates and leaves ownership published for retry.
+{
+  const { terminals, calls } = fakeTerminals()
+  const runner = createPtyRunner({ terminals })
+  const failure = new Error('close hook failed')
+  let released = 0
+  const error = await assertRejects(() => runner.run(agent, {
+    ...spawnRequest,
+    text: '/save',
+    ownTerminalSession() { return () => { released += 1 } },
+    async closeTerminalSession() { throw failure },
+  }), 'close hook failed')
+
+  assertEqual(error, failure, 'the close failure is the surfaced error')
+  assertEqual(ops(calls), ['spawn', 'startSend'], 'no second raw close is attempted')
+  assertEqual(released, 0, 'ownership is not released after a failed close')
+}
+
 console.log('command-bridge pty runner PASS')
