@@ -1,12 +1,14 @@
 /**
  * Command bridge type contract: the descriptor/catalog shapes are erased at
- * runtime, so this suite checks the runtime surface (reserved-name helper and
- * constants) plus that a ProviderBridge-shaped implementation is accepted by
- * the module. The `.ts` source is loaded through esbuild, the same loader the
- * plugin build uses, so no TypeScript compiler is required.
+ * runtime, so this suite checks the type shapes statically and confirms the
+ * `.ts` module has no runtime exports of its own, while the reserved-name
+ * helper is imported from its plain-JS home. The `.ts` source is loaded
+ * through esbuild, the same loader the plugin build uses, so no TypeScript
+ * compiler is required.
  */
 import { readFileSync } from 'node:fs'
 import { transformSync } from 'esbuild'
+import { RESERVED_COMMANDS, reservedCommandName } from '../src/command-bridge/names.js'
 import { assert, assertEqual } from './_assert.mjs'
 
 async function loadTypes() {
@@ -16,6 +18,11 @@ async function loadTypes() {
 }
 
 const types = await loadTypes()
+assertEqual(
+  Object.keys(types).length,
+  0,
+  'types.ts has no runtime exports; the reserved-name helper lives in names.js',
+)
 
 // A catalog with a command, an alias, and a subcommand, matching the design.
 const catalog = {
@@ -50,11 +57,11 @@ assertEqual(catalog.commands[0].subcommands[1].usage, 'session list [--all]', 's
 assertEqual(catalog.commands[0].execution, 'pty', 'command declares an execution driver')
 assertEqual(Number.isFinite(catalog.fetchedAt), true, 'catalog records fetchedAt')
 
-assertEqual(types.RESERVED_COMMANDS, ['model', 'goal', 'compact'], 'reserved commands are the DSH-native three')
-assertEqual(types.reservedCommandName('model', 'omp'), 'omp:model', 'reserved name is provider-prefixed')
-assertEqual(types.reservedCommandName('goal', 'hermes'), 'hermes:goal', 'reserved goal name is provider-prefixed')
-assertEqual(types.reservedCommandName('compact', 'opencode'), 'opencode:compact', 'reserved compact name is provider-prefixed')
-assertEqual(types.reservedCommandName('review', 'omp'), 'review', 'non-reserved name is unchanged')
+assertEqual(RESERVED_COMMANDS, ['model', 'goal', 'compact'], 'reserved commands are the DSH-native three')
+assertEqual(reservedCommandName('model', 'omp'), 'omp:model', 'reserved name is provider-prefixed')
+assertEqual(reservedCommandName('goal', 'hermes'), 'hermes:goal', 'reserved goal name is provider-prefixed')
+assertEqual(reservedCommandName('compact', 'opencode'), 'opencode:compact', 'reserved compact name is provider-prefixed')
+assertEqual(reservedCommandName('review', 'omp'), 'review', 'non-reserved name is unchanged')
 
 // ProviderBridge is a type-only contract; a bridge implementation is a plain
 // object with the three async methods, and nothing extra appears at runtime.
