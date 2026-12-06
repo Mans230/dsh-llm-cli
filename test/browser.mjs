@@ -53,6 +53,10 @@ await page.route('http://dashboard.test/**', async route => {
     const days = url.searchParams.get('days') === 'all' ? 0 : Number(url.searchParams.get('days') || 7)
     await route.fulfill({ json: payload(days) })
   } else if (url.pathname.endsWith('setup.json')) await route.fulfill({ json: { providers: [] } })
+  else if (url.pathname.startsWith('/llm-cli/assets/')) {
+    const css = url.pathname.endsWith('.css')
+    await route.fulfill({ contentType: css ? 'text/css' : 'text/javascript', body: readFileSync(css ? 'dist/dashboard.css' : 'dist/standalone.js', 'utf8') })
+  }
   else if (url.pathname === '/host') await route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><body><main id="host-root"></main></body></html>' })
   else await route.fulfill({ contentType: 'text/html', body: html })
 })
