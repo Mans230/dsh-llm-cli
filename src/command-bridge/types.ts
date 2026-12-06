@@ -21,7 +21,7 @@ export interface CliCommand {
   aliases?: string[]
   inputHint?: string
   subcommands?: CliCommandSubcommand[]
-  source: 'builtin' | 'plugin' | 'skill' | 'custom'
+  source: 'builtin' | 'plugin' | 'skill' | 'file' | 'custom'
   execution: CliCommandExecution
 }
 

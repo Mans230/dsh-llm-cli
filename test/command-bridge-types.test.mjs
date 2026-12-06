@@ -11,18 +11,26 @@ import { transformSync } from 'esbuild'
 import { RESERVED_COMMANDS, reservedCommandName } from '../src/command-bridge/names.js'
 import { assert, assertEqual } from './_assert.mjs'
 
-async function loadTypes() {
-  const source = readFileSync(new URL('../src/command-bridge/types.ts', import.meta.url), 'utf8')
+const typeSource = readFileSync(new URL('../src/command-bridge/types.ts', import.meta.url), 'utf8')
+
+async function loadTypes(source) {
   const { code } = transformSync(source, { loader: 'ts', format: 'esm', target: 'es2022' })
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
 }
 
-const types = await loadTypes()
+const types = await loadTypes(typeSource)
 assertEqual(
   Object.keys(types).length,
   0,
   'types.ts has no runtime exports; the reserved-name helper lives in names.js',
 )
+
+// OMP can source commands from project files, so the catalog type must accept
+// `file`; a stale union would fail typechecking in the OMP provider.
+const sourceUnion = typeSource.match(/source:\s*([^\n]+)/)?.[1] ?? ''
+for (const source of ['builtin', 'plugin', 'skill', 'file', 'custom']) {
+  assert(sourceUnion.includes(`'${source}'`), `CliCommand source union includes ${source}`)
+}
 
 // A catalog with a command, an alias, and a subcommand, matching the design.
 const catalog = {

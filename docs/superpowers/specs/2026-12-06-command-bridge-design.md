@@ -120,7 +120,7 @@ interface CliCommand {
   aliases?: string[]
   inputHint?: string
   subcommands?: { name: string; description: string; usage?: string }[]
-  source: 'builtin' | 'plugin' | 'skill' | 'custom'
+  source: 'builtin' | 'plugin' | 'skill' | 'file' | 'custom'
   execution: 'protocol' | 'pty' | 'interactive'
 }
 ```
