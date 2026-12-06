@@ -1,0 +1,491 @@
+/**
+ * OMP command catalog loader.
+ *
+ * OMP exposes its slash-command catalog over RPC mode. Spawning
+ * `omp --mode rpc --no-session` and sending
+ * `{"type":"get_available_commands","id":"catalog"}` yields the full catalog
+ * twice: as an unsolicited `available_commands_update` event and as the
+ * correlated `response`. Either is accepted here.
+ *
+ * The process is always killed as a tree in `finally`. The loader itself has
+ * no cache; the bridge caches the result (see catalog-cache.js) and calls this
+ * on a miss.
+ *
+ * Everything except `loadCatalog`'s process I/O is pure and exported for unit
+ * tests, so no test ever has to launch the real CLI.
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+export const OMP_PROVIDER = 'omp'
+export const OMP_CATALOG_ID = 'catalog'
+export const DEFAULT_TIMEOUT_MS = 20_000
+export const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
+
+/** Commands that open a picker, editor, browser or account flow. */
+const INTERACTIVE_COMMANDS = new Set([
+  'agents',
+  'browser',
+  'git',
+  'handoff',
+  'login',
+  'open',
+  'settings',
+  'setup',
+])
+
+/** Commands the TUI exposes but the RPC catalog does not list. */
+const TUI_ONLY_COMMANDS = new Set([
+  'clear',
+  'exit',
+  'goal',
+  'help',
+  'logout',
+  'new',
+  'pause',
+  'plan',
+  'quit',
+  'resume',
+  'secrets',
+  'skill',
+  'vibe',
+])
+
+/** `/todo <subcommand>` opens an editor for these subcommands. */
+const TODO_EDITING_SUBCOMMANDS = new Set([
+  'append',
+  'collapse',
+  'copy',
+  'edit',
+  'expand',
+  'import',
+])
+
+const SOURCE_MAP = {
+  builtin: 'builtin',
+  custom: 'custom',
+  extension: 'plugin',
+  file: 'file',
+  plugin: 'plugin',
+  skill: 'skill',
+}
+
+const WINDOWS_ABSOLUTE = /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>|]*/g
+const WINDOWS_UNC = /\\\\[^\s"'<>|]+/g
+const POSIX_ABSOLUTE = /(^|[\s("'`=:,\[])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]*/g
+
+/**
+ * Replace anything that looks like a local absolute path with `<path>`.
+ * The catalog is not expected to contain paths, so this is defensive only.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function redactPaths(value) {
+  if (value === undefined || value === null) return ''
+  return String(value)
+    .replace(WINDOWS_UNC, '<path>')
+    .replace(WINDOWS_ABSOLUTE, '<path>')
+    .replace(POSIX_ABSOLUTE, (match, prefix) => `${prefix}<path>`)
+}
+
+/**
+ * Map an OMP `source` onto the bridge source enum.
+ *
+ * @param {unknown} source
+ * @returns {'builtin' | 'plugin' | 'skill' | 'custom' | 'file'}
+ */
+export function mapSource(source) {
+  const key = typeof source === 'string' ? source.trim().toLowerCase() : ''
+  return SOURCE_MAP[key] || 'plugin'
+}
+
+function commandName(value) {
+  return typeof value === 'string' ? value.trim().replace(/^\/+/, '') : ''
+}
+
+/**
+ * Classify how the bridge should execute a catalog entry.
+ *
+ * The catalog only contains RPC-reachable commands, so the default is
+ * `protocol` (a `prompt` with `/command`). Interactive pickers/editors are
+ * marked explicitly. `pty` is reserved for the TUI-only commands that are
+ * absent from this catalog in case one ever appears.
+ *
+ * @param {{ name?: unknown, subcommands?: Array<{ name?: unknown }> }} command
+ * @returns {'protocol' | 'pty' | 'interactive'}
+ */
+export function classifyExecution(command) {
+  const name = commandName(command?.name)
+
+  if (INTERACTIVE_COMMANDS.has(name)) return 'interactive'
+  if (
+    name === 'todo'
+    && Array.isArray(command?.subcommands)
+    && command.subcommands.some((subcommand) => TODO_EDITING_SUBCOMMANDS.has(commandName(subcommand?.name)))
+  ) {
+    return 'interactive'
+  }
+  if (TUI_ONLY_COMMANDS.has(name)) return 'pty'
+  return 'protocol'
+}
+
+function extractCommandList(payload) {
+  if (Array.isArray(payload)) return payload
+  if (!payload || typeof payload !== 'object') return null
+  if (Array.isArray(payload.commands)) return payload.commands
+  if (Array.isArray(payload.data?.commands)) return payload.data.commands
+  if (Array.isArray(payload.data)) return payload.data
+  return null
+}
+
+function normalizeSubcommand(subcommand) {
+  const name = commandName(subcommand?.name)
+  if (!name) return null
+  const normalized = {
+    name,
+    description: redactPaths(subcommand?.description),
+  }
+  if (typeof subcommand?.usage === 'string' && subcommand.usage.length > 0) {
+    normalized.usage = redactPaths(subcommand.usage)
+  }
+  return normalized
+}
+
+function normalizeCommand(entry, index) {
+  if (!entry || typeof entry !== 'object') {
+    throw new TypeError(`OMP catalog entry at index ${index} is not an object`)
+  }
+  const name = commandName(entry.name)
+  if (!name) {
+    throw new TypeError(`OMP catalog entry at index ${index} has no usable name`)
+  }
+
+  const command = {
+    name,
+    description: redactPaths(entry.description),
+    source: mapSource(entry.source),
+    execution: classifyExecution({ ...entry, name }),
+  }
+
+  if (Array.isArray(entry.aliases)) {
+    const aliases = entry.aliases
+      .filter((alias) => typeof alias === 'string' && alias.trim().length > 0)
+      .map((alias) => alias.trim())
+    if (aliases.length > 0) command.aliases = aliases
+  }
+
+  if (typeof entry.input?.hint === 'string' && entry.input.hint.length > 0) {
+    command.inputHint = redactPaths(entry.input.hint)
+  }
+
+  if (Array.isArray(entry.subcommands) && entry.subcommands.length > 0) {
+    const subcommands = entry.subcommands
+      .map(normalizeSubcommand)
+      .filter(Boolean)
+    if (subcommands.length > 0) command.subcommands = subcommands
+  }
+
+  return command
+}
+
+/**
+ * Pure mapping from an RPC payload (or the committed fixture) to `CliCommand[]`.
+ *
+ * Accepted shapes: a bare array, `{ commands }`, an RPC `response` with
+ * `data.commands`, or an `available_commands_update` event with
+ * `data.commands`. User-sourced commands are never filtered out.
+ *
+ * @param {unknown} payload
+ * @returns {Array<object>}
+ */
+export function parseCatalog(payload) {
+  const entries = extractCommandList(payload)
+  if (!Array.isArray(entries)) {
+    throw new TypeError('OMP catalog payload does not contain a commands array')
+  }
+  return entries.map(normalizeCommand)
+}
+
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
+  }
+  return undefined
+}
+
+function versionFromMessage(message) {
+  return firstString(
+    message?.version,
+    message?.ompVersion,
+    message?.data?.version,
+    message?.data?.ompVersion,
+    message?.data?.catalog?.version,
+  )
+}
+
+function errorText(error) {
+  if (typeof error === 'string') return error
+  if (error && typeof error === 'object') {
+    if (typeof error.message === 'string') return error.message
+    try { return JSON.stringify(error) } catch { return 'unknown error' }
+  }
+  return error === undefined ? 'unknown error' : String(error)
+}
+
+function abortError(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) return reason
+  const error = new Error(reason === undefined ? 'OMP catalog load aborted' : String(reason))
+  error.name = 'AbortError'
+  return error
+}
+
+function defaultOmpBinary() {
+  if (process.env.OMP_BIN) return process.env.OMP_BIN
+  if (process.env.LOCALAPPDATA) return join(process.env.LOCALAPPDATA, 'omp', 'omp.exe')
+  return 'omp'
+}
+
+/**
+ * OMP's RPC `ready`/catalog messages do not carry the CLI version. Read it
+ * best-effort from `omp --version`; the probe uses the same source.
+ */
+function readOmpVersion(bin) {
+  try {
+    const result = spawnSync(bin, ['--version'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+    })
+    const match = String(result.stdout || result.stderr || '').match(/v?(\d+\.\d+\.\d+(?:[-+][^\s]+)?)/)
+    return match ? match[1] : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Kill an OMP child and its descendants. Synchronous so `finally` can be sure
+ * the tree is gone before the loader settles.
+ */
+function defaultKillTree(child) {
+  if (!child || child.exitCode != null) return
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 2_000,
+      })
+      return
+    } catch {
+      // Fall through to child.kill().
+    }
+  }
+  try {
+    if (child.pid) process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    // Not a process-group leader (or already gone); try the child itself.
+  }
+  try { child.kill('SIGKILL') } catch { /* already gone */ }
+}
+
+function invocationSignal(providerOrSignal, maybeSignal) {
+  if (providerOrSignal === undefined || typeof providerOrSignal === 'string') return maybeSignal
+  return providerOrSignal
+}
+
+/**
+ * Build a catalog loader with injectable process I/O for tests.
+ *
+ * @param {object} [options]
+ * @param {Function} [options.spawn] child_process.spawn-compatible function.
+ * @param {Function} [options.killTree] Called with the child in `finally`.
+ * @param {string} [options.bin] OMP executable.
+ * @param {number} [options.timeoutMs] RPC timeout.
+ * @param {() => number} [options.now] Clock for `fetchedAt`.
+ * @param {() => string | undefined} [options.readVersion] Best-effort CLI version.
+ *   Defaults to no probe so injected fakes never launch a real binary.
+ * @param {string} [options.cwd] Working directory for the RPC process.
+ * @param {NodeJS.ProcessEnv} [options.env] Environment for the RPC process.
+ */
+export function createOmpCatalogLoader({
+  spawn: spawnProcess = spawn,
+  killTree = defaultKillTree,
+  bin = defaultOmpBinary(),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  now = Date.now,
+  readVersion = () => undefined,
+  cwd = tmpdir(),
+  env = process.env,
+} = {}) {
+  return async function ompLoadCatalog(providerOrSignal, maybeSignal) {
+    const signal = invocationSignal(providerOrSignal, maybeSignal)
+    if (signal?.aborted) throw abortError(signal)
+
+    let child
+    let timer
+    let onAbort
+
+    try {
+      child = spawnProcess(bin, OMP_RPC_ARGS, {
+        cwd,
+        env,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // A POSIX process group lets the default kill reach descendants.
+        detached: process.platform !== 'win32',
+      })
+      if (!child || typeof child.on !== 'function' || !child.stdout || !child.stdin) {
+        throw new Error('OMP RPC spawner did not return a child process with stdio')
+      }
+
+      const catalog = await new Promise((resolve, reject) => {
+        let settled = false
+        let buffer = ''
+        let stderr = ''
+        let version
+
+        const finish = (error, value) => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeout(timer)
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+          if (error) reject(error)
+          else resolve(value)
+        }
+
+        const accept = (message) => {
+          let commands
+          try {
+            commands = parseCatalog(message)
+          } catch (error) {
+            finish(error)
+            return true
+          }
+          if (commands.length === 0) return false
+          version = versionFromMessage(message) || version
+          if (version === undefined && typeof readVersion === 'function') {
+            try {
+              const detected = readVersion()
+              if (typeof detected === 'string' && detected.trim().length > 0) {
+                version = detected.trim()
+              }
+            } catch {
+              // Version is optional; a probe failure must not fail the catalog.
+            }
+          }
+          const result = {
+            provider: OMP_PROVIDER,
+            commands,
+            fetchedAt: now(),
+          }
+          if (version !== undefined) result.version = version
+          finish(null, result)
+          return true
+        }
+
+        const handle = (message) => {
+          if (!message || typeof message !== 'object') return
+          if (message.type === 'ready') {
+            version = versionFromMessage(message) || version
+            return
+          }
+          if (message.type === 'available_commands_update') {
+            accept(message)
+            return
+          }
+          if (message.type === 'response' && message.id === OMP_CATALOG_ID) {
+            if (message.success === false) {
+              finish(new Error(`omp RPC get_available_commands failed: ${errorText(message.error)}`))
+              return
+            }
+            if (!accept(message)) {
+              finish(new Error('omp RPC get_available_commands returned no commands'))
+            }
+          }
+        }
+
+        child.stdout.setEncoding?.('utf8')
+        child.stderr?.setEncoding?.('utf8')
+
+        child.stdout.on('data', (chunk) => {
+          buffer += String(chunk)
+          let index
+          while ((index = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, index).trim()
+            buffer = buffer.slice(index + 1)
+            if (!line) continue
+            let message
+            try { message = JSON.parse(line) } catch { continue }
+            handle(message)
+            if (settled) return
+          }
+        })
+
+        child.stderr?.on('data', (chunk) => {
+          stderr = (stderr + String(chunk)).slice(-4_000)
+        })
+
+        child.on('error', (error) => {
+          finish(new Error(`failed to start omp RPC: ${errorText(error)}`))
+        })
+
+        child.on('close', (code, closeSignal) => {
+          if (settled) return
+          const reason = code ?? closeSignal ?? 'unknown'
+          const detail = stderr.trim() ? `: ${stderr.trim()}` : ''
+          finish(new Error(`omp RPC exited before returning the command catalog (exit ${reason})${detail}`))
+        })
+
+        if (signal) {
+          onAbort = () => finish(abortError(signal))
+          if (signal.aborted) {
+            onAbort()
+            return
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+
+        timer = setTimeout(() => {
+          finish(new Error(`omp RPC catalog request timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+
+        if (settled) return
+        try {
+          child.stdin.write(`${JSON.stringify({ type: 'get_available_commands', id: OMP_CATALOG_ID })}\n`)
+        } catch (error) {
+          finish(new Error(`failed to write omp RPC catalog request: ${errorText(error)}`))
+        }
+      })
+
+      return catalog
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+      if (child) {
+        try { await killTree(child) } catch { /* cleanup must not mask the result */ }
+      }
+    }
+  }
+}
+
+/**
+ * Load the OMP command catalog over RPC.
+ *
+ * Accepts both `loadCatalog(signal)` (the OMP bridge shape) and
+ * `loadCatalog(provider, signal)` (the `ProviderBridge`/cache loader shape).
+ *
+ * @param {AbortSignal | string} [providerOrSignal]
+ * @param {AbortSignal} [maybeSignal]
+ * @returns {Promise<{ provider: string, commands: Array<object>, fetchedAt: number, version?: string }>}
+ */
+export async function loadCatalog(providerOrSignal, maybeSignal) {
+  const bin = defaultOmpBinary()
+  return createOmpCatalogLoader({
+    bin,
+    readVersion: () => readOmpVersion(bin),
+  })(providerOrSignal, maybeSignal)
+}
