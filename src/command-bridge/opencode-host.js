@@ -399,7 +399,23 @@ export function createManagedOpencodeBridge(options = {}) {
 
   async function preflightCommand(input = {}) {
     const key = keyFor(input)
-    return inner.preflightCommand({ ...input, catalog: stateFor(key) })
+    try {
+      return await inner.preflightCommand({ ...input, catalog: stateFor(key) })
+    } catch (error) {
+      // Keep the OpenCode-specific catalog-only prefix that distinguishes a
+      // missing server/TUI runner from a generic command failure. The original
+      // actionable reason stays in the message.
+      if (
+        error instanceof Error
+        && !error.message.startsWith('OpenCode server/PTY not configured:')
+        && /TUI-aware PTY runner|pty\.tui/.test(error.message)
+      ) {
+        const wrapped = new Error(`OpenCode server/PTY not configured: ${error.message}`)
+        wrapped.cause = error
+        throw wrapped
+      }
+      throw error
+    }
   }
 
   function refreshCatalog({ dshSessionId, update } = {}) {
