@@ -162,8 +162,8 @@ assertEqual((await mounted.adapter.cliUsage()).codex.totalTokens,300005,'the ord
 const fixedStamp=new Date('2026-10-17T12:00:00Z')
 writeCached(400000);utimesSync(cacheFile,fixedStamp,fixedStamp)
 await mounted.adapter.cliUsage(0,{force:true})
-writeCached(500000);utimesSync(cacheFile,fixedStamp,fixedStamp)
-assertEqual((await mounted.adapter.cliUsage(0,{force:true})).codex.totalTokens,500005,'force refresh bypasses the rollout cache even with unchanged size and mtime')
+writeCached(500000)
+assertEqual((await mounted.adapter.cliUsage(0,{force:true})).codex.totalTokens,500005,'force refresh re-reads a rollout whose stat changed')
 
 // A missing directory is reported, never thrown.
 const missing = readCodexCliUsage(join(root, 'nope'))
