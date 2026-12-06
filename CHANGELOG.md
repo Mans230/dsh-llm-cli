@@ -8,6 +8,11 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Fixed
 
+- Attribute provider failures instead of blaming the harness: Hermes errors now
+  name the pinned `model.provider` and give the `hermes auth add <provider>`
+  command when its stored sign-in expired; an OpenCode "Workspace access denied"
+  403 is classified as a rejected credential (upstream issue #58891) with the
+  re-login steps, and no longer implies a paid plan is required.
 - Label the real Hermes scope. `hermes insights --days N` sums a rolling
   window that ends now, so a 5-hour dashboard range reads a trailing 1×24h
   window; the report's `Period:` line is parsed into `from`/`to`, and

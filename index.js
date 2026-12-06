@@ -3431,6 +3431,14 @@ function classifyFailure(message) {
   // A rejected flag is a configuration mistake; repeating the same request
   // cannot fix it, so it must not read as a transient provider failure.
   if (/unrecognized (?:option|argument)|unknown (?:option|flag|argument)|invalid (?:value|option|argument|flag)|unexpected argument/i.test(message)) return 'configuration'
+  // Provider-side billing exhaustion is distinct from quota windows: the
+  // account is out of balance or lacks the plan for this model.
+  if (/\b1113\b|insufficient balance|no resource package/i.test(message)) return 'provider-billing'
+  // A stored sign-in that expired needs a fresh login, not a new plan.
+  if (/no access token found|invalid refresh token|invalid_grant|relogin_required/i.test(message)) return 'provider-auth-expired'
+  // OpenCode rejects a stored Console credential server-side (issue #58891);
+  // free and paid models fail alike until the credential is replaced.
+  if (/workspace access denied/i.test(message)) return 'credential-rejected'
   if (/free usage limit|weekly limit|insufficient.quota|quota exhausted/i.test(message)) return 'quota'
   if (/not signed in|unauthenticated|unauthorized|HTTP 401/i.test(message)) return 'sign-in'
   if (/subscription|billing|payment|insufficient (credit|balance)|HTTP 402|HTTP 403/i.test(message)) return 'account-access'
@@ -3443,6 +3451,9 @@ const FAILURE_HINTS = {
   quota: 'Switch models or wait for quota to reset.',
   'sign-in': 'Check the CLI sign-in on the Harness host.',
   'account-access': 'Check model access and the provider plan for this account.',
+  'provider-billing': 'The provider this route is pinned to rejected the request for lack of balance or plan; a funded account elsewhere is used only when the CLI points at it.',
+  'provider-auth-expired': 'The CLI\'s stored sign-in has expired; re-authenticate on the Harness host, then send the message again.',
+  'credential-rejected': 'The provider rejected the stored CLI credential (known OpenCode issue #58891). Re-login with `opencode auth logout opencode <credential-id>` then `opencode auth login opencode --method device`; free models need only a free account, not a subscription.',
   'rate-limit': 'Wait before trying again, or choose another model.',
   upstream: 'Check the provider or gateway connection before retrying.',
   configuration: 'Fix the route arguments or configured binary for this provider; sending the same request again will not help.',
@@ -3619,6 +3630,25 @@ class CliAdapter {
   }
 
   /**
+   * Name the provider a Hermes failure was charged to, and the re-login command
+   * when the stored sign-in is the thing that expired. Other routes keep their
+   * own guidance.
+   */
+  failureAttribution(provider, failure) {
+    if (provider !== 'hermes' || (failure !== 'provider-billing' && failure !== 'provider-auth-expired')) return ''
+    const config = readHermesConfig(this.config.providers.hermes)
+    const pinned = config?.modelProvider
+    if (failure === 'provider-billing' && pinned) {
+      return `Hermes is pinned to provider "${pinned}" (model.provider); a different funded account is used only when that setting points at it.`
+    }
+    if (failure === 'provider-auth-expired') {
+      const target = pinned || 'nous'
+      return `The stored sign-in for the pinned provider "${target}" has expired; run \`hermes auth add ${target}\` on the Harness host.`
+    }
+    return ''
+  }
+
+  /**
    * Explain a turn that produced no text. A signed-out CLI is the common cause
    * and the one case the plugin can act on: it starts the CLI's own sign-in and
    * reports the page and code the human must confirm, so the next attempt works.
@@ -3645,13 +3675,16 @@ class CliAdapter {
     }
     const reported = stderrDetail(provider, stderr)
     const detail = reported ? `The CLI reported: ${reported}` : ''
-    const hint = classifyFailure(reported) === 'configuration'
+    const failure = classifyFailure(reported)
+    const hint = failure === 'configuration'
       ? `Fix providers.${provider} arguments or its configured binary; sending the same request again will not help.`
-      : RETRY_ADVICE
+      : FAILURE_HINTS[failure] ?? RETRY_ADVICE
+    const attribution = this.failureAttribution(provider, failure)
     return [
       `llm-cli: "${route.displayName}" produced no reply (exit ${exit?.code ?? 'null'}), so there is no answer to show.`,
       detail,
       hint,
+      attribution,
     ].filter(Boolean).join(' ')
   }
 
@@ -4619,14 +4652,19 @@ class CliAdapter {
       }
 
       if (cliError || (text.length > 0 && exit?.code !== 0)) {
-        const detail = cliError || stderrDetail(provider, stderr) || 'the CLI did not complete'
+        const reported = stderrDetail(provider, stderr)
+        // A generic terminal-exit error must not hide the CLI's own reason.
+        const detail = cliError && reported && !cliError.includes(reported)
+          ? `${cliError}: ${reported}`
+          : cliError || reported || 'the CLI did not complete'
         const failure = classifyFailure(detail)
         const hint = failure === 'configuration'
           ? `Fix providers.${provider} arguments or its configured binary; sending the same request again will not help.`
           : FAILURE_HINTS[failure]
+        const attribution = this.failureAttribution(provider, failure)
         const message = `llm-cli: "${route.displayName}" failed (exit ${exit?.code ?? 'null'}): ${detail}`
         this.recordFailure(provider, options.model, turnStartedAt, message, retryAt)
-        throw new Error([message, retryAt ? `Retry after ${new Date(retryAt).toISOString()}.` : hint].filter(Boolean).join(' '))
+        throw new Error([message, retryAt ? `Retry after ${new Date(retryAt).toISOString()}.` : hint, attribution].filter(Boolean).join(' '))
       }
 
       if (text.length === 0 && finalTextFromMessage.length > 0 && exit?.code === 0) text = finalTextFromMessage
