@@ -52,7 +52,7 @@ function Limit({ title, used, detail, note }) {
   return <div className="du-limit"><div className="du-row"><strong>{title}</strong><span>{known ? `${Math.round(percentage)}% used` : 'Usage not reported'}</span></div>{known ? <div className="du-limit-track" role="meter" aria-label={title} aria-valuenow={percentage} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${percentage}%`, background: percentage >= 90 ? 'var(--du-danger)' : percentage >= 70 ? 'var(--du-warning)' : 'var(--du-blue)' }}/></div> : <div className="du-limit-track" aria-hidden="true"><span style={{ width: '100%', background: 'var(--du-border)' }}/></div>}<p>{detail}</p>{note && <p>{note}</p>}</div>
 }
 
-export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false, onRefresh, auto = true, onAutoChange, providerStatus = [] }) {
+export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false, onRefresh, auto = true, onAutoChange, providerStatus = [], providerActions = {}, onProviderAction = null, canManage = false }) {
   const [provider, setProvider] = React.useState('all')
   const [model, setModel] = React.useState('all')
   const [metric, setMetric] = React.useState('totalTokens')
@@ -90,8 +90,26 @@ export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false
     <header className="du-header"><div><div className="du-product"><Terminal size={15}/>DeepSeek Harness / CLI analytics</div><h1>Usage, in focus.</h1><p>Explore your CLIs, models, and recorded usage.</p></div><Button variant="outline" onClick={onRefresh} disabled={refreshing} aria-label="Refresh usage"><RefreshCw size={14} className={refreshing ? 'du-spinning' : ''}/>{refreshing ? 'Refreshing…' : 'Refresh'}</Button></header>
     <section className="du-readiness" aria-label="Provider status">{(data.routes ?? []).map(route => {
       const installed = providerStatus.find(item => item.id === route.id)?.installed
-      const status = installed === false ? 'CLI not installed' : route.signedIn === true ? 'Signed in' : route.signInOptional ? 'Free models need no sign-in' : route.signedIn === false ? 'Signed out' : 'Sign-in status unknown'
-      return <div key={route.id}><strong>{route.displayName || CLI_NAMES[route.id]}</strong><span>{status}</span>{installed === false ? <small>Install the CLI under Host management.</small> : route.signedIn === false && !route.signInOptional ? <small>Sign in on the Harness host under Host management.</small> : null}</div>
+      const action = providerActions[route.id] ?? {}
+      const signedIn = typeof action.signedIn === 'boolean' ? action.signedIn : route.signedIn
+      const status = installed === false ? 'CLI not installed' : signedIn === true ? 'Signed in' : route.signInOptional ? 'Free models need no sign-in' : signedIn === false ? 'Signed out' : 'Sign-in status unknown'
+      const busy = action.busy === true
+      return <div key={route.id}>
+        <strong>{route.displayName || CLI_NAMES[route.id]}</strong>
+        <span>{status}</span>
+        {installed === false ? <small>Install the CLI under Host management.</small> : null}
+        {!canManage && installed !== false && route.signedIn === false && !route.signInOptional ? <small>Sign in on the Harness host under Host management.</small> : null}
+        {canManage && installed !== false ? <span className="du-provider-actions">
+          {signedIn !== true && !action.pending ? <Button variant="outline" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'signin')}>{route.signInOptional ? 'Sign in for paid models' : 'Sign in'}</Button> : null}
+          {signedIn === true ? <Button variant="outline" size="sm" disabled={busy} onClick={() => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName || CLI_NAMES[route.id]} on the host?`)) onProviderAction?.(route.id, 'signout') }}>Sign out</Button> : null}
+          {action.pending ? <Button variant="ghost" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'cancel')}>Cancel sign-in</Button> : null}
+          {action.url ? <a href={action.url} target="_blank" rel="noreferrer">Open sign-in page</a> : null}
+          {action.code ? <small>Code: <b>{action.code}</b></small> : null}
+          {action.pending ? <small>Waiting for browser approval.</small> : null}
+          {action.output ? <small>{action.output}</small> : null}
+          {action.error ? <small role="alert">{action.error}</small> : null}
+        </span> : null}
+      </div>
     })}</section>
     {freeLimitFailures.map(entry => <p className="du-scope-warning" key={entry.model}>{entry.model} hit its free usage limit on its last recorded request ({stamp(entry.at)}). Choose another model if it still fails.{entry.retryAt > Date.now() ? ` Provider retry time: ${stamp(entry.retryAt)}.` : ''}</p>)}
     <div className="du-filterbar"><div className="du-scope-tabs" role="group" aria-label="CLI filter">{['all', ...Object.keys(CLI_NAMES)].map(id => <Button key={id} variant="ghost" size="sm" aria-pressed={provider === id} onClick={() => setScope(id)}>{id === 'all' ? 'All CLIs' : CLI_NAMES[id]}</Button>)}</div><div className="du-periods" role="group" aria-label="Time range">{WINDOWS.map(window => <Button key={window.label} variant="ghost" size="sm" aria-pressed={days === window.value} onClick={() => onDaysChange?.(window.value)}>{window.label}</Button>)}</div></div>

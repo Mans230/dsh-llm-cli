@@ -9,7 +9,7 @@
  *   codex    one Codex-shaped JSONL turn
  *   fail     a non-zero exit with an auth error on stderr
  */
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -49,6 +49,10 @@ if (cmd === 'login') {
 } else if (cmd === 'fail') {
   process.stderr.write('Error: not authenticated. Run grok login to continue.\n')
   process.exit(1)
+} else if (cmd === 'logout') {
+  rmSync(flag, { force: true })
+  process.stdout.write('Logged out.\n')
+  process.exit(0)
 } else if (cmd === 'models') {
   if (existsSync(flag)) {
     process.stdout.write('You are logged in with grok.com.\n\nDefault model: grok-4.7\n')

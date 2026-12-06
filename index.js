@@ -5063,6 +5063,181 @@ function buildSubagentTool(subagents, routeNames) {
 }
 
 /**
+ * The provider a route's sign-in command targets, so sign-out removes the same
+ * credential instead of guessing from an unrelated default.
+ */
+function loginProviderFromArgs(args, suffix = '') {
+  if (!Array.isArray(args)) return undefined
+  if (suffix) {
+    const match = args.find((arg) => typeof arg === 'string' && arg.endsWith(suffix))
+    if (match) return match.slice(0, -suffix.length)
+  }
+  const index = args[0] === 'auth' && args[1] === 'add' ? 2 : 1
+  return typeof args[index] === 'string' && !args[index].startsWith('-') ? args[index].replace(/-device$/, '') : undefined
+}
+
+async function hermesLogout(route, io) {
+  const loginProvider = loginProviderFromArgs(
+    Array.isArray(route?.loginArgs) ? route.loginArgs : ['auth', 'add', 'openai-codex', '--type', 'oauth', '--no-browser'],
+  )
+  const configured = readHermesConfig(route)?.modelProvider
+  const providers = [...new Set([loginProvider, configured]
+    .filter((value) => typeof value === 'string' && value.trim().length > 0)
+    .map((value) => value.trim()))]
+  if (providers.length === 0) providers.push('openai-codex')
+  const signedOut = []
+  for (const provider of providers) {
+    const result = await io.runCapture(['auth', 'logout', provider])
+    const text = stripAnsi(`${result.stdout}\n${result.stderr}`)
+    if (result.code === 0 && !/no auth state|not (?:logged in|signed in)|no credentials|not configured/i.test(text)) {
+      signedOut.push(provider)
+    }
+  }
+  return {
+    removed: signedOut.length,
+    output: signedOut.length > 0
+      ? `Signed out Hermes provider${signedOut.length === 1 ? '' : 's'} ${signedOut.join(', ')}.`
+      : 'No matching Hermes credential was found; another provider may still be signed in.',
+  }
+}
+
+/**
+ * Read the credentials `opencode auth list` reports. Sign-out has to name each
+ * account explicitly; the CLI's account picker is interactive.
+ */
+function opencodeStoredCredentials(out) {
+  const rows = []
+  for (const raw of stripAnsi(out).split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || /^integration\b/i.test(line) || /^target\b/i.test(line)) continue
+    const columns = line.split(/\s{2,}/)
+    if (columns.length >= 3 && /\bstored\b/i.test(columns[columns.length - 1])) {
+      rows.push({ target: columns[0], credential: columns[1] })
+    }
+  }
+  return rows
+}
+
+async function opencodeLogout(route, io) {
+  const listed = await io.runCapture(['auth', 'list'])
+  if (listed.code !== 0) throw new Error(`llm-cli: opencode auth list failed (exit ${listed.code ?? 'unknown'})`)
+  const rows = opencodeStoredCredentials(listed.stdout)
+  if (rows.length === 0) return { removed: 0, output: 'No stored OpenCode credentials.' }
+  for (const row of rows) {
+    const result = await io.runCapture(['auth', 'logout', row.target, row.credential])
+    if (result.code !== 0) {
+      const detail = stripAnsi(`${result.stdout}\n${result.stderr}`).trim().slice(-400)
+      throw new Error(`llm-cli: OpenCode could not sign out "${row.target}" (${row.credential})${detail ? `: ${detail}` : ''}`)
+    }
+  }
+  return { removed: rows.length, output: `Signed out ${rows.length} OpenCode credential${rows.length === 1 ? '' : 's'}.` }
+}
+
+/**
+ * Drive omp's JSON-lines RPC mode. omp has no CLI logout verb; its own
+ * `/logout` flow is exposed as the get_logout_accounts/logout RPC pair.
+ */
+function ompRpcSession(route, cwd, run, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    let child
+    try {
+      child = spawnCommand(route, ['--mode', 'rpc', '--no-session'], {
+        cwd, windowsHide: true, env: process.env, stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (error) {
+      reject(error)
+      return
+    }
+    let buffer = ''
+    let nextId = 0
+    let settled = false
+    const pending = new Map()
+    let readyResolve
+    let readyReject
+    const ready = new Promise((res, rej) => { readyResolve = res; readyReject = rej })
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try { if (child.exitCode === null) killProcessTree(child) } catch { /* already gone */ }
+      if (error) reject(error)
+      else resolve(value)
+    }
+    const timer = setTimeout(() => finish(new Error('llm-cli: omp sign-out timed out')), timeoutMs)
+    child.on('error', (error) => { readyReject(error); finish(error) })
+    child.on('close', (code) => {
+      if (settled) return
+      const error = new Error(`llm-cli: omp exited during sign-out (exit ${code ?? 'unknown'})`)
+      readyReject(error)
+      finish(error)
+    })
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', () => {})
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk
+      let index
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, index).trim()
+        buffer = buffer.slice(index + 1)
+        if (!line) continue
+        let message
+        try { message = JSON.parse(line) } catch { continue }
+        if (message?.type === 'ready') { readyResolve(); continue }
+        if (message?.type === 'response' && pending.has(message.id)) {
+          const entry = pending.get(message.id)
+          pending.delete(message.id)
+          if (message.success === false) entry.reject(new Error(message.error?.message ?? String(message.error ?? 'omp request failed')))
+          else entry.resolve(message.data)
+        }
+      }
+    })
+    const send = (command) => new Promise((res, rej) => {
+      const id = `req_${++nextId}`
+      pending.set(id, { resolve: res, reject: rej })
+      try {
+        child.stdin.write(`${JSON.stringify({ ...command, id })}\n`)
+      } catch (error) {
+        pending.delete(id)
+        rej(error)
+      }
+    })
+    ready.then(() => run(send)).then((value) => finish(null, value), (error) => finish(error))
+  })
+}
+
+async function ompLogout(route, io) {
+  const model = readOmpDefaultModel(route)
+  const loginProvider = loginProviderFromArgs(
+    Array.isArray(route?.loginArgs) ? route.loginArgs : ['login', 'openai-codex-device'],
+    '-device',
+  )
+  const provider = loginProvider
+    || (typeof model === 'string' && model.includes('/') ? model.slice(0, model.indexOf('/')) : '')
+    || route.provider
+    || 'openai-codex'
+  return ompRpcSession(route, io.cwd, async (send) => {
+    const data = await send({ type: 'get_logout_accounts', providerId: provider })
+    const accounts = Array.isArray(data?.accounts) ? data.accounts : []
+    if (accounts.length === 0) return { removed: 0, output: `No stored ${provider} credentials.` }
+    let removed = 0
+    const warnings = []
+    for (const account of accounts) {
+      if (!Number.isInteger(account?.credentialId)) continue
+      try {
+        const result = await send({ type: 'logout', providerId: provider, credentialId: account.credentialId })
+        if (result?.signOutError) warnings.push(result.signOutError)
+        removed += 1
+      } catch (error) {
+        warnings.push(String(error?.message ?? error))
+      }
+    }
+    if (removed === 0) throw new Error(`llm-cli: omp could not sign out ${provider}${warnings.length ? `: ${warnings.join(' ')}` : ''}`)
+    return { removed, output: `Signed out ${removed} ${provider} credential${removed === 1 ? '' : 's'}.${warnings.length ? ` ${warnings.join(' ')}` : ''}` }
+  }, 90000)
+}
+
+/**
  * Per-route CLI sign-in commands and signed-in detection. The CLI owns the
  * credential (it writes its own config), so the plugin only drives the login
  * and reports what the human must do.
@@ -5070,6 +5245,7 @@ function buildSubagentTool(subagents, routeNames) {
 const LOGIN = {
   opencode: {
     loginArgs: ['auth', 'login', 'opencode', '--method', 'device', '--standalone'],
+    logout: opencodeLogout,
     statusArgs: ['auth', 'list'],
     signedIn: (out) => /\bstored\b|\boauth\b|\bapi[- ]key\b|\benv\b/i.test(out) && !/no (?:authenticated )?integrations|0 credentials|not authenticated/i.test(out),
     note: 'OpenCode free models need no sign-in; this is only for a paid OpenCode account.',
@@ -5077,6 +5253,7 @@ const LOGIN = {
   },
   grok: {
     loginArgs: ['login', '--device-auth'],
+    logoutArgs: ['logout'],
     statusArgs: ['models'],
     // `grok models` prints its list to stdout while CLI warnings land on
     // stderr, so a signed-out-sounding stderr line must not veto the anchor.
@@ -5094,6 +5271,7 @@ const LOGIN = {
   },
   codex: {
     loginArgs: ['login', '--device-auth'],
+    logoutArgs: ['logout'],
     statusArgs: ['login', 'status'],
     signedIn: (out) => /logged in|signed in|authenticated/i.test(out) && !/not logged in|not signed in|no credentials/i.test(out),
     note: 'Signs in with your ChatGPT account using a device code (uses your Codex subscription).',
@@ -5102,6 +5280,7 @@ const LOGIN = {
     // omp aggregates many providers; openai-codex is the default sign-in here.
     // A profile can override loginArgs to use `anthropic`, `xai-oauth`, etc.
     loginArgs: ['login', 'openai-codex-device'],
+    logout: ompLogout,
     statusArgs: ['models', '--json'],
     // omp can write config/extension warnings to stderr after printing the
     // catalog; the JSON probe must read stdout alone.
@@ -5121,6 +5300,9 @@ const LOGIN = {
     // Hermes aggregates many providers. The default signs in to the Codex
     // device flow; a profile can override loginArgs for another provider.
     loginArgs: ['auth', 'add', 'openai-codex', '--type', 'oauth', '--no-browser'],
+    // Sign-out tries the provider this route signs in with, then Hermes'
+    // configured model provider when they differ.
+    logout: hermesLogout,
     // The default `status` prints a one-screen summary whose provider list has
     // no ✓ rows; --full prints the per-provider rows this predicate reads.
     statusArgs: ['status', '--full'],
@@ -5349,6 +5531,8 @@ class SignInManager {
       route,
       login,
       loginArgs: route.loginArgs ?? login.loginArgs,
+      logout: route.logout ?? login.logout,
+      logoutArgs: route.logoutArgs ?? login.logoutArgs,
       statusArgs: route.statusArgs ?? login.statusArgs,
       signedIn: route.signedIn ?? login.signedIn,
       signedInStdout: route.signedInStdout ?? login.signedInStdout === true,
@@ -5369,6 +5553,45 @@ class SignInManager {
     // A status probe must both succeed and identify an authenticated account.
     // OpenCode's negative-text predicate alone also accepts empty/error output.
     return { signedIn: code === 0 && signedIn(signedInStdout ? stdout : text), text: text.trim(), error: this.failures.get(provider) ?? '' }
+  }
+
+  /**
+   * Remove the credentials this route's CLI stored on the host. This is the
+   * user-facing counterpart to start(): the CLI still owns the credential, and
+   * the caller only sees the device instruction or the result.
+   */
+  async signOut(provider) {
+    const { route, logout, logoutArgs } = this.routeFor(provider)
+    if (typeof logout !== 'function' && !logoutArgs) {
+      throw new Error(`llm-cli: no sign-out is known for provider "${provider}"`)
+    }
+    const io = {
+      cwd: this.config.cwd,
+      runCapture: (args, options = {}) => runCapture(route, args, {
+        cwd: this.config.cwd,
+        timeoutMs: 30000,
+        env: process.env,
+        ...options,
+      }),
+    }
+    let result
+    if (typeof logout === 'function') {
+      result = await logout(route, io)
+    } else {
+      const args = typeof logoutArgs === 'function' ? logoutArgs(route) : logoutArgs
+      if (!Array.isArray(args) || args.length === 0 || args.some((arg) => typeof arg !== 'string')) {
+        throw new Error(`llm-cli: "${provider}" sign-out has no valid command`)
+      }
+      const completed = await io.runCapture(args)
+      if (completed.code !== 0) {
+        const detail = stripAnsi(`${completed.stdout}\n${completed.stderr}`).trim().slice(-500)
+        throw new Error(`llm-cli: "${provider}" sign-out failed (exit ${completed.code ?? 'unknown'})${detail ? `: ${detail}` : ''}`)
+      }
+      result = { removed: 1, output: stripAnsi(`${completed.stdout}\n${completed.stderr}`).trim().slice(-600) }
+    }
+    this.failures.delete(provider)
+    const status = await this.status(provider)
+    return { ...result, signedIn: status.signedIn }
   }
 
   /**
@@ -7230,9 +7453,19 @@ export function apply(ctx, config) {
       child.webServer.register({
         kind: 'exact', path: '/llm-cli/setup.json',
         handler: async (request, response) => {
-          response.writeHead(isLoopbackRequest(request) ? 200 : 403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-          if (!isLoopbackRequest(request)) { response.end(JSON.stringify({ error: 'CLI setup is available on the host only' })); return }
-          response.end(JSON.stringify({ actionToken: updates.actionToken, autoInstall: normalized.autoInstall,
+          // The host always may manage its CLIs. A remote owner may sign in,
+          // sign out, check status and cancel with the dashboard token, but
+          // installation stays on the host.
+          const local = isLoopbackRequest(request)
+          const auth = local ? { ok: true } : authorizeDashboard(request, normalized.dashboardToken)
+          const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+          if (auth.setCookie) headers['set-cookie'] = auth.setCookie
+          response.writeHead(auth.ok ? 200 : 403, headers)
+          if (!auth.ok) {
+            response.end(JSON.stringify({ error: auth.code === 'dashboard-token-required' ? 'Dashboard token required for remote sign-in' : 'CLI setup is available on the host only' }))
+            return
+          }
+          response.end(JSON.stringify({ actionToken: updates.actionToken, autoInstall: normalized.autoInstall, remote: !local,
             providers: Object.keys(normalized.providers).map(id => ({ id, ...setup.status(id) })) }))
         },
       }),
@@ -7240,16 +7473,22 @@ export function apply(ctx, config) {
         kind: 'exact', path: '/llm-cli/setup',
         handler: async (request, response) => {
           const reply = (code, value) => { response.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); response.end(JSON.stringify(value)) }
+          const local = isLoopbackRequest(request)
+          const dashboard = local ? { ok: true } : authorizeDashboard(request, normalized.dashboardToken)
           const token = request?.headers?.['x-llm-cli-setup']
-          if (!isLoopbackRequest(request) || typeof token !== 'string' || token !== updates.actionToken) { reply(403, { error: 'Host setup action token required' }); return }
+          if (!dashboard.ok || typeof token !== 'string' || token !== updates.actionToken) { reply(403, { error: 'Host setup action token required' }); return }
           if (request.method !== 'POST') { reply(405, { error: 'Use POST' }); return }
           try {
             const body = JSON.parse(await readRequestBody(request))
             const provider = body.provider
             setup.route(provider)
+            // Credential actions are safe for a remote owner holding the
+            // dashboard token; installing a binary stays on the host.
+            if (!local && !['signin', 'signout', 'status', 'cancel'].includes(body.action)) { reply(403, { error: 'Install actions run on the host only' }); return }
             let result
             if (body.action === 'install') result = await setup.ensure(provider, { manual: true })
             else if (body.action === 'cancel') result = { cancelled: manager.cancel(provider) }
+            else if (body.action === 'signout') result = await manager.signOut(provider)
             else if (body.action === 'signin') {
               const before = await manager.status(provider)
               result = before.signedIn ? { signedIn: true } : { signedIn: false, pending: true, ...await manager.start(provider) }

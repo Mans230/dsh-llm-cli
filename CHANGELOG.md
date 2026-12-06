@@ -4,6 +4,18 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Sign in and sign out directly from the dashboard's provider status row and
+  from Host management. Sign-in starts the CLI's own device flow; sign-out
+  removes the stored credential through the CLI (`codex logout`,
+  `grok logout`, `hermes auth logout`, `opencode auth logout` for each saved
+  account, and omp's own RPC logout for its configured provider). A remote owner
+  holding the dashboard token gets the same controls; installing a binary stays
+  host-only.
+
 ## [0.8.4]
 
 ### Fixed
