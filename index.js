@@ -52,9 +52,11 @@ const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000
 /** Model-limit lookups read the CLI's own cache; a short TTL keeps them cheap. */
 const LIMITS_TTL_MS = 60 * 1000
 /** A sign-in probe spawns the CLI, so the dashboard reuses a recent answer. */
-const ROUTE_FACTS_TTL_MS = 30 * 1000
+// The dashboard refreshes every 30 s; probing every refresh re-spawns slow CLIs.
+const ROUTE_FACTS_TTL_MS = 5 * 60 * 1000
 /** Reading the CLIs' own usage (grok session files, `opencode stats`) is cached. */
-const CLI_USAGE_TTL_MS = 60 * 1000
+// Usage accounting changes slowly; keep it warm across several page refreshes.
+const CLI_USAGE_TTL_MS = 5 * 60 * 1000
 /** The Grok CLI records cost in ticks of 1e-10 USD. */
 const TICKS_PER_USD = 1e10
 /** How long a device-code sign-in may wait for a human before it is closed. */
