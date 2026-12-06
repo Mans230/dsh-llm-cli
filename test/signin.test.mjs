@@ -64,7 +64,7 @@ rmSync(rejectedFile,{force:true})
 const manager = new SignInManager({
   cwd: here,
   providers: {
-    grok: { bin: process.execPath, loginArgs: [stub, 'login'], statusArgs: [stub, 'models'] },
+    grok: { bin: process.execPath, loginArgs: [stub, 'login', flag], statusArgs: [stub, 'models', flag] },
   },
 })
 

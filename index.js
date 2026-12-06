@@ -105,6 +105,32 @@ function hermesHomePath(...parts) {
 }
 
 /**
+ * Read-only probes only need enough environment to find the CLI and its own
+ * config, so they must not inherit the harness's whole environment: that would
+ * hand every API key and token to a child that only prints a report.
+ *
+ * Kept on purpose: PATH/PATHEXT/ComSpec/SystemRoot let Windows resolve a
+ * launcher, TEMP/TMP let it write a socket or lock file, HOME/USERPROFILE
+ * locate a POSIX profile. The CLI's own config roots are kept too:
+ * HERMES_HOME (Hermes' override), LOCALAPPDATA/APPDATA (the Windows default
+ * install and config root) and XDG_CONFIG_HOME/XDG_DATA_HOME (POSIX).
+ */
+const PROBE_ENV_KEYS = [
+  'PATH', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'ComSpec', 'COMSPEC',
+  'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE',
+  'LOCALAPPDATA', 'APPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+  'HERMES_HOME', 'HERMES_CONFIG', 'HERMES_CONFIG_DIR', 'HERMES_PROFILE',
+]
+
+function probeEnv(source = process.env) {
+  const env = {}
+  for (const key of PROBE_ENV_KEYS) {
+    if (typeof source[key] === 'string') env[key] = source[key]
+  }
+  return env
+}
+
+/**
  * Candidate locations for the Codex CLI. The npm package ships a native
  * executable under a platform-specific vendor folder; the bare `codex` on PATH
  * is the `.cmd` shim, which Node cannot spawn without a shell, so the real
@@ -267,6 +293,16 @@ function defaultRoutes() {
         const args = ['chat', ...query, '--format', 'stream-json', '--oneshot', '-m', model, '--source', execution.source ?? 'tool']
         if (execution.provider) args.push('--provider', execution.provider)
         if (execution.effort) args.push('--reasoning', execution.effort)
+        // The harness SIGKILLs at timeoutMs; give Hermes a budget just inside
+        // that so it can wrap up and still emit its terminal result. Both flags
+        // are present in `hermes chat --help` (--run-budget SECONDS,
+        // --max-turns N); only pass them when a finite value is configured.
+        if (Number.isFinite(execution.timeoutMs) && execution.timeoutMs > 0) {
+          args.push('--run-budget', String(Math.max(1, Math.round((execution.timeoutMs * 0.9) / 1000))))
+        }
+        if (Number.isFinite(execution.maxTurns) && execution.maxTurns > 0) {
+          args.push('--max-turns', String(Math.floor(execution.maxTurns)))
+        }
         if (execution.yolo) args.push('--yolo')
         if (execution.images?.length) args.push('--image', execution.images[0])
         return args
@@ -1878,7 +1914,7 @@ async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
     ? configuredArgs(dayCount)
     : Array.isArray(configuredArgs) ? configuredArgs : ['insights', '--days', String(dayCount)]
   try {
-    const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs })
+    const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env: probeEnv() })
     if (code !== 0) {
       return {
         ...empty,
@@ -1898,7 +1934,7 @@ async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
  */
 async function readHermesQuotas(route, cwd, timeoutMs = 15000) {
   const args = Array.isArray(route?.quotaArgs) ? route.quotaArgs : ['usage', '--json']
-  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs })
+  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env: probeEnv() })
   if (code !== 0) {
     throw new Error(`hermes usage --json failed (exit ${code ?? 'null'})${stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : ''}`)
   }
@@ -2682,6 +2718,59 @@ function parseOmpLine(line) {
   return null
 }
 
+/** Where Hermes stores its profile config, most specific first. */
+function hermesConfigCandidates(route) {
+  if (typeof route?.configPath === 'string' && route.configPath.length > 0) return [route.configPath]
+  return [
+    hermesHomePath('config.yaml'),
+    localAppDataPath('hermes', 'config.yaml'),
+    profilePath('.hermes', 'config.yaml'),
+    process.env.XDG_CONFIG_HOME ? join(process.env.XDG_CONFIG_HOME, 'hermes', 'config.yaml') : undefined,
+  ].filter(Boolean)
+}
+
+/**
+ * Read only the two model keys the picker needs from Hermes' YAML config.
+ * A full YAML dependency would be overkill for `model.default` and
+ * `model.provider`; comments, quotes and a nested `model:` block are enough.
+ */
+function parseHermesConfigYaml(text) {
+  const result = {}
+  let section = ''
+  const scalar = (raw) => {
+    const value = String(raw ?? '').replace(/\s+#.*$/, '').trim()
+    return value.replace(/^(["'])(.*)\1$/, '$2').trim()
+  }
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    if (!raw.trim() || /^\s*#/.test(raw)) continue
+    const top = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(raw)
+    if (top && !/^\s/.test(raw)) {
+      section = top[1]
+      continue
+    }
+    const nested = /^\s+([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(raw)
+    if (!nested) continue
+    if (section !== 'model') continue
+    const key = nested[1]
+    if (key === 'default') result.modelDefault = scalar(nested[2])
+    if (key === 'provider') result.modelProvider = scalar(nested[2])
+  }
+  return result
+}
+
+/** Read the profile's config.yaml directly, so listing a model needs no CLI spawn. */
+function readHermesConfig(route) {
+  for (const file of hermesConfigCandidates(route)) {
+    try {
+      const parsed = parseHermesConfigYaml(readFileSync(file, 'utf8'))
+      if (parsed.modelDefault || parsed.modelProvider) return { ...parsed, path: file }
+    } catch {
+      /* missing or unreadable candidate; try the next one */
+    }
+  }
+  return null
+}
+
 /**
  * `hermes config get model.default --json` prints the configured default as a
  * JSON string. Older releases may print the raw YAML scalar instead, so both
@@ -3391,6 +3480,9 @@ class CliAdapter {
     this.routeFactsPending = undefined
     this.cliUsageCache = new Map()
     this.cliUsagePending = new Map()
+    // A failed quota probe is cached for the same TTL as a successful one, so
+    // every dashboard window does not spawn the CLI again just to fail.
+    this.quotaFailures = new Map()
   }
 
   /** Record a failed turn so the dashboard shows it beside the successful ones. */
@@ -3566,6 +3658,19 @@ class CliAdapter {
   async listModels(provider) {
     const route = this.config.providers[provider]
     if (!route) return []
+    if (provider === 'hermes' && modelEntries(route.models).length === 0) {
+      // The profile config already names the default model and its provider.
+      // Read it directly: `hermes config get` costs several seconds per picker
+      // refresh, while the file is local and authoritative. The CLI probe below
+      // remains the fallback when the file is absent or unparsable.
+      const config = readHermesConfig(route)
+      if (config?.modelProvider && !route.provider) route.provider = config.modelProvider
+      const [id] = config?.modelDefault ? parseHermesModelList(JSON.stringify(config.modelDefault)) : []
+      if (id) {
+        if (!route.defaultModel) route.defaultModel = id
+        return [{ provider, id, name: id }]
+      }
+    }
     if (provider === 'omp') {
       await this.loadOmpModelInfo()
       const configured = modelEntries(route.models)
@@ -3818,6 +3923,7 @@ class CliAdapter {
     }
     this.cliUsageCache.clear()
     this.cliUsagePending.clear()
+    this.quotaFailures.clear()
     this.routeFactsCache = undefined
     this.routeFactsPending = undefined
     this.codexLimitsCache = undefined
@@ -3953,12 +4059,21 @@ class CliAdapter {
     let hermesQuotasCheckedAt = 0
     let hermesQuotaError = ''
     const hermesQuotaProbe = this.config.providers.hermes
-      ? readHermesQuotas(this.config.providers.hermes, this.config.cwd).then((quotas) => {
-          hermesQuotas = quotas
-          hermesQuotasCheckedAt = Date.now()
-        }).catch((error) => {
-          hermesQuotaError = String(error?.message ?? error).slice(0, 300)
-        })
+      ? (async () => {
+          const cachedFailure = this.quotaFailures.get('hermes')
+          if (cachedFailure && Date.now() - cachedFailure.at < CLI_USAGE_TTL_MS) {
+            hermesQuotaError = cachedFailure.message
+            return
+          }
+          try {
+            hermesQuotas = await readHermesQuotas(this.config.providers.hermes, this.config.cwd)
+            hermesQuotasCheckedAt = Date.now()
+            this.quotaFailures.delete('hermes')
+          } catch (error) {
+            hermesQuotaError = String(error?.message ?? error).slice(0, 300)
+            this.quotaFailures.set('hermes', { at: Date.now(), message: hermesQuotaError })
+          }
+        })()
       : Promise.resolve()
 
     const opencodeProbe = this.config.providers.opencode
@@ -4229,6 +4344,8 @@ class CliAdapter {
         sandbox: route.sandbox,
         images,
         provider: route.provider,
+        timeoutMs: Number.isFinite(route.timeoutMs) && route.timeoutMs > 0 ? route.timeoutMs : this.config.timeoutMs,
+        maxTurns: route.maxTurns,
         yolo: route.yolo === true,
         source: route.source,
         ...selection,
@@ -4873,6 +4990,46 @@ function executablePath(bin) {
   return null
 }
 
+/**
+ * Download and verify the Hermes installer before anything executes it.
+ *
+ * An unverified installer script is arbitrary remote code running with the
+ * harness's privileges, so a configured SHA-256 is mandatory for every path
+ * that downloads and runs it automatically. Refusing loudly is better than
+ * silently trusting TLS, and the operator can always run the published
+ * installer by hand. Redirect and size checks are intentionally unchanged.
+ */
+async function downloadHermesInstaller(route, { fetchImpl = globalThis.fetch, signal } = {}) {
+  const expectedHash = typeof route?.installSha256 === 'string' ? route.installSha256.trim().toLowerCase() : ''
+  if (!expectedHash) {
+    throw new Error(
+      'llm-cli: refusing the automatic Hermes install because providers.hermes.installSha256 is not set. '
+      + 'Set the published 64-character SHA-256 digest, or run the installer manually from '
+      + 'https://hermes-agent.nousresearch.com/install.ps1 (PowerShell) or install.sh (POSIX).',
+    )
+  }
+  if (!/^[0-9a-f]{64}$/.test(expectedHash)) {
+    throw new Error('llm-cli: providers.hermes.installSha256 must be a 64-character SHA-256 hex digest')
+  }
+  const windows = process.platform === 'win32'
+  const url = typeof route?.installUrl === 'string' && route.installUrl.length > 0
+    ? route.installUrl
+    : `https://hermes-agent.nousresearch.com/install.${windows ? 'ps1' : 'sh'}`
+  const timeout = AbortSignal.timeout(30000)
+  const response = await fetchImpl(url, {
+    redirect: 'error',
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  })
+  if (!response.ok) throw new Error(`llm-cli: Hermes installer download failed (HTTP ${response.status})`)
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > 1024 * 1024) throw new Error('llm-cli: invalid Hermes installer download')
+  const script = await readBodyTextLimited(response, 1024 * 1024)
+  if (!script.length) throw new Error('llm-cli: invalid Hermes installer download')
+  const actualHash = createHash('sha256').update(script, 'utf8').digest('hex')
+  if (actualHash !== expectedHash) throw new Error('llm-cli: Hermes installer checksum does not match providers.hermes.installSha256')
+  return { script, expectedHash, url }
+}
+
 /** Installs only on the machine running this plugin, never through prompt text. */
 class CliSetupManager {
   constructor(config) {
@@ -4945,27 +5102,12 @@ class CliSetupManager {
         command = { bin: npm, args: ['install', '--prefix', root, '--no-audit', '--no-fund', '--package-lock=false', provider === 'codex' ? '@openai/codex' : '@opencode/cli'], binPath: defaultTarget }
       } else if (!command && provider === 'hermes') {
         const windows = process.platform === 'win32'
-        const url = `https://hermes-agent.nousresearch.com/install.${windows ? 'ps1' : 'sh'}`
-        const response = await fetch(url, {
-          redirect: 'error',
-          signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(30000)]),
-        })
-        if (!response.ok) throw new Error(`llm-cli: Hermes installer download failed (HTTP ${response.status})`)
-        const declared = Number(response.headers.get('content-length'))
-        if (Number.isFinite(declared) && declared > 1024 * 1024) throw new Error('llm-cli: invalid Hermes installer download')
-        const script = await readBodyTextLimited(response, 1024 * 1024)
-        if (!script.length) throw new Error('llm-cli: invalid Hermes installer download')
-        const expectedHash = typeof route.installSha256 === 'string' ? route.installSha256.trim().toLowerCase() : ''
-        if (expectedHash) {
-          if (!/^[0-9a-f]{64}$/.test(expectedHash)) throw new Error('llm-cli: providers.hermes.installSha256 must be a 64-character SHA-256 hex digest')
-          const actualHash = createHash('sha256').update(script, 'utf8').digest('hex')
-          if (actualHash !== expectedHash) throw new Error('llm-cli: Hermes installer checksum does not match providers.hermes.installSha256')
-        }
+        const { script } = await downloadHermesInstaller(route, { signal: this.controller.signal })
         scriptDir = mkdtempSync(join(tmpdir(), 'dsh-cli-install-'))
         const file = join(scriptDir, windows ? 'install.ps1' : 'install.sh')
         writeFileSync(file, script, { mode: 0o600 })
-        // Use the installer's own home and launcher locations so the running
-        // profile sees the same credentials as an interactive Hermes user.
+        // The script is hash-verified above before -ExecutionPolicy Bypass or
+        // bash is allowed to run it.
         command = {
           bin: windows ? 'powershell.exe' : 'bash',
           args: windows
@@ -5053,6 +5195,7 @@ class SignInManager {
     const { code, stdout, stderr } = await runCapture(route, statusArgs, {
       cwd: this.config.cwd,
       timeoutMs: 30000,
+      env: probeEnv(),
     }).catch(() => ({ code: null, stdout: '', stderr: '' }))
     const text = `${stdout}\n${stderr}`
     // A status probe must both succeed and identify an authenticated account.
@@ -7116,7 +7259,10 @@ export {
   currentVersion,
   describeRoutes,
   detectInstall,
+  downloadHermesInstaller,
   parseDeviceInfo,
+  parseHermesConfigYaml,
+  probeEnv,
   periodWindow,
   parseGrokLine,
   readGrokCliUsage,
