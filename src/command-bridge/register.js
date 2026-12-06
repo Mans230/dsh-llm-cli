@@ -4,14 +4,14 @@
  * A command bridge registers the selected provider's catalog on the exact
  * agent that selected it, so a session's `/` directory lists only that CLI's
  * commands. DSH-native names (`model`, `goal`, `compact`) are provider
- * prefixed by the C1 contract; aliases become extra definitions that share
- * their primary command's handler.
+ * prefixed by the shared reserved-name helper; aliases become extra
+ * definitions that share their primary command's handler.
  *
  * Everything is owned by one `agent.ctx.effect(...)`: the returned disposer
  * (or the agent's own disposal) unregisters every definition.
  */
 
-import { reservedCommandName } from './types.ts'
+import { reservedCommandName } from './names.js'
 
 /**
  * Apply reservation and deduplicate a catalog into registrable entries.

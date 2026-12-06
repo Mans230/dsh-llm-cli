@@ -4,30 +4,11 @@
  * provider-prefixed, aliases share their primary command's handler, and a
  * duplicate catalog name fails before anything is registered.
  *
- * The module under test imports `reservedCommandName` from the C1 TypeScript
- * contract, so it is bundled with esbuild (the same loader the plugin build
- * uses) and imported from a data URL. That keeps this suite runnable on every
- * Node version the package supports, including those without native type
- * stripping.
+ * The module under test and its reserved-name helper are plain JavaScript, so
+ * this suite imports them directly and exercises the exact production path.
  */
-import { buildSync } from 'esbuild'
-import { fileURLToPath } from 'node:url'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
-
-const entry = fileURLToPath(new URL('../src/command-bridge/register.js', import.meta.url))
-const built = buildSync({
-  entryPoints: [entry],
-  bundle: true,
-  write: false,
-  format: 'esm',
-  platform: 'node',
-  target: 'es2022',
-  logLevel: 'silent',
-})
-const source = built.outputFiles[0].text
-const { registerForAgent, registeredNames } = await import(
-  `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
-)
+import { registerForAgent, registeredNames } from '../src/command-bridge/register.js'
 
 /**
  * Minimal stand-in for `agent`: a per-agent command registry that records
