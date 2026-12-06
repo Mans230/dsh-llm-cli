@@ -90,6 +90,25 @@
 .du-footer { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; font-size: 11px; color: var(--du-muted); padding: 20px 0; }.du-footer a { display: flex; align-items: center; gap: 5px; color: inherit; }
 .du-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; }
 .du-management { border-top: 1px solid var(--du-border); padding: 16px 0; margin-top: 12px; }.du-management > summary { cursor: pointer; font-size: 13px; color: var(--du-muted); }
+.du-provider-card { flex: 1 1 320px; }
+.du-provider-card-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0; margin: 0 0 2px; border: 0; background: transparent; color: inherit; font-size: 12px; font-weight: 650; text-align: left; cursor: pointer; }
+.du-provider-card-name { min-width: 0; }
+.du-provider-card-chevron { margin-left: auto; color: var(--du-muted); font-size: 11px; }
+.du-free-badge { border: 1px solid var(--du-border); border-radius: 999px; padding: 1px 7px; font-size: 10px; font-weight: 500; color: var(--du-muted); white-space: nowrap; }
+.du-provider-links { list-style: none; display: grid; gap: 12px; margin: 10px 0 0; padding: 10px 0 0; border-top: 1px solid var(--du-border); }
+.du-provider-link { display: grid; gap: 5px; min-width: 0; }
+.du-provider-link-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.du-provider-link-label-wrap { min-width: 0; }
+.du-provider-link-label { font-size: 12px; font-weight: 500; }
+.du-link-hint, .du-link-note { font-size: 11px; color: var(--du-muted); }
+.du-link-status { font-size: 11px; color: var(--du-muted); text-align: right; }
+.du-link-status.du-link-on { color: var(--du-teal); }
+.du-link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.du-link-error { font-size: 11px; color: var(--du-danger); }
+.du-link-quota { margin-top: 2px; }
+.du-link-limit { padding: 8px 0; }
+.du-link-limit .du-limit-track { margin: 6px 0; }
+.du-link-limit p { margin: 3px 0 0; }
 .du-spinning { animation: du-spin 1s linear infinite; }@keyframes du-spin { to { transform: rotate(360deg); } }
 @media(prefers-reduced-motion:reduce){.du-spinning{animation:none}*{transition:none!important}}
 @container (max-width: 700px) { .du-two-column { grid-template-columns: 1fr; }.du-stat-strip { grid-template-columns: 1fr 1fr; gap: 24px 0; }.du-stat:nth-child(3) { padding-left: 0; }.du-stat:nth-child(2) { border: 0; }.du-main-tabs > [data-slot=tabs-list] { gap: 4px; }.du-main-tabs [data-slot=tabs-tab] { font-size: 12px; }.du-freshness { margin-left: 0; }.du-panel-heading[data-slot=card-header] { flex-wrap: wrap; }.du-header h1 { font-size: 24px; }.du-panel [data-slot=card-panel] { padding: 8px 12px 16px; }.du-panel-heading[data-slot=card-header] { padding: 16px 12px 8px; } }
