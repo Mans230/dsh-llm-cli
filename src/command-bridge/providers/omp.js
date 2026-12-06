@@ -15,6 +15,7 @@
  * tests, so no test ever has to launch the real CLI.
  */
 import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -24,6 +25,7 @@ export const OMP_RUN_ID = 'run'
 export const DEFAULT_TIMEOUT_MS = 20_000
 export const DEFAULT_RUN_TIMEOUT_MS = 120_000
 export const DEFAULT_TURN_TIMEOUT_MS = 30_000
+export const DEFAULT_CATALOG_TTL_MS = 300_000
 export const DEFAULT_MAX_OUTPUT = 12_000
 export const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
 
@@ -501,6 +503,7 @@ export async function loadCatalog(providerOrSignal, maybeSignal) {
  * ------------------------------------------------------------------------- */
 
 const CONTROL_INPUT = /[\u0000-\u001f\u007f-\u009f]/g
+const ANSI_ESCAPE = /\u001b\[[0-?]*[ -/]*[@-~]/g
 const TURN_TERMINATORS = new Set([
   'prompt_result',
   'agent_end',
@@ -518,6 +521,24 @@ const GOAL_COMMAND = Object.freeze({
   source: 'builtin',
   execution: 'protocol',
 })
+
+/**
+ * The RPC goal controller accepts exactly these ops (see OMP 19.4.5's
+ * `rpc-goal` chunk): `get`, `create`, `resume`, `pause`, `drop`.
+ */
+const GOAL_SUBCOMMANDS = Object.freeze({
+  clear: 'drop',
+  drop: 'drop',
+  get: 'get',
+  pause: 'pause',
+  resume: 'resume',
+  status: 'get',
+})
+
+/** Only a builtin entry may take an OMP-specific RPC shortcut. */
+function isBuiltinEntry(entry) {
+  return entry?.source === 'builtin'
+}
 
 function runAbortError(signal) {
   const reason = signal?.reason
@@ -629,6 +650,29 @@ function sessionDirectoryFor(ref, base) {
   return join(root, safeSessionSegment(ref.dshSessionId))
 }
 
+function agentCwdOf(agent) {
+  const candidates = [
+    agent?.session?.header?.cwd,
+    agent?.session?.cwd,
+    agent?.cwd,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate
+  }
+  return undefined
+}
+
+/**
+ * Resolve the working directory per run, not at factory construction. A
+ * configured string/function wins; otherwise the agent's workspace is used.
+ * `process.cwd()` is the last resort so the CLI never starts in a temp dir.
+ */
+function resolveCwd(configured, { agent, ref }) {
+  if (typeof configured === 'function') return configured({ agent, ref })
+  if (typeof configured === 'string' && configured.trim().length > 0) return configured
+  return agentCwdOf(agent) || process.cwd()
+}
+
 function bounded(text, maxOutput) {
   const value = typeof text === 'string' ? text : String(text ?? '')
   return value.length > maxOutput ? value.slice(value.length - maxOutput) : value
@@ -725,22 +769,81 @@ function needsInputRequest(payload) {
   return method !== undefined && INPUT_REQUESTS.has(method.toLowerCase())
 }
 
-function renderHelp(index) {
+/** One clean display line: no control characters, no local absolute paths. */
+function catalogDisplayText(value) {
+  return redactPaths(String(value ?? ''))
+    .replace(ANSI_ESCAPE, ' ')
+    .replace(CONTROL_INPUT, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Render help as an alphabetized prefix. If the catalog does not fit, keep the
+ * head of the list and append an explicit truncation marker instead of silently
+ * dropping it in favor of the tail.
+ */
+function renderHelp(index, maxOutput) {
   const commands = [...index.list].sort((a, b) => a.name.localeCompare(b.name))
   if (commands.length === 0) {
     return 'No OMP commands are available. Refresh the catalog or check the OMP installation.'
   }
-  return commands
-    .map((command) => {
-      const hint = command.inputHint ? ` ${command.inputHint}` : ''
-      const description = command.description ? ` — ${command.description}` : ''
-      return `/${command.name}${hint}${description}`
-    })
-    .join('\n')
+
+  const lines = commands.map((command) => {
+    const name = commandName(catalogDisplayText(command.name))
+    const hint = command.inputHint ? ` ${catalogDisplayText(command.inputHint)}` : ''
+    const description = command.description
+      ? ` — ${catalogDisplayText(command.description)}`
+      : ''
+    return `/${name}${hint}${description}`
+  })
+
+  let text = ''
+  for (let index = 0; index < lines.length; index += 1) {
+    const remaining = lines.length - index - 1
+    const candidate = text === '' ? lines[index] : `${text}\n${lines[index]}`
+    const marker = remaining > 0
+      ? `\n… (${remaining} more command${remaining === 1 ? '' : 's'}; truncated)`
+      : ''
+    if (candidate.length + marker.length <= maxOutput) {
+      text = candidate
+      continue
+    }
+
+    const omitted = lines.length - index
+    const suffix = `\n… (${omitted} more command${omitted === 1 ? '' : 's'}; truncated)`
+    if (text === '') {
+      const room = Math.max(0, maxOutput - suffix.length)
+      return `${lines[index].slice(0, room)}${suffix}`.slice(0, maxOutput)
+    }
+    const room = Math.max(0, maxOutput - suffix.length)
+    return `${text.slice(0, room)}${suffix}`.slice(0, maxOutput)
+  }
+
+  return text
 }
 
 function firstToken(value) {
   return String(value ?? '').trim().split(/\s+/)[0]
+}
+
+/**
+ * Map `/goal [subcommand|objective]` onto the five RPC ops. Known no-argument
+ * subcommands are exact; any other text is an objective for `create`.
+ */
+function goalRequest(rawInput) {
+  const trimmed = String(rawInput ?? '').trim()
+  if (trimmed === '') return { type: 'goal', id: OMP_RUN_ID, op: 'get' }
+
+  const [head, ...rest] = trimmed.split(/\s+/)
+  const op = GOAL_SUBCOMMANDS[head]
+  if (op === undefined) {
+    return { type: 'goal', id: OMP_RUN_ID, op: 'create', objective: trimmed }
+  }
+  if (rest.length > 0) {
+    throw new Error(`/goal ${head} does not take arguments.`)
+  }
+  return { type: 'goal', id: OMP_RUN_ID, op }
 }
 
 /**
@@ -751,27 +854,40 @@ function firstToken(value) {
  * A placeholder ref (`cliSessionId === ''`) omits `--resume`; OMP4 replaces it
  * with the real id created by the turn adapter.
  *
+ * NOTE: this module intentionally exports **no** default bridge instance. The
+ * host must construct one with C3's `SessionMap` and C2's catalog cache (or an
+ * explicit `catalog`/`invalidateCatalog` lifecycle). A bare instance would run
+ * every command against a placeholder session and a stale catalog.
+ *
  * @param {object} [options]
  * @param {Array<object>|{ commands: Array<object> }} [options.catalog] Catalog
  *   to gate on. When omitted, the bridge lazily calls `loadCatalog`.
+ * @param {object} [options.catalogCache] C2 catalog cache (`get`/`invalidate`).
+ *   Takes precedence over the local TTL cache.
  * @param {Function} [options.loadCatalog] Injectable catalog loader.
+ * @param {number} [options.catalogTtlMs] Local catalog TTL (default 5 min).
  * @param {object} [options.sessionMap] C3 `SessionMap` (get/set).
  * @param {Function|string} [options.sessionDir] Session directory base.
+ * @param {Function} [options.mkdir] Directory creator (recursive).
  * @param {Function} [options.spawn] child_process.spawn-compatible function.
  * @param {Function} [options.killTree] Called with the child in `finally`.
  * @param {string} [options.bin] OMP executable.
  * @param {number} [options.timeoutMs] Hard command timeout.
  * @param {number} [options.turnTimeoutMs] Budget after `agentInvoked:true`.
  * @param {number} [options.maxOutput] Result text bound (default 12000).
- * @param {() => number} [options.now] Clock for session refs.
- * @param {string} [options.cwd] Working directory for the RPC process.
+ * @param {() => number} [options.now] Clock for TTLs and session refs.
+ * @param {string|Function} [options.cwd] Per-run cwd, or a resolver
+ *   `({ agent, ref }) => string`. Defaults to the agent workspace.
  * @param {NodeJS.ProcessEnv} [options.env] Environment for the RPC process.
  */
 export function createOmpBridge({
   catalog,
+  catalogCache,
   loadCatalog: loadCatalogFn = loadCatalog,
+  catalogTtlMs = DEFAULT_CATALOG_TTL_MS,
   sessionMap,
   sessionDir,
+  mkdir = (directory) => mkdirSync(directory, { recursive: true }),
   spawn: spawnProcess = spawn,
   killTree = defaultKillTree,
   bin = defaultOmpBinary(),
@@ -779,17 +895,66 @@ export function createOmpBridge({
   turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
   maxOutput = DEFAULT_MAX_OUTPUT,
   now = Date.now,
-  cwd = tmpdir(),
+  cwd,
   env = process.env,
 } = {}) {
   let catalogIndex = catalog === undefined ? null : buildCatalogIndex(catalog)
+  let catalogAt = catalogIndex ? now() : 0
+  let catalogLoading = null
+  let catalogGeneration = 0
   const locks = new Map()
 
   async function catalogIndexFor(signal) {
-    if (catalogIndex) return catalogIndex
-    const loaded = await loadCatalogFn(OMP_PROVIDER, signal)
-    catalogIndex = buildCatalogIndex(loaded)
-    return catalogIndex
+    throwIfAborted(signal)
+
+    if (catalogCache && typeof catalogCache.get === 'function') {
+      const loaded = await catalogCache.get(
+        OMP_PROVIDER,
+        (provider, loadSignal) => loadCatalogFn(provider, loadSignal),
+        signal,
+      )
+      return buildCatalogIndex(loaded)
+    }
+
+    if (catalogIndex && now() - catalogAt < catalogTtlMs) return catalogIndex
+    if (catalogLoading) {
+      const shared = await catalogLoading
+      if (shared !== null) return shared
+      return catalogIndexFor(signal)
+    }
+
+    const generation = catalogGeneration
+    const loading = (async () => {
+      const loaded = await loadCatalogFn(OMP_PROVIDER, signal)
+      const index = buildCatalogIndex(loaded)
+      if (generation !== catalogGeneration) return null
+      catalogIndex = index
+      catalogAt = now()
+      return index
+    })()
+
+    catalogLoading = loading
+    try {
+      const index = await loading
+      if (index !== null) return index
+    } finally {
+      if (catalogLoading === loading) catalogLoading = null
+    }
+    // The catalog was invalidated while it was loading; retry against the
+    // refreshed catalog rather than executing a command with a stale index.
+    return catalogIndexFor(signal)
+  }
+
+  /**
+   * Drop the cached catalog so the next command re-reads the live one. A
+   * removed or renamed skill/command must not survive in the index: OMP would
+   * otherwise turn it into a billed model turn.
+   */
+  function invalidateCatalog() {
+    catalogGeneration += 1
+    catalogIndex = null
+    catalogAt = 0
+    try { catalogCache?.invalidate?.(OMP_PROVIDER) } catch { /* cache is best-effort */ }
   }
 
   function normalizeRef(ref, dshSessionId) {
@@ -842,12 +1007,12 @@ export function createOmpBridge({
     return run
   }
 
-  async function runRpcProcess({ args, request, mode, name, ref, signal }) {
+  async function runRpcProcess({ args, request, mode, name, ref, agent, signal }) {
     let child
     try {
       throwIfAborted(signal)
       child = spawnProcess(bin, args, {
-        cwd,
+        cwd: resolveCwd(cwd, { agent, ref }),
         env,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1022,7 +1187,7 @@ export function createOmpBridge({
     }
   }
 
-  async function execute({ name, rawInput, signal, ref }) {
+  async function execute({ name, rawInput, signal, ref, agent }) {
     throwIfAborted(signal)
     const index = await catalogIndexFor(signal)
 
@@ -1040,44 +1205,48 @@ export function createOmpBridge({
     }
 
     const canonical = entry.name
+    const builtin = isBuiltinEntry(entry)
     const directory = sessionDirectoryFor(ref, sessionDir)
+    // OMP writes the session file itself; the directory must exist first.
+    await mkdir(directory)
+
     const args = ['--mode', 'rpc', '--session-dir', directory]
     if (typeof ref.cliSessionId === 'string' && ref.cliSessionId.length > 0) {
       args.push('--resume', ref.cliSessionId)
     }
 
-    if (canonical === 'session' && firstToken(rawInput) === 'info') {
+    if (builtin && canonical === 'session' && firstToken(rawInput) === 'info') {
       return runRpcProcess({
         args,
         request: { type: 'get_session_stats', id: OMP_RUN_ID },
         mode: 'stats',
         name: canonical,
         ref,
+        agent,
         signal,
       })
     }
 
-    if (canonical === 'compact' && rawInput === '') {
+    if (builtin && canonical === 'compact' && rawInput === '') {
       return runRpcProcess({
         args,
         request: { type: 'compact', id: OMP_RUN_ID },
         mode: 'rpc',
         name: canonical,
         ref,
+        agent,
         signal,
       })
     }
 
-    if (canonical === 'goal') {
-      const request = rawInput === ''
-        ? { type: 'goal', id: OMP_RUN_ID }
-        : { type: 'goal', id: OMP_RUN_ID, op: 'create', objective: rawInput }
+    if (builtin && canonical === 'goal') {
       return runRpcProcess({
         args,
-        request,
+        request: goalRequest(rawInput),
         mode: 'rpc',
         name: canonical,
         ref,
+        agent,
         signal,
       })
     }
@@ -1089,6 +1258,7 @@ export function createOmpBridge({
       mode: 'prompt',
       name: canonical,
       ref,
+      agent,
       signal,
     })
   }
@@ -1112,7 +1282,7 @@ export function createOmpBridge({
     // `/help` is absent from the catalog and must never become a model turn.
     if (invocation.name === 'help') {
       const index = await catalogIndexFor(signal)
-      return { text: bounded(renderHelp(index), maxOutput) }
+      return { text: renderHelp(index, maxOutput) }
     }
 
     const ref = suppliedRef ?? await ensureSession({ provider, agent, signal })
@@ -1121,6 +1291,7 @@ export function createOmpBridge({
       execute({
         name: invocation.name,
         rawInput: invocation.rawInput,
+        agent,
         signal,
         ref,
       }),
@@ -1132,17 +1303,6 @@ export function createOmpBridge({
     loadCatalog: loadCatalogFn,
     runCommand,
     ensureSession,
+    invalidateCatalog,
   }
-}
-
-/** The default OMP bridge, suitable for the C8 provider registry. */
-export const ompBridge = createOmpBridge()
-
-/** ProviderBridge-shaped standalone exports backed by `ompBridge`. */
-export function runCommand(input) {
-  return ompBridge.runCommand(input)
-}
-
-export function ensureSession(input) {
-  return ompBridge.ensureSession(input)
 }

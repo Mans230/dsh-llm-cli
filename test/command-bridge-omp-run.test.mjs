@@ -6,9 +6,19 @@
  * with `agentInvoked:false`. No test launches the real CLI.
  */
 import { EventEmitter } from 'node:events'
-import { test } from 'node:test'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createOmpBridge, DEFAULT_MAX_OUTPUT } from '../src/command-bridge/providers/omp.js'
+import {
+  createOmpBridge,
+  DEFAULT_MAX_OUTPUT,
+} from '../src/command-bridge/providers/omp.js'
+import * as ompProvider from '../src/command-bridge/providers/omp.js'
+
+const TEST_ROOT = mkdtempSync(join(tmpdir(), 'omp-run-test-'))
+after(() => rmSync(TEST_ROOT, { recursive: true, force: true }))
 
 const CATALOG = [
   {
@@ -85,20 +95,24 @@ function fakeChild() {
 function createHarness(options = {}) {
   const children = []
   const killed = []
+  const { onSpawn, ...bridgeOptions } = options
   const bridge = createOmpBridge({
     catalog: CATALOG,
     spawn: (bin, args, spawnOptions) => {
       const fake = fakeChild()
-      children.push({ ...fake, bin, args, spawnOptions })
+      const info = { ...fake, bin, args, spawnOptions }
+      children.push(info)
+      onSpawn?.(info)
       return fake.child
     },
     killTree: (child) => {
       killed.push(child)
     },
     sessionMap: mappedSessionMap(),
+    sessionDir: TEST_ROOT,
     timeoutMs: 500,
     turnTimeoutMs: 100,
-    ...options,
+    ...bridgeOptions,
   })
   return { bridge, children, killed }
 }
@@ -421,4 +435,210 @@ test('ensureSession returns a deterministic placeholder when the map has no entr
   assert.equal(first.provider, 'omp')
   assert.equal(first.replayThroughSeq, -1)
   assert.deepEqual(second, first, 'the placeholder is deterministic so OMP4 can wire it')
+})
+
+test('exports no prebuilt bridge: the host must inject C3 and C2', () => {
+  assert.equal(ompProvider.ompBridge, undefined)
+  assert.equal(ompProvider.runCommand, undefined)
+  assert.equal(ompProvider.ensureSession, undefined)
+  assert.equal(typeof ompProvider.createOmpBridge, 'function')
+})
+
+test('invalidateCatalog rejects a command the refreshed catalog no longer lists', async () => {
+  let loads = 0
+  const { bridge, children } = createHarness({
+    catalog: undefined,
+    loadCatalog: async () => {
+      loads += 1
+      return {
+        provider: 'omp',
+        commands: loads === 1 ? CATALOG : CATALOG.filter((command) => command.name !== 'security'),
+      }
+    },
+  })
+
+  const first = bridge.runCommand({
+    provider: 'omp',
+    command: { name: 'security' },
+    rawInput: 'status',
+    agent: AGENT,
+  })
+  await waitFor(() => children.length === 1, 'the first RPC child')
+  message(children[0].child, {
+    id: 'run',
+    command: 'prompt',
+    success: true,
+    data: { agentInvoked: false },
+  })
+  await withDeadline(first)
+  assert.equal(loads, 1)
+
+  bridge.invalidateCatalog()
+  await assert.rejects(
+    () => bridge.runCommand({ provider: 'omp', command: { name: 'security' }, rawInput: 'status', agent: AGENT }),
+    /not available in OMP/,
+  )
+
+  assert.equal(loads, 2, 'the bridge reloaded the catalog')
+  assert.equal(children.length, 1, 'the removed command never reaches OMP via prompt')
+})
+
+test('/goal maps empty, objective, and known subcommands to RPC ops', async () => {
+  const cases = [
+    ['', { op: 'get' }],
+    ['status', { op: 'get' }],
+    ['clear', { op: 'drop' }],
+    ['pause', { op: 'pause' }],
+    ['resume', { op: 'resume' }],
+    ['ship the release', { op: 'create', objective: 'ship the release' }],
+  ]
+
+  for (const [rawInput, expected] of cases) {
+    const { bridge, children } = createHarness()
+    const pending = bridge.runCommand({ provider: 'omp', command: { name: 'goal' }, rawInput, agent: AGENT })
+    await waitFor(() => children.length === 1, `the ${rawInput || 'empty'} goal RPC child`)
+    assert.deepEqual(parsedWrites(children[0]), [{ type: 'goal', id: 'run', ...expected }])
+
+    message(children[0].child, {
+      id: 'run',
+      command: 'goal',
+      success: true,
+      data: {},
+    })
+    await withDeadline(pending)
+  }
+})
+
+test('/goal rejects arguments on a no-argument subcommand before spawning', async () => {
+  const { bridge, children } = createHarness()
+
+  await assert.rejects(
+    () => bridge.runCommand({ provider: 'omp', command: { name: 'goal' }, rawInput: 'clear now', agent: AGENT }),
+    /does not take arguments/,
+  )
+  assert.equal(children.length, 0)
+})
+
+test('user-sourced session, compact, and goal never use builtin RPC shortcuts', async () => {
+  const catalog = CATALOG
+    .filter((command) => !['session', 'compact'].includes(command.name))
+    .concat([
+      { name: 'session', description: 'User session command', source: 'custom', execution: 'protocol' },
+      { name: 'compact', description: 'User compact command', source: 'custom', execution: 'protocol' },
+      { name: 'goal', description: 'User goal command', source: 'custom', execution: 'protocol' },
+    ])
+
+  const cases = [
+    ['session', 'info', '/session info'],
+    ['compact', '', '/compact'],
+    ['goal', 'ship it', '/goal ship it'],
+  ]
+
+  for (const [name, rawInput, expected] of cases) {
+    const { bridge, children } = createHarness({ catalog })
+    const pending = bridge.runCommand({ provider: 'omp', command: { name }, rawInput, agent: AGENT })
+    await waitFor(() => children.length === 1, `the ${name} prompt child`)
+    assert.deepEqual(parsedWrites(children[0]), [
+      { type: 'prompt', id: 'run', message: expected },
+    ])
+
+    message(children[0].child, {
+      id: 'run',
+      command: 'prompt',
+      success: true,
+      data: { agentInvoked: false },
+    })
+    await withDeadline(pending)
+  }
+})
+
+test('creates the session directory before spawn and runs in the agent cwd', async () => {
+  let directoryExistedAtSpawn = false
+  const agent = { session: { id: 'dsh-1', header: { cwd: TEST_ROOT } } }
+  const { bridge, children } = createHarness({
+    onSpawn: (info) => {
+      const directory = info.args[info.args.indexOf('--session-dir') + 1]
+      directoryExistedAtSpawn = existsSync(directory)
+    },
+  })
+
+  const pending = bridge.runCommand({
+    provider: 'omp',
+    command: { name: 'security' },
+    rawInput: 'status',
+    agent,
+  })
+  await waitFor(() => children.length === 1, 'the RPC child')
+
+  const entry = children[0]
+  const directory = entry.args[entry.args.indexOf('--session-dir') + 1]
+  assert.equal(directory, join(TEST_ROOT, 'omp', 'dsh-1'))
+  assert.equal(directoryExistedAtSpawn, true, 'the session directory exists before spawn')
+  assert.equal(existsSync(directory), true)
+  assert.equal(entry.spawnOptions.cwd, TEST_ROOT, 'the agent workspace is the cwd')
+
+  message(entry.child, {
+    id: 'run',
+    command: 'prompt',
+    success: true,
+    data: { agentInvoked: false },
+  })
+  await withDeadline(pending)
+})
+
+test('a placeholder session omits --resume', async () => {
+  const { bridge, children } = createHarness({ sessionMap: undefined })
+
+  const pending = bridge.runCommand({
+    provider: 'omp',
+    command: { name: 'security' },
+    rawInput: 'status',
+    agent: AGENT,
+  })
+  await waitFor(() => children.length === 1, 'the RPC child')
+
+  assert.equal(children[0].args.includes('--resume'), false)
+  assert.ok(children[0].args.includes('--session-dir'))
+
+  message(children[0].child, {
+    id: 'run',
+    command: 'prompt',
+    success: true,
+    data: { agentInvoked: false },
+  })
+  await withDeadline(pending)
+})
+
+test('/help keeps the head of the list and marks truncation', async () => {
+  const catalog = Array.from({ length: 40 }, (_, index) => ({
+    name: `cmd-${String(index).padStart(2, '0')}`,
+    description: 'A deliberately long description for the help budget.',
+    source: 'builtin',
+    execution: 'protocol',
+  }))
+  const { bridge, children } = createHarness({ catalog, maxOutput: 400 })
+
+  const result = await bridge.runCommand({ provider: 'omp', command: { name: 'help' }, rawInput: '', agent: AGENT })
+
+  assert.ok(result.text.startsWith('/cmd-00'), 'the alphabetized head is kept')
+  assert.match(result.text, /more command.*truncated/)
+  assert.ok(result.text.length <= 400, 'help respects the output budget')
+  assert.equal(children.length, 0)
+})
+
+test('/help sanitizes catalog descriptions and paths', async () => {
+  const { bridge } = createHarness({
+    catalog: [{
+      name: 'leak',
+      description: '\u001b[31mRead C:\\Users\\Alice\\secret.txt',
+      source: 'builtin',
+      execution: 'protocol',
+    }],
+  })
+
+  const result = await bridge.runCommand({ provider: 'omp', command: { name: 'help' }, rawInput: '', agent: AGENT })
+
+  assert.doesNotMatch(result.text, /\u001b/)
+  assert.match(result.text, /<path>/)
+  assert.doesNotMatch(result.text, /Alice|secret\.txt/)
 })
