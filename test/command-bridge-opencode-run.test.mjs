@@ -741,6 +741,74 @@ test('the handler refuses a TUI command before ensureSession writes', async () =
   assert.match(editor.text, /Open in CLI/i)
 })
 
+test('server-configured OpenCode refuses a TUI command before creating a session', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'GET' && url.pathname === '/api/command') {
+      return json(res, 200, {
+        data: [
+          { name: 'init', description: 'guided AGENTS.md setup' },
+          { name: 'help', description: 'show help' },
+        ],
+      })
+    }
+    return json(res, 500, { error: 'unexpected request' })
+  })
+  t.after(() => server.close())
+
+  const sessions = createMemorySessions()
+  const pty = {
+    calls: 0,
+    async run() {
+      pty.calls += 1
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  const bridge = createOpencodeBridge({
+    sessions,
+    server: serverHandle(server),
+    pty,
+  })
+
+  // This is what the host menu load does on agent attach. It must populate the
+  // in-memory catalog used by preflight without creating a session.
+  const handle = serverHandle(server)
+  await bridge.loadCatalog('opencode', undefined, {
+    agent: agentFor(),
+    sessionId: DSH,
+    cwd: CWD,
+    server: handle,
+    baseUrl: handle.baseUrl,
+    password: handle.password,
+  })
+  assert.equal(
+    server.requests.filter((request) => request.method === 'POST').length,
+    0,
+    'the menu load itself creates no session',
+  )
+
+  const handler = createCommandHandler({
+    providers: { opencode: bridge },
+    confirm: async () => true,
+  })
+  const result = await handler.run({
+    provider: 'opencode',
+    command: { name: 'status' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /TUI-aware PTY runner/i)
+  assert.equal(
+    server.requests.filter((request) => request.method === 'POST').length,
+    0,
+    'preflight refuses before the server session-creation POST',
+  )
+  assert.equal(sessions.writes.length, 0, 'preflight refuses before any session-map write')
+  assert.equal(pty.calls, 0, 'the generic runner is never invoked')
+})
+
 test('PTY output is scrubbed of the server password', async (t) => {
   const server = await startFakeServer(({ res }) => json(res, 500, { error: 'should not be called' }))
   t.after(() => server.close())

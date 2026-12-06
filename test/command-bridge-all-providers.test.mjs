@@ -416,6 +416,11 @@ function routesConfig(providers, overrides = {}) {
   const opencodeRun = await invoke(agents.opencode.definitions, 'status', agents.opencode)
   assertEqual(opencodeRun.kind, 'error', 'the OpenCode TUI command returns an error result')
   assertMatch(opencodeRun.text, /TUI-aware PTY runner/, 'OpenCode names the missing TUI runner')
+  assertMatch(
+    opencodeRun.text,
+    /OpenCode server\/PTY not configured:/,
+    'the catalog-only OpenCode wrapper keeps its actionable prefix',
+  )
 
   const hermesRun = await invoke(agents.hermes.definitions, 'history', agents.hermes)
   assertEqual(hermesRun.kind, 'error', 'the Hermes PTY command returns an error result')

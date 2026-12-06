@@ -2057,11 +2057,35 @@ export function createOpencodeBridge(options = {}) {
   }
 
   /**
+   * Load a catalog for the host and remember it under the DSH session id. The
+   * menu load is the first place a server-configured bridge learns the
+   * allowlist; caching it in memory lets a later preflight refuse a TUI command
+   * before `ensureSession` creates a server session, without spawning anything.
+   */
+  async function loadCatalogIntoCache(selectedProvider, signal, context) {
+    const catalog = await catalogLoader(selectedProvider, signal, context)
+    const cacheKey = firstString(
+      context?.dshSessionId,
+      dshSessionIdFromAgent(context?.agent),
+      context?.sessionId,
+    )
+    if (cacheKey !== undefined) {
+      try {
+        catalogCache.set(cacheKey, catalogStateFrom(catalog, now))
+      } catch {
+        // The host's catalog loader owns menu validation; a shape this bridge
+        // cannot classify must not turn a successful menu load into an error.
+      }
+    }
+    return catalog
+  }
+
+  /**
    * Catalog/capability preflight for the handler. Only checks data already
    * available to the bridge: no server resolution, session creation, spawn, or
    * mapping write. A per-call catalog (or the configured one) is the
-   * allowlist; without one the command cannot be classified until dispatch, so
-   * dispatch keeps its own fail-closed check.
+   * allowlist; otherwise the catalog loaded for the menu is consulted by DSH
+   * session id. Without either, dispatch keeps its own fail-closed check.
    */
   async function preflightCommand(input = {}) {
     const selected = normalizeProvider(input.provider)
@@ -2070,7 +2094,10 @@ export function createOpencodeBridge(options = {}) {
     if (name === '') {
       throw new Error('OpenCode command bridge: the command has no usable name')
     }
-    const state = configuredState(input)
+    let state = configuredState(input)
+    if (state === undefined) {
+      state = catalogCache.get(resolveDshSessionId(input))
+    }
     if (state === undefined) return
     const entry = state.resolve(name)
     if (!entry) {
@@ -2091,7 +2118,7 @@ export function createOpencodeBridge(options = {}) {
     catalogScope,
     catalogKey,
     loadCatalog(selectedProvider, signal, context) {
-      return catalogLoader(selectedProvider, signal, context)
+      return loadCatalogIntoCache(selectedProvider, signal, context)
     },
     ensureSession,
     runCommand,
