@@ -191,7 +191,8 @@ const subCent = parseHermesInsights(
   7,
 )
 assertEqual(subCent.capabilities.cost, true, 'a sub-cent estimate is still a reported cost')
-assertEqual(subCent.costUsd, 0.0001, 'the sub-cent bound is kept')
+assertEqual(subCent.costUpperBoundUsd, 0.0001, 'the sub-cent bound is kept as an upper bound')
+assertEqual(subCent.costUsd, undefined, 'a bound never poses as a measured cost')
 assertEqual(subCent.costApprox, true, 'the estimate is marked approximate')
 assertMatch(parseHermesInsights('No sessions found', 36500).note, /this range/, 'all-time empty usage does not say 36500 days')
 
@@ -206,7 +207,7 @@ assertEqual(cli.hermes.quotas[0].limits[1].usedPercent, 12.5, 'a remaining-only 
 assertEqual(cli.hermes.quotas[0].limits[2].usedPercent, undefined, 'an unreported window stays unknown')
 assertEqual(cli.hermes.quotas[0].limits[1].status, 'resets weekly', 'a free-text detail is kept')
 const hermesView = selectUsage({ generatedAt: Date.now(), cliUsage: { hermes: cli.hermes } }, { provider: 'hermes', days: 7 })
-assertEqual(hermesView.cacheAvailable, false, 'Hermes cache reads stay unmeasured instead of becoming zero')
+assertEqual(hermesView.cacheAvailable, true, 'the reconciled cache slice counts as reported cache instead of a claimed-unavailable counter')
 assertEqual(hermesView.totals.totalTokens, 1700, 'the whole-day token total survives the view projection')
 
 const hermesHome = join(root, 'custom-hermes')

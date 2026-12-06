@@ -6,6 +6,30 @@ All notable changes to this plugin are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Label the real Hermes scope. `hermes insights --days N` sums a rolling
+  window that ends now, so a 5-hour dashboard range reads a trailing 1×24h
+  window; the report's `Period:` line is parsed into `from`/`to`, and
+  `scopeDays`/`scopeLabel` label the real scope in the card, the dashboard
+  scope note and the coverage warnings instead of the false "whole-day window".
+- Keep a bounded `~$<0.0001` estimate a bound: it is exposed as
+  `costUpperBoundUsd` with no finite `costUsd` and renders as `< $0.01`
+  instead of posing as a measured `costUsd: 0.0001`.
+- Surface `hermes usage --json`'s `unavailable_reason` when the document
+  carries `windows: []`, so an unreadable quota no longer renders as "no
+  limits" in the quota/plan area.
+- Report zero Hermes turns: sessions no longer pose as turns until a real
+  turn counter exists.
+- Parse the `Models Used` rows (id, sessions, total tokens) so the Hermes
+  model table is populated when the report lists models.
+- Report a partially priced estimate as a lower bound: `Unknown:` and
+  `Included:` session counts are parsed, `costPartial`/`costUnknownSessions`
+  are exposed, and the card renders e.g. `≥ $0.58 · 6 unpriced`.
+- Reconcile Hermes' total tokens: the difference above input + output becomes
+  the cache slice (slices still sum to the total) and the reader no longer
+  claims no cache counter exists.
+
 ## [0.8.0]
 
 ### Added

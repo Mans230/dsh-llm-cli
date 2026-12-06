@@ -1,4 +1,4 @@
-/**
+﻿/**
  * dsh-llm-cli — DeepSeek Harness LLM provider routes backed by agent CLIs.
  *
  * Routes:
@@ -1713,8 +1713,10 @@ function stripAnsi(text) {
 /**
  * Hermes keeps its own token, cost and session accounting in `state.db` and
  * exposes it only through the human-readable `hermes insights` report (the
- * command has no `--json` today). The overview is stable enough to read:
- * sessions, input/output/total tokens and an optional estimated cost.
+ * command has no `--json` today). The layout is stable enough to read: an
+ * optional `Period:` line naming the real window, the overview counters, the
+ * cost buckets (`Estimated` / `Included` / `Unknown`) and a `Models Used`
+ * table.
  */
 function parseHermesInsights(stdout, days) {
   const text = stripAnsi(stdout)
@@ -1723,7 +1725,7 @@ function parseHermesInsights(stdout, days) {
       cost: false,
       costReason: 'Hermes insights reports no estimated cost for this window',
       cache: false,
-      cacheReason: 'Hermes insights reports no cache-read counter',
+      cacheReason: 'Hermes insights reports no token total to reconcile a cache slice from',
       rateLimits: true,
       perStep: false,
     }),
@@ -1747,41 +1749,112 @@ function parseHermesInsights(stdout, days) {
   const inputTokens = count('Input tokens')
   const outputTokens = count('Output tokens')
   const reportedTotal = count('Total tokens')
-  // Sub-cent costs render as `~$<0.0001`; keep the bound as the estimate so a
-  // real cost is not reported as unavailable.
-  const costMatch = /Estimated:\s+~?\$<?([\d,]+(?:\.\d+)?)/i.exec(text)
-  const costApprox = /Estimated:\s+~?\$</i.test(text)
-  const costUsd = costMatch ? Number(costMatch[1].replace(/,/g, '')) : undefined
+  // The report names its real span on a `Period:` line (whole dates). The
+  // command itself only accepts whole days and sums a rolling window that ends
+  // now, so a 5-hour dashboard range reads a trailing 1×24h window; the parsed
+  // bounds — not the request — decide the exposed scope.
+  const periodLine = /^\s*Period:\s*(.+?)\s*$/im.exec(text)
+  let periodFrom
+  let periodTo
+  if (periodLine) {
+    const [rawFrom, rawTo] = periodLine[1].split(/\s+(?:->|\u2192|\u2013|\u2014|to|-)\s+/i)
+    const fromDate = rawFrom === undefined ? Number.NaN : Date.parse(rawFrom.trim())
+    const toDate = rawTo === undefined ? Number.NaN : Date.parse(rawTo.trim())
+    if (Number.isFinite(fromDate)) periodFrom = fromDate
+    if (Number.isFinite(toDate)) periodTo = toDate
+  }
+  const scopeDays = periodFrom !== undefined && periodTo !== undefined && periodTo >= periodFrom
+    ? Math.max(1, Math.round((periodTo - periodFrom) / 86400000))
+    : days
+  const scopeLabel = days >= 36500 ? 'trailing all-time window' : `trailing ${scopeDays}\u00d724h window`
+  // Cost buckets: `Estimated` is either an approximate amount (`~$0.58`), a
+  // sub-cent bound that never rounds to zero (`~$<0.0001`), or missing while
+  // `Included:` / `Unknown:` count the sessions that carry no invoice line.
+  // A bounded estimate is an upper bound, never a measurement; unknown-cost
+  // sessions make any estimate a lower bound, so the unpriced count travels
+  // with the amount.
+  const costLine = /^\s*Estimated:\s*(.+?)\s*$/im.exec(text)
+  const costAmount = costLine ? /(~?)\$<\s*([\d,]+(?:\.\d+)?)|(~?)\$\s*([\d,]+(?:\.\d+)?)/.exec(costLine[1]) : null
+  const costBoundOnly = Boolean(costAmount?.[2])
+  const costValue = costAmount ? Number((costAmount[2] ?? costAmount[4]).replace(/,/g, '')) : undefined
+  const costApprox = costBoundOnly || Boolean(costAmount?.[1] || costAmount?.[3])
+  const costUnknownSessions = count('Unknown') ?? 0
+  const costIncludedSessions = count('Included') ?? 0
   if (sessionCount === undefined && reportedTotal === undefined && inputTokens === undefined && outputTokens === undefined) {
     return { ...empty, note: 'Hermes insights did not report token totals' }
   }
-  const totalTokens = reportedTotal ?? (inputTokens ?? 0) + (outputTokens ?? 0)
+  const input = inputTokens ?? 0
+  const output = outputTokens ?? 0
+  // `Total tokens` sums every counter Hermes tracks, including cached reads it
+  // never splits out. Reconcile the difference as the cache slice so the parts
+  // still add up to the reported total instead of the total quietly exceeding
+  // input + output, and stop claiming the counter does not exist.
+  const cacheReadTokens = reportedTotal === undefined ? 0 : Math.max(0, reportedTotal - input - output)
+  const totalTokens = reportedTotal ?? input + output
   const available = (sessionCount ?? 0) > 0 || totalTokens > 0
+  // `Models Used` rows: two-space-gapped columns of id, sessions, total tokens.
+  const models = []
+  const modelsHeading = /^\s*.*\bModels Used\b\s*$/im.exec(text)
+  if (modelsHeading) {
+    for (const line of text.slice(modelsHeading.index).split(/\r?\n/).slice(1)) {
+      if (!line.trim()) break
+      if (/^\s*(?:Model\s+Sessions\s+Tokens|[─-]{3,})\s*$/i.test(line)) continue
+      const modelRow = /^\s{2,}(\S.*?)\s{2,}([\d,]+)\s{2,}([\d,]+)\s*$/.exec(line)
+      if (!modelRow) break
+      models.push({
+        id: modelRow[1].trim(),
+        sessions: Number(modelRow[2].replace(/,/g, '')),
+        totalTokens: Number(modelRow[3].replace(/,/g, '')),
+      })
+    }
+  }
   return {
     ...empty,
     available,
-    inputTokens: inputTokens ?? 0,
-    outputTokens: outputTokens ?? 0,
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens,
     totalTokens,
-    turns: sessionCount ?? 0,
+    mix: tokenMix({ inputTokens: input, outputTokens: output, cacheReadTokens }, { cacheInInput: false }),
+    // Sessions are not turns: a session holds many turns, and the report
+    // publishes no turn counter, so turns stay at zero rather than borrowing
+    // the session count.
+    turns: 0,
     sessionCount: sessionCount ?? 0,
-    costUsd,
+    costUsd: costBoundOnly ? undefined : costValue,
+    costUpperBoundUsd: costBoundOnly ? costValue : undefined,
     costApprox,
+    costPartial: costUnknownSessions > 0 && costValue !== undefined,
+    costUnknownSessions,
+    costIncludedSessions,
+    scopeDays,
+    scopeLabel,
+    ...(periodFrom !== undefined ? { from: periodFrom } : {}),
+    ...(periodTo !== undefined ? { to: periodTo } : {}),
+    models,
     note: available ? '' : `no Hermes sessions in ${rangeLabel}`,
     capabilities: {
       ...empty.capabilities,
-      cost: costUsd !== undefined,
-      costReason: costUsd !== undefined
+      cost: costValue !== undefined,
+      costReason: costValue !== undefined
         ? undefined
-        : 'Hermes reported no estimated cost for this window (subscription or unknown pricing)',
+        : costUnknownSessions > 0
+          ? `Hermes reported no estimated cost (${costUnknownSessions} session(s) without pricing data)`
+          : 'Hermes reported no estimated cost for this window (subscription or unknown pricing)',
+      cache: reportedTotal !== undefined,
+      cacheReason: reportedTotal !== undefined
+        ? undefined
+        : 'Hermes insights reports no token total to reconcile a cache slice from',
     },
   }
 }
 
 /**
- * Read Hermes' own accounting for a trailing window. The command accepts only
- * whole days, so a 5-hour dashboard range reads the current day and the
- * dashboard labels that scope.
+ * Read Hermes' own accounting. `hermes insights --days N` accepts only whole
+ * days and sums a rolling window that ends at "now" (`now - N*86400`), so a
+ * 5-hour dashboard range reads a trailing 1×24h window — never the calendar
+ * day. The report's own `Period:` line (parsed into `from`/`to`) names the
+ * real bounds, and `scopeDays`/`scopeLabel` carry that honest scope.
  */
 async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
   const dayCount = days > 0 ? Math.max(1, Math.ceil(days)) : 36500
@@ -1790,7 +1863,7 @@ async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
       cost: false,
       costReason: 'Hermes insights reports no estimated cost for this window',
       cache: false,
-      cacheReason: 'Hermes insights reports no cache-read counter',
+      cacheReason: 'Hermes insights reports no token total to reconcile a cache slice from',
       rateLimits: true,
       perStep: false,
     }),
@@ -1848,7 +1921,25 @@ async function readHermesQuotas(route, cwd, timeoutMs = 15000) {
       status: typeof window.detail === 'string' && window.detail.length > 0 ? window.detail.slice(0, 300) : undefined,
     })
   }
-  if (limits.length === 0) return []
+  if (limits.length === 0) {
+    // `windows: []` with an `unavailable_reason` means the account has limit
+    // windows that could not be read (e.g. API-key auth where only OAuth
+    // exposes them). Returning [] alone would be indistinguishable from "no
+    // limits", so the reason travels with the report.
+    const reason = typeof payload?.unavailable_reason === 'string' && payload.unavailable_reason.length > 0
+      ? payload.unavailable_reason
+      : typeof payload?.unavailableReason === 'string' && payload.unavailableReason.length > 0
+        ? payload.unavailableReason
+        : undefined
+    if (!reason) return []
+    return [{
+      provider,
+      account: typeof payload?.account === 'string' && payload.account.length > 0 ? payload.account.slice(0, 120) : undefined,
+      plan: typeof payload?.plan === 'string' ? payload.plan.slice(0, 120) : undefined,
+      limits: [],
+      unavailableReason: reason.slice(0, 300),
+    }]
+  }
   return [{
     provider,
     account: typeof payload?.account === 'string' && payload.account.length > 0 ? payload.account.slice(0, 120) : undefined,
@@ -3911,7 +4002,8 @@ class CliAdapter {
     value.grok = fullGrok ? windowGrokUsage(fullGrok, since, windowDays) : null
     value.codex = fullCodex ? windowCliUsage(fullCodex, since, 'codex', windowDays) : null
     value.omp = fullOmp ? windowCliUsage(fullOmp, since, 'omp', windowDays) : null
-    // Hermes reports the requested whole-day window itself, so it needs no
+    // Hermes sums its own trailing whole-day window (never the calendar day
+    // and never narrower than one day), so it needs no
     // post-filter: it carries aggregate totals rather than a session timeline.
     value.hermes = fullHermes
     this.cliUsageCache.set(windowDays, { at: now, value })
@@ -5834,7 +5926,7 @@ async function describeRoutes(adapter, ledger, days = 0, { force = false } = {})
     windowLabel: cliUsage.windowLabel ?? '',
     routes,
     limitsNotice:
-      'A CLI-backed route reports only what its CLI publishes. The Grok CLI persists per-session token and cost accounting locally (read here for its own totals) and caches per-model context limits, but it exposes no subscription quota, no remaining-request count and no reset time, so any "plan" gauge is your own configured budget. The OpenCode CLI publishes usage through `opencode stats` and model limits through `opencode api GET /api/model`; unavailable model limits use the labelled harness default. The omp CLI publishes its chat catalog, per-request session accounting and provider usage windows, which are shown as reported quotas. The Hermes CLI reports whole-day token and estimated-cost totals through `hermes insights` and account windows through `hermes usage --json`; per-day and per-request history is unavailable. Token counts and cost under "this harness" are measured from this harness\u2019s own turns.',
+      'A CLI-backed route reports only what its CLI publishes. The Grok CLI persists per-session token and cost accounting locally (read here for its own totals) and caches per-model context limits, but it exposes no subscription quota, no remaining-request count and no reset time, so any "plan" gauge is your own configured budget. The OpenCode CLI publishes usage through `opencode stats` and model limits through `opencode api GET /api/model`; unavailable model limits use the labelled harness default. The omp CLI publishes its chat catalog, per-request session accounting and provider usage windows, which are shown as reported quotas. The Hermes CLI reports token and estimated-cost totals through `hermes insights` over trailing whole-day windows (a 5-hour dashboard reads a trailing 1\u00d724h window, so the card labels the real scope) and account windows through `hermes usage --json`; per-day and per-request history is unavailable. Token counts and cost under "this harness" are measured from this harness\u2019s own turns.',
   }
 }
 
@@ -6059,13 +6151,25 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
   }
   if (hermesCli?.available !== undefined) {
     const costKnown = hermesCli.capabilities?.cost === true
+    // A bounded estimate renders as a bound, an unmeasured cost as a dash,
+    // and an estimate over unpriced sessions as the lower bound it is.
+    const hermesCost = (() => {
+      if (!hermesCli.available || !costKnown) return dash
+      const unpriced = hermesCli.costUnknownSessions > 0 ? ` \u00b7 ${hermesCli.costUnknownSessions} unpriced` : ''
+      if (hermesCli.costUpperBoundUsd !== undefined) {
+        return `${hermesCli.costUpperBoundUsd < 0.01 ? '< $0.01' : `< $${hermesCli.costUpperBoundUsd.toFixed(2)}`}${unpriced}`
+      }
+      const amount = `$${(hermesCli.costUsd ?? 0).toFixed(2)}`
+      if (hermesCli.costPartial) return `\u2265 ${amount}${unpriced}`
+      return (hermesCli.costUsd ?? 0) > 0 && (hermesCli.costUsd ?? 0) < 0.01 ? '< $0.01' : amount
+    })()
     cliCards.push(
       `<div class="card"><div class="k">Hermes CLI tokens</div><div class="v">${hermesCli.available ? compact(hermesCli.totalTokens) : dash}</div><div class="k">${
         hermesCli.available
-          ? `${hermesCli.sessionCount} sessions \u00b7 ${compact(hermesCli.inputTokens)} in / ${compact(hermesCli.outputTokens)} out \u00b7 whole-day window`
+          ? `${hermesCli.sessionCount} sessions \u00b7 ${compact(hermesCli.inputTokens)} in / ${compact(hermesCli.outputTokens)} out \u00b7 ${escapeHtml(hermesCli.scopeLabel ?? 'trailing window')}`
           : escapeHtml(hermesCli.note ?? 'unavailable')
       }</div></div>` +
-        `<div class="card"><div class="k">Hermes estimated cost</div><div class="v">${hermesCli.available && costKnown ? (hermesCli.costApprox || ((hermesCli.costUsd ?? 0) > 0 && (hermesCli.costUsd ?? 0) < 0.01) ? '< $0.01' : `$${(hermesCli.costUsd ?? 0).toFixed(2)}`) : dash}</div><div class="k">${
+        `<div class="card"><div class="k">Hermes estimated cost</div><div class="v">${hermesCost}</div><div class="k">${
           hermesCli.available && costKnown
             ? 'from hermes insights'
             : escapeHtml(hermesCli.capabilities?.costReason ?? hermesCli.note ?? 'unavailable')
@@ -6135,6 +6239,13 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
     }
   }
   for (const report of hermesCli?.quotas ?? []) {
+    if ((report.limits ?? []).length === 0 && report.unavailableReason) {
+      // The account has limits but the CLI could not read them; a silent
+      // nothing would read as "no limits".
+      planCards.push(
+        `<div class="card"><div class="k">${escapeHtml(report.provider)} \u00b7 account limits (reported by Hermes)</div><div class="v">${dash}</div><div class="k">The provider reported no usage windows. ${escapeHtml(report.unavailableReason)}${report.plan ? ` Plan: ${escapeHtml(report.plan)}.` : ''}</div></div>`,
+      )
+    }
     for (const limit of report.limits ?? []) {
       const known = Number.isFinite(limit.usedPercent)
       planCards.push(
@@ -6228,6 +6339,21 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
       ]),
     )
     .join('')
+  // Hermes only reports per-model session counts and token totals, so the
+  // unsplitted columns stay dashes instead of fabricated zeros.
+  const hermesModelRows = (hermesCli?.models ?? [])
+    .map((model) =>
+      row([
+        escapeHtml(model.id),
+        model.sessions ?? '',
+        dash,
+        dash,
+        dash,
+        compact(model.totalTokens),
+        dash,
+      ]),
+    )
+    .join('')
   // The unit column is "Steps" only for OpenCode; Grok and Codex count turns.
   const cliModelTable = (heading, rowsHtml, emptyNote, unit = 'Steps') =>
     `<h2>${heading}</h2><div class="wrap"><table><thead><tr><th>Model</th><th>${unit}</th><th>In</th><th>Out</th><th>Cache read</th><th>Total</th><th>Cost</th></tr></thead><tbody>${rowsHtml || `<tr><td colspan="7">${emptyNote}</td></tr>`}</tbody></table></div>`
@@ -6236,13 +6362,15 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
       ? `<h2>CLI-recorded usage</h2><div class="cards">${cliCards.join('')}</div>${
           planCards.length ? `<h2>Usage plans and subscription limits</h2><div class="cards">${planCards.join('')}</div>` : ''
         }${grokChart}${codexChart}${ompChart}${opencodeChart}${
-          grokModelRows || opencodeModelRows || codexModelRows || ompModelRows
+          grokModelRows || opencodeModelRows || codexModelRows || ompModelRows || hermesModelRows
             ? `<div class="cli-models">${
                 grokModelRows ? cliModelTable('Grok usage by model', grokModelRows, 'No grok model usage recorded.', 'Turns') : ''
               }${
                 codexModelRows ? cliModelTable('Codex usage by model', codexModelRows, 'No codex model usage recorded.', 'Turns') : ''
               }${
                 ompModelRows ? cliModelTable('OMP usage by model', ompModelRows, 'No OMP model usage recorded.', 'Turns') : ''
+              }${
+                hermesModelRows ? cliModelTable('Hermes usage by model', hermesModelRows, 'No Hermes model usage recorded.', 'Sessions') : ''
               }${
                 opencodeModelRows
                   ? cliModelTable('OpenCode usage by model', opencodeModelRows, 'No OpenCode model usage recorded.')
@@ -6356,7 +6484,7 @@ function renderUsageHtml(summary, generatedAt, routes, notice, cliUsage, plans, 
 <div id="du-root" class="dsh-dashboard"></div>
 <details class="du-static-management" open><summary>Host management &amp; retained records</summary>
 <h1>CLI provider usage</h1>
-<div class="sub">OpenCode, Grok, Codex, OMP and Hermes CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? `refreshes every ${DASHBOARD_REFRESH_SECONDS}s and keeps your place` : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
+<div class="sub">OpenCode, Grok, Codex, OMP and Hermes CLI usage · ${windowLabel}${opencodeCli?.available && opencodeCli.scopeDays > 0 && opencodeCli.scopeDays > windowDaysShown ? ` (opencode covers ${opencodeCli.scopeDays}d, whole days only)` : ''}${hermesCli?.available && windowDaysShown > 0 && hermesCli.scopeDays > windowDaysShown ? ` (hermes covers ${hermesCli.scopeDays}d trailing from now, whole days only)` : ''} · window ${windowLinks} · ${autoRefresh ? `refreshes every ${DASHBOARD_REFRESH_SECONDS}s and keeps your place` : 'auto-refresh is off'} · ${refreshLink} · <a href="/llm-cli/usage.json?days=${windowDaysShown || 'all'}" style="color:#6fb3ff">JSON</a></div>
 <p class="note">The date filter applies only to CLI-recorded usage.</p>
 <h2>This Harness · All time</h2>
 <div class="cards">
