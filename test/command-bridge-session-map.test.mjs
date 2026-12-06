@@ -68,12 +68,15 @@ try {
   // across a reload.
   {
     const file = join(dir, 'reset.json')
-    const map = createSessionMap({ file, now: () => 50 })
+    let clock = 50
+    const map = createSessionMap({ file, now: () => clock })
     map.set(ref({ cliSessionId: 'cli-keep', replayThroughSeq: 9 }))
+    clock = 60
     map.resetWatermark('dsh-1', 'omp')
     const after = map.get('dsh-1', 'omp')
     assertEqual(after.cliSessionId, 'cli-keep', 'reset keeps the CLI session id')
     assertEqual(after.replayThroughSeq, -1, 'reset marks the watermark as -1')
+    assertEqual(after.updatedAt, 60, 'reset refreshes updatedAt from now()')
     assertEqual(map.needsReplay(after, 9), true, 'reset forces replay')
 
     const reopened = createSessionMap({ file })
@@ -106,6 +109,24 @@ try {
     const stored = JSON.parse(readFileSync(file, 'utf8'))
     assertEqual(stored.sessions.length, 500, 'persisted map is capped at 500 entries')
     assertEqual(createSessionMap({ file }).get('dsh-0', 'omp'), undefined, 'cap survives a reload')
+  }
+
+  // A reset entry is not the oldest at the cap: refreshing updatedAt keeps the
+  // CLI session id alive when the next entry forces an eviction.
+  {
+    const file = join(dir, 'cap-reset.json')
+    let clock = 0
+    const map = createSessionMap({ file, now: () => ++clock })
+    for (let index = 0; index < 500; index += 1) {
+      map.set(ref({ dshSessionId: `dsh-${index}`, cliSessionId: `cli-${index}` }))
+    }
+    map.resetWatermark('dsh-0', 'omp') // oldest entry, now freshly used
+    assertEqual(map.get('dsh-0', 'omp').updatedAt, 501, 'reset stamps the fresh updatedAt')
+    map.set(ref({ dshSessionId: 'dsh-500', cliSessionId: 'cli-500' })) // triggers one eviction
+    assertEqual(map.get('dsh-0', 'omp').cliSessionId, 'cli-0', 'reset entry survives cap pressure')
+    assertEqual(map.get('dsh-0', 'omp').replayThroughSeq, -1, 'reset watermark survives cap pressure')
+    assertEqual(map.get('dsh-1', 'omp'), undefined, 'the genuinely oldest entry is evicted instead')
+    assert(map.get('dsh-500', 'omp'), 'new entry is present')
   }
 
   // removeForSession removes every provider for one DSH session only.

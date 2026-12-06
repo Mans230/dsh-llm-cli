@@ -104,6 +104,7 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
       const ref = refs.get(keyOf(dshSessionId, provider))
       if (!ref) return
       ref.replayThroughSeq = -1
+      ref.updatedAt = clock() // a reset session was just used; keep it off the eviction edge
       save()
     },
 
