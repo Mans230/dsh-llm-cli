@@ -44,13 +44,11 @@ import { createCodexSessions, isMissingCodexThreadError } from './src/command-br
 import { createOmpBridge, createOmpCatalogLoader } from './src/command-bridge/providers/omp.js'
 import { createGrokBridge } from './src/command-bridge/providers/grok.js'
 import {
-  OPENCODE_BUILTIN_NAMES,
   OPENCODE_PROBE_VERSION,
-  OPENCODE_TUI_SNAPSHOT,
-  createCatalogState as createOpencodeCatalogState,
-  createOpencodeBridge,
 } from './src/command-bridge/providers/opencode.js'
 import { createHermesBridge } from './src/command-bridge/providers/hermes.js'
+import { createManagedOpencodeBridge } from './src/command-bridge/opencode-host.js'
+import { createOpencodeServerManager } from './src/command-bridge/opencode-server.js'
 import {
   createCodexBridge,
   createCodexProtocolClient,
@@ -7642,14 +7640,20 @@ function normalizeConfig(raw) {
         ? config.commandTerminalType.trim()
         : undefined,
     // An OpenCode private server handle (`baseUrl`, optional token/password) or
-    // a factory that resolves one is injected by the host; the bridge never
-    // starts an unmanaged server.
+    // a factory that resolves one is injected by the host; otherwise the bridge
+    // may start and own a private server lazily for a catalog/command.
     opencodeServer:
       typeof config.opencodeServer === 'function'
         ? config.opencodeServer
         : config.opencodeServer && typeof config.opencodeServer === 'object'
           ? config.opencodeServer
           : undefined,
+    opencodeServerAutoStart: config.opencodeServerAutoStart !== false,
+    opencodeServerOwned: config.opencodeServerOwned === true,
+    opencodeServerManagerFactory:
+      typeof config.opencodeServerManagerFactory === 'function'
+        ? config.opencodeServerManagerFactory
+        : undefined,
     opencodeVersion:
       typeof config.opencodeVersion === 'string' && config.opencodeVersion.length > 0
         ? config.opencodeVersion
@@ -7688,82 +7692,30 @@ function normalizeConfig(raw) {
 }
 
 /**
- * Present an OpenCode bridge that has no private server or TUI runner. The
- * shipped menu still loads, and a command that needs either dependency names
- * exactly what is missing instead of looking like an unknown command.
+ * Identity used to isolate private OpenCode servers. The route supplies the
+ * binary/prefix; these environment variables identify the profile's config
+ * store. A different profile or cwd must never share a server.
  */
-function catalogOnlyOpencode(bridge) {
-  const clarify = (error) => {
-    const message = error instanceof Error ? error.message : String(error ?? '')
-    if (/injected server handle|ACP connection|ACP session|server session route|unmanaged server|TUI-aware PTY runner/i.test(message)) {
-      return new Error(`OpenCode server/PTY not configured: ${message}`)
-    }
-    return error
-  }
-  return {
-    ...bridge,
-    ...(typeof bridge.preflightCommand === 'function'
-      ? {
-          async preflightCommand(input) {
-            try {
-              return await bridge.preflightCommand(input)
-            } catch (error) {
-              throw clarify(error)
-            }
-          },
-        }
-      : {}),
-    async ensureSession(input) {
-      try {
-        return await bridge.ensureSession(input)
-      } catch (error) {
-        throw clarify(error)
-      }
-    },
-    async runCommand(input) {
-      try {
-        return await bridge.runCommand(input)
-      } catch (error) {
-        throw clarify(error)
-      }
-    },
-  }
+function opencodeServerProfileKey(route) {
+  return JSON.stringify([
+    process.env.OPENCODE_CONFIG ?? '',
+    process.env.OPENCODE_CONFIG_DIR ?? '',
+    process.env.XDG_CONFIG_HOME ?? '',
+    process.env.HOME ?? process.env.USERPROFILE ?? '',
+    route?.profile ?? '',
+  ])
 }
 
-/**
- * Inject the configured OpenCode private server into the host's menu load.
- * The provider factory resolves a server for command dispatch itself, but its
- * exposed `loadCatalog` only reads the context, so the host passes the resolved
- * handle (or awaits the configured factory) for every catalog load.
- */
-function withOpencodeServerContext(bridge, { server, version, cwd }) {
-  return {
-    ...bridge,
-    async loadCatalog(provider, signal, context) {
-      const resolved = typeof server === 'function' ? await server() : server
-      const baseUrl = resolved?.baseUrl ?? resolved?.url ?? resolved?.serverUrl
-      return bridge.loadCatalog(provider, signal, {
-        ...(context ?? {}),
-        ...(resolved !== undefined && resolved !== null
-          ? {
-              server: resolved,
-              ...(typeof baseUrl === 'string' && baseUrl.length > 0 ? { baseUrl } : {}),
-              ...(typeof resolved.password === 'string' && resolved.password.length > 0
-                ? { password: resolved.password }
-                : {}),
-              ...(typeof resolved.token === 'string' && resolved.token.length > 0
-                ? { token: resolved.token }
-                : {}),
-              ...(resolved.headers && typeof resolved.headers === 'object'
-                ? { headers: resolved.headers }
-                : {}),
-            }
-          : {}),
-        ...(typeof version === 'string' && version.length > 0 ? { version } : {}),
-        ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
-      })
-    },
-  }
+/** Keep one failure line, with no server output or credentials. */
+function sanitizeServerReason(error) {
+  const text = String(error?.message ?? error ?? 'unknown error')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\bserver password\s+\S+/gi, 'server password <redacted>')
+    .replace(/\bauthorization\s*[:=]\s*\S+/gi, 'authorization <redacted>')
+    .replace(/\b(?:basic|bearer)\s+[A-Za-z0-9+/=._~-]+/gi, '<redacted>')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > 0 ? text.slice(0, 300) : 'unknown error'
 }
 
 /** Register one adapter for every enabled route, the sign-in tools and the dashboard. */
@@ -8208,44 +8160,52 @@ export function apply(ctx, config) {
       const opencodeRoute = normalized.providers.opencode
       if (opencodeRoute) {
         registerSafely('opencode', () => {
-          const server = normalized.opencodeServer
-          const serverConfigured = server !== undefined
           const version = normalized.opencodeVersion ?? OPENCODE_PROBE_VERSION
+          const server = normalized.opencodeServer
+          const managerOptions = {
+            spawnProcess: spawnCommand,
+            killTree: killProcessTree,
+            route: opencodeRoute,
+            env: process.env,
+            // Leave headroom under the command bridge's 10s catalog bound so a
+            // hung startup can still settle into the shipped menu before the
+            // host aborts the catalog load. Cleanup is bounded by the same
+            // deadline inside the manager.
+            startupTimeoutMs: 8000,
+          }
+          let manager
+          try {
+            manager = typeof normalized.opencodeServerManagerFactory === 'function'
+              ? normalized.opencodeServerManagerFactory(managerOptions)
+              : createOpencodeServerManager(managerOptions)
+          } catch (error) {
+            // A broken injection seam must not drop OpenCode from the bridge;
+            // the managed wrapper will serve the static menu instead.
+            ctx.logger?.warn?.(
+              `llm-cli: OpenCode server manager unavailable: ${sanitizeServerReason(error)}`,
+            )
+          }
           const options = {
+            manager,
+            server,
+            serverOwned: normalized.opencodeServerOwned,
+            autoStart: normalized.opencodeServerAutoStart,
+            profileKey: opencodeServerProfileKey(opencodeRoute),
             sessions: sharedSessions,
             cwd: normalized.cwd,
             bin: opencodeRoute.bin,
             binArgs: opencodeRoute.binArgs,
             version,
+            logger: ctx.logger,
           }
-          if (serverConfigured) options.server = server
           if (tuiOptions.pty !== undefined) {
             options.pty = tuiOptions.pty
             options.terminalType = tuiOptions.terminalType
           }
-          if (!serverConfigured) {
-            // Catalog-only: serve the shipped TUI menu so the `/` list is
-            // populated without a private server. A command that needs the
-            // server or a PTY returns a clear error instead of leaving the
-            // agent with no OpenCode commands at all.
-            const state = createOpencodeCatalogState({
-              // Only the bridgeable builtins are advertised as protocol; the
-              // full TUI snapshot supplies the rest of the menu with its own
-              // interactive/pty classification.
-              advertised: OPENCODE_BUILTIN_NAMES.map((name) => ({ name })),
-              tui: OPENCODE_TUI_SNAPSHOT,
-              version,
-            })
-            options.catalog = state
-            options.loadCatalog = async () => state.catalog
-          }
-          const provider = createOpencodeBridge(options)
-          if (!serverConfigured) return catalogOnlyOpencode(provider)
-          return withOpencodeServerContext(provider, {
-            server,
-            version,
-            cwd: normalized.cwd,
-          })
+          // The managed wrapper loads the live server catalog lazily and falls
+          // back to the shipped menu if startup or the catalog fails. Nothing
+          // here starts a process during plugin apply.
+          return createManagedOpencodeBridge(options)
         })
       }
 

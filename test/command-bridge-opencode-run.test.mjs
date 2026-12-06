@@ -214,6 +214,41 @@ test('an advertised protocol command posts, waits, fetches and returns the text'
   assert.equal(server.requests[2].query.limit, '20')
 })
 
+test('configured server headers reach session and command requests', async (t) => {
+  const configuredHeaders = { 'x-opencode-tenant': 'tenant-a', 'x-trace': 'configured' }
+  const server = await startFakeServer(({ req, res, url }) => {
+    const method = req.method
+    const path = url.pathname
+    if (method === 'POST' && path === '/api/session') return json(res, 201, { id: SESSION })
+    if (method === 'POST' && path === `/api/session/${SESSION}/command`) return empty(res)
+    if (method === 'POST' && path === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (method === 'GET' && path === `/api/session/${SESSION}/message`) return json(res, 200, [])
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions(),
+    server: { ...serverHandle(server), headers: configuredHeaders },
+    catalog: await makeCatalog(),
+  })
+  await bridge.runCommand({
+    provider: 'opencode',
+    command: { name: 'review' },
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  const sessionRequest = server.requests.find((request) => request.method === 'POST' && request.path === '/api/session')
+  const commandRequest = server.requests.find((request) => request.path.endsWith('/command'))
+  assert.ok(sessionRequest, 'session creation reached the server')
+  assert.ok(commandRequest, 'command dispatch reached the server')
+  for (const request of [sessionRequest, commandRequest]) {
+    assert.equal(request.headers['x-opencode-tenant'], 'tenant-a')
+    assert.equal(request.headers['x-trace'], 'configured')
+  }
+})
+
 test('stale assistant output is never returned as a new command result', async (t) => {
   const server = await startFakeServer(({ req, res, url }) => {
     if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/command`) return empty(res)
