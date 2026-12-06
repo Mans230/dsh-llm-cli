@@ -109,6 +109,19 @@ function resolveProvider(providers, provider) {
   return bridge
 }
 
+/** A bounded notice when a command spent model tokens; never a host-command label. */
+function modelNotice(result) {
+  if (result === null || typeof result !== 'object') return ''
+  const tokens = Number.isFinite(result.totalTokens) ? ` (${result.totalTokens} tokens)` : ''
+  if (result.modelTurn === true) {
+    return `This command ran a model turn${tokens}; it is not CLI command output.`
+  }
+  if (result.spendsTokens === true) {
+    return `This command used a model summarization call${tokens}.`
+  }
+  return ''
+}
+
 /** Map one settled provider run to a DSH result. */
 function mapRunResult(result, command) {
   const status = result !== null && typeof result === 'object' ? result.status : undefined
@@ -123,6 +136,12 @@ function mapRunResult(result, command) {
   let text = resultText(result)
   if (result !== null && typeof result === 'object' && result.needsInput === true) {
     text = text.trim() === '' ? NEEDS_INPUT_NOTICE : `${text}\n\n${NEEDS_INPUT_NOTICE}`
+  }
+  // A model reply must never look like CLI command output. C7 owns the only
+  // CommandResult shape (text), so the signal is a bounded trailing notice.
+  const notice = modelNotice(result)
+  if (notice !== '') {
+    text = text.trim() === '' ? notice : `${text}\n\n${notice}`
   }
   return { kind: 'success', text: boundText(text) }
 }

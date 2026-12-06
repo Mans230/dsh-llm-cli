@@ -1,0 +1,490 @@
+{
+  "capturedAt": "2026-12-06T16:40:00Z",
+  "codexVersion": "0.172.0",
+  "binary": "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin\\codex.exe",
+  "platform": "win32-x64",
+  "catalogSource": "tui-popup",
+  "catalogMethod": "Type `/` in the Codex TUI and filter one letter at a time (a-z). Codex 0.172.0 has no machine-readable app-server command catalog and no command/list RPC method.",
+  "notes": [
+    "Descriptions are the TUI popup strings, sanitized; no account, path, or token data is included.",
+    "execution is conservative: all commands are reachable through the PTY driver. protocolHint names the closest app-server method when one exists, but several hints are only partial equivalents.",
+    "The popup renders two columns on wide terminals, so a line can contain two command/description pairs.",
+    "Aliases were not exposed by the popup. /btw+/side and /exit+/quit share descriptions and are listed separately rather than guessed as aliases.",
+    "All protocolHint entries are candidates. None of the slash commands is proven through the protocol driver; execution stays pty or interactive. protocolStatus distinguishes verified RPC methods from unverified command mappings."
+  ],
+  "commands": [
+    {
+      "name": "agents",
+      "description": "open the agent command center",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "app",
+      "description": "continue this session in the Desktop app",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "approve",
+      "description": "approve one retry of a recent auto-review denial",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/approveGuardianDeniedAction",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "archive",
+      "description": "archive this session",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/archive",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "btw",
+      "description": "start a side conversation",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "cd",
+      "description": "change the current working directory",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/settings/update (cwd)",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "clear",
+      "description": "clear the terminal and start a new chat",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "compact",
+      "description": "summarize conversation to prevent hitting the context limit",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/compact/start",
+      "protocolStatus": "candidate",
+      "tuiVerified": true
+    },
+    {
+      "name": "config",
+      "description": "configure Codex preferences",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "config/read, config/batchWrite",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "copy",
+      "description": "copy the last response or part of it",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "daemon",
+      "description": "Manage the local background server",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "remoteControl/status/read",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "daybreak",
+      "description": "Learn about broader access for cybersecurity work",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "delete",
+      "description": "permanently delete this session",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/delete",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "diff",
+      "description": "show git diff (including untracked files)",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "exit",
+      "description": "exit Codex",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "experimental",
+      "description": "toggle experimental features",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "experimentalFeature/list, experimentalFeature/enablement/set",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "export",
+      "description": "export the conversation as markdown",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "fast",
+      "description": "1.5x speed",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "turn/settings/update (service tier)",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "feedback",
+      "description": "send logs to maintainers or save a ZIP",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "fork",
+      "description": "fork the current chat",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/fork",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "goal",
+      "description": "set or view the goal for a long-running task",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/goal/get, thread/goal/set, thread/goal/clear",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "hooks",
+      "description": "view and manage lifecycle hooks",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "hooks/list",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "ide",
+      "description": "include current selection, open files, and other context from your IDE",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "import",
+      "description": "import setup, this project, and recent chats from Claude Code",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "externalAgentConfig/import",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "init",
+      "description": "create an AGENTS.md file with instructions for Codex",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "keymap",
+      "description": "remap TUI shortcuts",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "logout",
+      "description": "log out of Codex",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "account/logout",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "mcp",
+      "description": "list MCP tools; /mcp verbose or /mcp login <name> [--environment <id>]",
+      "source": "builtin",
+      "inputHint": "[verbose | login <name> [--environment <id>]]",
+      "execution": "pty",
+      "protocolHint": "mcpServerStatus/list, mcpServer/oauth/login",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "memories",
+      "description": "configure memory use and generation",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "memory/status, memory/reset",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "mention",
+      "description": "mention a file",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "model",
+      "description": "choose what model and reasoning effort to use",
+      "source": "builtin",
+      "execution": "interactive",
+      "protocolHint": "model/list, turn/settings/update",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "new",
+      "description": "start a new chat during a conversation",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/start",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "permissions",
+      "description": "choose what Codex is allowed to do",
+      "source": "builtin",
+      "execution": "interactive",
+      "protocolHint": "permissionProfile/list, config/batchWrite",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "pets",
+      "description": "choose or hide the terminal pet",
+      "source": "builtin",
+      "execution": "interactive"
+    },
+    {
+      "name": "plan",
+      "description": "switch to Plan mode",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "turn/settings/update (collaboration mode)",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "plugins",
+      "description": "browse plugins",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "plugin/list",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "presets",
+      "description": "run or save reusable prompts and slash commands",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "ps",
+      "description": "list background terminals",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/backgroundTerminals/list",
+      "protocolStatus": "verified-rpc"
+    },
+    {
+      "name": "pwd",
+      "description": "show the current working directory",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "quit",
+      "description": "exit Codex",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "raw",
+      "description": "toggle raw scrollback mode for copy-friendly terminal selection",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "rc",
+      "description": "manage remote control for the local background server",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "remoteControl/status/read",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "recap",
+      "description": "summarize the current conversation now",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "rename",
+      "description": "rename the current thread",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/name/set",
+      "protocolStatus": "verified-rpc"
+    },
+    {
+      "name": "resume",
+      "description": "resume a saved chat",
+      "source": "builtin",
+      "inputHint": "[session-id]",
+      "execution": "interactive",
+      "protocolHint": "thread/resume, thread/list",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "review",
+      "description": "review my current changes and find issues",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "review/start",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "side",
+      "description": "start a side conversation",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "skills",
+      "description": "use skills to improve how Codex performs specific tasks",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "skills/list",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "status",
+      "description": "show current session configuration and token usage",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/read, account/read (composite; TUI presentation is not exposed)",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "statusline",
+      "description": "configure which items appear in the status line",
+      "source": "builtin",
+      "execution": "interactive"
+    },
+    {
+      "name": "stop",
+      "description": "stop all background terminals",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "thread/backgroundTerminals/terminate",
+      "protocolStatus": "candidate"
+    },
+    {
+      "name": "subagents",
+      "description": "switch between this session's subagents",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "theme",
+      "description": "choose a syntax highlighting theme",
+      "source": "builtin",
+      "execution": "interactive"
+    },
+    {
+      "name": "title",
+      "description": "configure which items appear in the terminal title",
+      "source": "builtin",
+      "execution": "interactive"
+    },
+    {
+      "name": "tui",
+      "description": "choose the TUI mode for the next launch",
+      "source": "builtin",
+      "execution": "interactive"
+    },
+    {
+      "name": "usage",
+      "description": "view account usage or use a usage limit reset",
+      "source": "builtin",
+      "execution": "pty",
+      "protocolHint": "account/usage/read, account/rateLimits/read",
+      "protocolStatus": "verified-rpc"
+    },
+    {
+      "name": "vim",
+      "description": "toggle Vim mode for the composer",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "voice",
+      "description": "start or stop voice; use /voice settings to choose a voice",
+      "source": "builtin",
+      "inputHint": "[settings]",
+      "execution": "interactive"
+    },
+    {
+      "name": "warnings",
+      "description": "view retained warnings and diagnostic details",
+      "source": "builtin",
+      "execution": "pty"
+    },
+    {
+      "name": "worktree",
+      "description": "start or continue a conversation in a new worktree",
+      "source": "builtin",
+      "execution": "pty"
+    }
+  ],
+  "protocolStatus": "candidates; execution stays conservative until a full command path is proven",
+  "verifiedProtocolMethods": [
+    {
+      "method": "account/usage/read",
+      "command": "usage",
+      "request": {},
+      "responseKeys": [
+        "dailyUsageBuckets",
+        "summary",
+        "threadUsage"
+      ],
+      "evidence": "codex-protocol.json"
+    },
+    {
+      "method": "thread/name/set",
+      "command": "rename",
+      "request": {
+        "threadId": "<thread-id>",
+        "name": "<name>"
+      },
+      "response": {},
+      "readBack": "thread/read returns the same name",
+      "evidence": "codex-protocol.json"
+    },
+    {
+      "method": "thread/backgroundTerminals/list",
+      "command": "ps",
+      "request": {
+        "threadId": "<thread-id>",
+        "limit": 10
+      },
+      "response": {
+        "data": [],
+        "nextCursor": null
+      },
+      "capability": "experimentalApi",
+      "evidence": "codex-protocol.json"
+    }
+  ],
+  "twoWayEvidence": {
+    "command": "/compact",
+    "modelTurnCost": true,
+    "result": "TUI compaction added a contextCompaction item and a second turn visible to a new app-server process; /rename changed the thread name visible over thread/read",
+    "evidence": "codex-two-way.json"
+  },
+  "crossProcessEvidence": {
+    "result": "durable thread resumed by a new app-server process (different PID) with both user and assistant items intact",
+    "evidence": "codex-cross-process.json"
+  }
+}

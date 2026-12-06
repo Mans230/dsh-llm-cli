@@ -23,7 +23,9 @@ export function sanitizeCommandInput(raw) {
     .slice(0, MAX_INPUT)
 }
 
-const DESTRUCTIVE = new Set(['clear', 'reset', 'new', 'delete', 'remove', 'rm', 'kill', 'logout', 'handoff', 'share', 'publish', 'deploy'])
+// A context rewrite (`compress`/`compact`) is destructive of conversation
+// context even though it deletes no files; the authority requires consent.
+const DESTRUCTIVE = new Set(['clear', 'reset', 'new', 'delete', 'remove', 'rm', 'kill', 'logout', 'handoff', 'share', 'publish', 'deploy', 'compress', 'compact'])
 const DESTRUCTIVE_PHRASES = ['security cancel', 'session delete']
 
 const INTERACTIVE = new Set(['login', 'settings', 'setup', 'model', 'switch', 'agents', 'git', 'open', 'handoff', 'browser'])

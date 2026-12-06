@@ -1,0 +1,1070 @@
+{
+  "provider": "grok",
+  "cliVersion": "grok 1.0.62 (1474f9cbdd91)",
+  "capturedAt": "2026-12-06",
+  "source": "ACP available_commands_update plus ~/.grok/docs/user-guide/04-slash-commands.md",
+  "counts": {
+    "acp": 51,
+    "docsOnly": 52,
+    "total": 103
+  },
+  "notes": [
+    "Commands with availability \"acp\" were advertised by `grok agent stdio` in an available_commands_update for this session and run over ACP by sending session/prompt text \"/<name>\".",
+    "Commands with availability \"docs-only\" are documented builtins that this session did not advertise. They are either pager/TUI-only or feature-gated (memory, goals, workflows); they need the PTY driver, an enabling config change, or \"Open in CLI\".",
+    "The advertised set is session-scoped: it varies with cwd, trusted folders, enabled memory/goals/workflows and enabled user-invocable skills. Load it per session or with a short TTL, not as a global constant.",
+    "Sending an arbitrary \"/text\" over ACP is not a command invocation: the agent forwards it to the model. Only advertised names are safe to send.",
+    "Source \"skill\" comes from an enabled, user-invocable skill; \"custom\" is a workflow command. Execution and classification are heuristics for G3.",
+    "Paths and the probe working directory were replaced with <home> and <probe-cwd>."
+  ],
+  "commands": [
+    {
+      "name": "compact",
+      "description": "Compress conversation history to save context window",
+      "source": "builtin",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "always-approve",
+      "description": "Toggle always-approve mode (skip all permission prompts)",
+      "inputHint": "on|off",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "destructive",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "context",
+      "description": "Show context window usage and session stats",
+      "source": "builtin",
+      "execution": "protocol",
+      "classification": "read-only",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "session-info",
+      "description": "Show session details (model, turns, context usage)",
+      "aliases": [
+        "status",
+        "info"
+      ],
+      "source": "builtin",
+      "execution": "protocol",
+      "classification": "read-only",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "feedback",
+      "description": "Send feedback about the current session",
+      "inputHint": "feedback text",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "deep-research",
+      "description": "Research with bounded parallel agents, cross-check evidence, and write a cited report",
+      "inputHint": "<query>",
+      "source": "custom",
+      "execution": "protocol",
+      "classification": "long-running",
+      "availability": "acp",
+      "origin": "workflow:builtin"
+    },
+    {
+      "name": "workflow",
+      "description": "Launch a saved workflow, list runs, or manage a run (pause, resume, stop, save)",
+      "inputHint": "<name> [--agent-budget N] [--effort LEVEL] [args] | runs | pause|resume|stop|save [name]",
+      "source": "builtin",
+      "execution": "protocol",
+      "classification": "long-running",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "goal",
+      "description": "Set, manage, or check an autonomous goal",
+      "inputHint": "<objective> [--budget <tokens>] | status | pause | resume | clear",
+      "source": "builtin",
+      "execution": "protocol",
+      "classification": "long-running",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "loop",
+      "description": "Run a prompt on a recurring interval",
+      "inputHint": "[interval] <prompt>",
+      "source": "builtin",
+      "execution": "protocol",
+      "classification": "long-running",
+      "availability": "acp",
+      "origin": "builtin"
+    },
+    {
+      "name": "android-client-development",
+      "description": "Build or change an Android client for an existing remote coding service using Kotlin, Android lifecycle APIs, and a trusted WebView; use for app structure, navigation, file transfers, permissions, and Gradle implementation.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:android-client-development"
+    },
+    {
+      "name": "android-device-verification",
+      "description": "Verify an Android remote coding client on an emulator or authorized physical phone, including pairing, real task execution, approvals, file transfers, lifecycle changes, reconnect, and release security boundaries.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:android-device-verification"
+    },
+    {
+      "name": "brainstorming",
+      "description": "You MUST use this before any creative work - creating features, building components, adding functionality, modifying behavior, or planning anything new, in software or out of it (a talk, a business, a renovation).",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:brainstorming"
+    },
+    {
+      "name": "browser-use",
+      "description": "Direct browser control via CDP for web interaction: automation, scraping, testing, screenshots, and site/app work.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:browser-use"
+    },
+    {
+      "name": "diagnosing-superpowers",
+      "description": "Use when a superpowers session went wrong and your human partner wants to know why — repeated work, ignored plans, stumbles, poor results, a skill that didn't fire, \"it took too long\", \"why is it so expensive\", \"what is it doing\" — or wants to build a bug report for the superpowers maintainers, for the current session or a past one identified by id or path, on any harness.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:diagnosing-superpowers"
+    },
+    {
+      "name": "dispatching-parallel-agents",
+      "description": "Use when facing 2+ independent tasks that can be worked on without shared state or sequential dependencies",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:dispatching-parallel-agents"
+    },
+    {
+      "name": "executing-plans",
+      "description": "Use when executing an implementation plan in the current session as the implementer yourself — your human partner chose inline execution, or no subagent tool is available",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:executing-plans"
+    },
+    {
+      "name": "finishing-a-development-branch",
+      "description": "Use when implementation is complete, all tests pass, and you need to decide how to integrate the work",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:finishing-a-development-branch"
+    },
+    {
+      "name": "i-have-adhd",
+      "description": "Shape output for a reader with ADHD: lead with the next action, number multi-step work, restate state across turns, suppress tangents, give specific time estimates, make wins visible. Invoke with /i-have-adhd; stays on until \"stop adhd mode\".",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:i-have-adhd"
+    },
+    {
+      "name": "opencode-integration",
+      "description": "Integrate an Android or browser client with an existing OpenCode server; inspect the installed version's real pairing, authentication, sessions, skills, streaming, approvals, and model interfaces before implementation.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:opencode-integration"
+    },
+    {
+      "name": "receiving-code-review",
+      "description": "Use when receiving code review feedback, before implementing suggestions, especially if feedback seems unclear or technically questionable - requires technical rigor and verification, not performative agreement or blind implementation",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:receiving-code-review"
+    },
+    {
+      "name": "requesting-code-review",
+      "description": "Use when completing tasks, implementing major features, or before merging to verify work meets requirements",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:requesting-code-review"
+    },
+    {
+      "name": "secure-remote-client",
+      "description": "Design or review Android-to-server pairing, authentication, credential storage, TLS/private transport, WebView navigation, and privileged remote actions for a coding client that can control files and terminals.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:secure-remote-client"
+    },
+    {
+      "name": "subagent-driven-development",
+      "description": "Use when executing implementation plans with independent tasks in the current session",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:subagent-driven-development"
+    },
+    {
+      "name": "systematic-debugging",
+      "description": "Use when encountering any bug, test failure, or unexpected behavior, before proposing fixes",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:systematic-debugging"
+    },
+    {
+      "name": "test-driven-development",
+      "description": "Use when implementing any feature or bugfix, before writing implementation code",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:test-driven-development"
+    },
+    {
+      "name": "ui-ux-pro-max",
+      "description": "UI/UX design intelligence for web, mobile, and desktop. This skill should be used when designing, building, reviewing, or fixing interfaces, including pages, components, design systems, accessibility, interaction, responsive layout, typography, color, charts, and stack-specific UI implementation. Searchable local data: 79 searchable styles (50 active), 192 product palettes and reasoning profiles, 74 font pairings, 119 UX guidelines, 105 icons, 17 GSAP presets, 25 chart types, and 22 stacks.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:ui-ux-pro-max"
+    },
+    {
+      "name": "using-git-worktrees",
+      "description": "Use when starting feature work that needs isolation from current workspace or before executing implementation plans - ensures an isolated workspace exists via native tools or git worktree fallback",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:using-git-worktrees"
+    },
+    {
+      "name": "using-superpowers",
+      "description": "Use when starting any conversation - establishes how to find and use skills, requiring skill invocation before ANY response including clarifying questions",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:using-superpowers"
+    },
+    {
+      "name": "verification-before-completion",
+      "description": "Use when about to claim work is complete, fixed, or passing, before committing or creating PRs - requires running verification commands and confirming output before making any success claims; evidence before assertions always",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:verification-before-completion"
+    },
+    {
+      "name": "writing-plans",
+      "description": "Use when you have a spec or requirements for a multi-step task, before touching code",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:writing-plans"
+    },
+    {
+      "name": "writing-skills",
+      "description": "Use when creating new skills, editing existing skills, or verifying skills work before deployment",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:user",
+      "qualifiedName": "user:writing-skills"
+    },
+    {
+      "name": "build-with-ai",
+      "description": "Build AI apps on SpaceXAI (XAI_API_KEY + api.x.ai)",
+      "inputHint": "<what you're building>",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:build-with-ai"
+    },
+    {
+      "name": "code-review",
+      "description": "Run an extremely strict maintainability review for abstraction quality, giant files, and spaghetti-condition growth. Use for a deep code quality audit or an especially harsh maintainability review.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:code-review"
+    },
+    {
+      "name": "create-skill",
+      "description": "Create a new Grok skill",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:create-skill"
+    },
+    {
+      "name": "create-workflow",
+      "description": "Author a new multi-agent workflow",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:create-workflow"
+    },
+    {
+      "name": "design",
+      "description": "Run the full design-doc-writer and design-doc-reviewer loop until consensus. Produces a polished design document with a PR plan.",
+      "inputHint": "<description of what to design> [--publish]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:design"
+    },
+    {
+      "name": "execute-plan",
+      "description": "Execute a PR Plan DAG from a design document. Parses the plan, topologically sorts it, implements PRs in parallel using worktree-isolated subagents, runs mandatory orchestrator-level review, and assembles either a Graphite PR stack or a plain-git branch stack depending on tool availability.",
+      "inputHint": "<design-doc-path> [--effort N] [--concurrency N] [--dry-run] [--resume <PLAN_ID>] [--instructions \"...\"] [--no-graphite] [--auto-pr]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:execute-plan"
+    },
+    {
+      "name": "game-assets",
+      "description": "Engine-ready game art, 2D sprites to 3D models",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:game-assets"
+    },
+    {
+      "name": "bundled:imagine",
+      "description": "Prompting and workflow guidance for Imagine image and video tools",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:imagine"
+    },
+    {
+      "name": "implement",
+      "description": "Run the full implement-review-fix loop using implementer and reviewer personas. Supports effort-based multi-reviewer scaling (2–7 reviewers) with automatic specialization selection. Includes memory-based feedback loop that learns from past review patterns. Loops until all reviewers find 0 issues of any severity.",
+      "inputHint": "[--effort N] <description of what to implement>",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:implement"
+    },
+    {
+      "name": "learn",
+      "description": "Learn from your own Grok Build sessions and tune your setup: add skills for things you keep typing, fix stale skill instructions, and retire skills, plugins, or MCP servers you never use. Use on \"/learn\", \"learn from my traces\", \"what skills do I never use\". Not for summarizing sessions into notes or memory.",
+      "inputHint": "[--mode step|auto|report] [--days N | --since-last | --limit N] [--per-trace] [--include-headless] [--cwd PATH] [--focus TEXT] [--resume]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:learn"
+    },
+    {
+      "name": "long-running-background-tasks",
+      "description": "Required reading before you start, watch, or wait on anything that keeps running after you launch it — background jobs, watchers, scheduled loops, CI, pull requests, training runs, dev servers, long builds. Read it before you launch such work and before you report on its state. Saying where a running job stands counts as working on it. Use when: about to launch, supervise, inspect, diagnose, or report on work that keeps running after it is started.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:long-running-background-tasks"
+    },
+    {
+      "name": "pr-babysit",
+      "description": "Monitor PRs, fix CI failures, address review comments (human and bot/automated), resolve merge conflicts, and restack stacks. Supports independent PRs, Graphite stacks, and GitHub stacked PRs (gh-stack). Optional ship lands a ready PR bottom-up when every job has passed and no comments remain open.",
+      "inputHint": "add [--ship] <number> | remove <number> | list | check | ship [on|off] [number...]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:pr-babysit"
+    },
+    {
+      "name": "resume-claude",
+      "description": "Continue from a recent Claude Code session",
+      "inputHint": "[words describing the session | session id]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:resume-claude"
+    },
+    {
+      "name": "resume-codex",
+      "description": "Continue from a recent Codex session",
+      "inputHint": "[words describing the session | session id]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:resume-codex"
+    },
+    {
+      "name": "resume-cursor",
+      "description": "Continue from a recent Cursor session",
+      "inputHint": "[words describing the session | session id]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:resume-cursor"
+    },
+    {
+      "name": "review",
+      "description": "Run a reviewer subagent against your whole branch vs main, your uncommitted working state, a named branch, a single GitHub PR, or an entire Graphite/stacked-PR stack (one reviewer subagent per PR). A bare /review defaults to reviewing your uncommitted working state when the tree is dirty, or your whole branch vs main when the tree is clean. Main, local, and branch modes write a review file plus a summary to disk. PR and stack modes post the findings as a PENDING GitHub review for the user to inspect and submit through the UI. Use --main for an explicit clean-tree branch review, --stack for stacked PRs, --submit to publish immediately as COMMENT, or --approve to publish and approve; the default remains PENDING.",
+      "inputHint": "[--main | --local | --branch <name> | --pr <number-or-url> | --stack <number-or-url> | <auto-detect>] [--approve | --submit]",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:review"
+    },
+    {
+      "name": "skill-design-principles",
+      "description": "Concise, high-signal principles for writing and editing skills well. Use whenever authoring or editing a skill.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:skill-design-principles"
+    },
+    {
+      "name": "statusline",
+      "description": "Configure the Grok Build status line.",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:statusline"
+    },
+    {
+      "name": "threejs-frame-conventions",
+      "description": "One frame for Three.js controls, camera, and facing",
+      "source": "skill",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "skill:bundled",
+      "qualifiedName": "bundled:threejs-frame-conventions"
+    },
+    {
+      "name": "learn-traces",
+      "description": "Workflow: Map-reduce a collected set of Grok Build sessions into a curated list of harness changes: new or edited skills, plugin enables, deletes",
+      "inputHint": "[--agent-budget N] [--effort LEVEL] [args]",
+      "source": "custom",
+      "execution": "protocol",
+      "classification": "mutating",
+      "availability": "acp",
+      "origin": "workflow:bundled"
+    },
+    {
+      "name": "new",
+      "description": "Start a fresh session and clear the current conversation. Alias:",
+      "aliases": [
+        "clear"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "resume",
+      "description": "Open the session picker to reload a previous session from disk. /resume <session-id-or-title> resumes that session directly when the ID or title picks exactly one; on the daemon route, it says why instead when the session the daemon finds was started under another sandbox profile, unless",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "dashboard",
+      "description": "Open the Agent Dashboard: live roster of top-level sessions in this pager (peek, reply, dispatch, pin, rename, stop, attach). Aliases: /agents-dashboard,",
+      "aliases": [
+        "agents-dashboard",
+        "sessions"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "fork",
+      "description": "Branch the current session into a new agent, keeping history up to this",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "rewind",
+      "description": "Roll the conversation back to an earlier turn and discard everything after it. /undo is the same",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "copy",
+      "description": "Copy the most recent response's source markdown to the clipboard. Pass a number to copy the Nth-latest response instead, or a file path to write the text to a file rather than the clipboard (handy over SSH, where the local clipboard is often",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "read-only",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "export",
+      "description": "Export the conversation to a file or the clipboard. As with /copy, a file name that is taken is refused and the file stays as it",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "read-only",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "quit",
+      "description": "Quit the application. Alias:",
+      "aliases": [
+        "exit"
+      ],
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "home",
+      "description": "Leave the current session and return to the welcome screen. Alias:",
+      "aliases": [
+        "welcome"
+      ],
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "delete",
+      "description": "Delete the current session's history. Confirms first. Stops any running turn, background tasks, and subagents before wiping history. Returns to the welcome screen, or to the dashboard when you opened the session from the",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "destructive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "rename",
+      "description": "Rename the current session. Alias:",
+      "aliases": [
+        "title"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "model",
+      "description": "Switch models. Accepts a model ID or display name (case-insensitive). When the model offers more than one context window, you can add a window size next. For reasoning models you can add an effort level last. The picker asks in the same order: model, then window, then effort. Alias:",
+      "aliases": [
+        "m"
+      ],
+      "inputHint": "<name>",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "effort",
+      "description": "Set reasoning effort on the **current** model without reselecting it. Levels are low, medium, high, and xhigh, and it only applies when the active model supports reasoning",
+      "inputHint": "<level>",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "context-window",
+      "description": "Set the context window for the current model. The command is listed only when the model supports more than one size. It accepts the short label or the raw token count. The choice lasts for the session. It carries over to a new model that supports the same size. A size smaller than the current usage",
+      "inputHint": "<size>",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "auto",
+      "description": "Both are real toggles for the permission mode: they stay in the menu, and running the mode you're already in turns it back",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "destructive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "multiline",
+      "description": "Toggle multiline input. When it's on, Enter inserts a newline and Shift+Enter (or Alt+Enter) sends the message. Mid-turn, a bare Enter on an empty composer still force-sends the top queued follow-up. Alias: /ml. With multiline off, the composer footer shows the newline chord once the draft is",
+      "aliases": [
+        "ml"
+      ],
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "history",
+      "description": "Open prompt-history search: fuzzy-search this session's prompts newest-first, then press Enter or Tab to drop a match back into the",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "compact-mode",
+      "description": "Toggle compact display — less padding and tighter spacing for denser",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "density",
+      "description": "Set how much of each tool call the transcript shows. The levels run from most to least",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "vim-mode",
+      "description": "Toggle vim-style scrollback keys (j/k, h/l, g/G, y/Y, and so on). With it off (the default), a bare letter or Shift+letter in the scrollback just focuses the prompt and types the character. The setting persists to [ui]",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "edit-prompt",
+      "description": "Open an external editor for the prompt, in either render mode. Grok resolves $VISUAL, then $EDITOR, then vi; command values may include quoted arguments. Saving replaces the draft without sending it, and saving an empty file clears it. Typing /edit-prompt necessarily replaces the composer's",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "minimal",
+      "description": "Switch the current session to the other render mode, in place. /minimal (offered while you're in fullscreen) switches to the experimental scrollback-native mode; /fullscreen (offered while you're in minimal; alias /full) switches back to standard fullscreen mode. The switch happens inside the",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "fullscreen",
+      "description": "Switch the current session to the other render mode, in place. /minimal (offered while you're in fullscreen) switches to the experimental scrollback-native mode; /fullscreen (offered while you're in minimal; alias /full) switches back to standard fullscreen mode. The switch happens inside the",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "plan",
+      "description": "Enter plan",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "view-plan",
+      "description": "Open a preview of the current saved plan. Aliases: /show-plan,",
+      "aliases": [
+        "show-plan",
+        "plan-view"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "memory",
+      "description": "Browse, view, and manage saved memories. Alias: /mem. Inside the modal, t turns memory on or off for the session, x deletes the selected note, and s shows content-free queue, lease, and retention diagnostics. The t toggle is session-scoped: it does not edit config.toml, and new sessions follow the",
+      "aliases": [
+        "mem"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "flush",
+      "description": "Wait until memory capture has saved every finished or stopped turn of this session. Capture normally runs in the background after each turn. Use /flush before you close Grok or run /dream. The status line shows \"Flushing memory…\" while it runs, and a scrollback line reports the outcome (for example",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "dream",
+      "description": "Run memory consolidation now. Dream folds inbox observations into organized topics. The status line shows \"Consolidating memory…\" while it runs, and a scrollback line reports what happened: how many observations were merged into how many topics, that there was nothing to consolidate, or that",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "remember",
+      "description": "Save a note to global memory now. Grok shows the note for review first, and the next Dream folds it into a",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "hooks",
+      "description": "Open the extensions modal on the Hooks tab, where you can view loaded hooks, add or remove custom ones, and toggle them individually. The modal does not grant project trust — see 10-hooks.md for the trust",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "plugins",
+      "description": "Open the extensions modal on the Plugins tab to view installed plugins, install new ones from the marketplace, and manage",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "marketplace",
+      "description": "Open the extensions modal on the Marketplace tab to browse and install",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "skills",
+      "description": "Open the extensions modal on the Skills tab to view installed",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "imagine",
+      "description": "Generate an image from a text",
+      "inputHint": "<description>",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "imagine-video",
+      "description": "Generate a video from a text (or image) description. It plans shots, generates source images, and animates them with",
+      "inputHint": "<description>",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "workflows",
+      "description": "Open the extensions modal on the **Workflows** tab — a browse-only catalog of the saved workflows Grok discovered (built-ins, project .grok/workflows/, and user ~/.grok/workflows/), with each entry's source, description, and path. On the shell route, the same catalog is listed for the model under",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "theme",
+      "description": "Switch the color theme. Alias:",
+      "aliases": [
+        "t"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "btw",
+      "description": "Send an aside to the agent without interrupting the current task. In minimal mode (--minimal), the answer shows up in a dismissible panel above the prompt: Esc dismisses it, a finished answer is saved into native scrollback, and a late reply to an already-dismissed panel is dropped. The side",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "mcps",
+      "description": "Open the MCP servers management",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "doctor",
+      "description": "Check the current session for terminal, clipboard, color, input, notification, and sandbox issues. Doctor shows what it found and how to resolve each issue. Run /doctor fix to list available automatic fixes; other findings include manual steps. /terminal-setup, /terminal-check, and /terminal-info",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "release-notes",
+      "description": "View release notes for the current version. Alias:",
+      "aliases": [
+        "changelog"
+      ],
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "read-only",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "docs",
+      "description": "Browse the built-in How-to Guides, open the online Build docs, or jump straight to a guide by title. Aliases: /howto,",
+      "aliases": [
+        "howto",
+        "guides"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "tutorial",
+      "description": "Open the onboarding tutorial: a short list of topics (your first prompt, attaching context, navigation, slash commands, worktrees, plan mode, customization, switching from another agent tool) — each a ~30-second read, with → flowing straight to the next topic. Nothing auto-shows — this command (or",
+      "aliases": [
+        "tour",
+        "onboarding"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "import-claude",
+      "description": "Open the Claude import modal to bring over ~/.claude settings: permissions, environment variables, MCP servers, hooks, and",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "config-agents",
+      "description": "Open the agents modal to view and manage agent definitions, set the default, and switch the active one. Alias:",
+      "aliases": [
+        "agents"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "personas",
+      "description": "Create, edit, and delete personas. A subagent can apply a persona to shape how it",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "login",
+      "description": "Log in or re-authenticate without leaving the",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "logout",
+      "description": "Log out and return to the login",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "destructive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "usage",
+      "description": "View credit usage or manage billing. Alias:",
+      "aliases": [
+        "cost"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "privacy",
+      "description": "Open Settings on **Coding data, retention, and training**, where you choose **Opt in** or **Opt out**. Takes no",
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "settings",
+      "description": "Open the settings modal to view and change configuration interactively. Aliases: /config, /preferences,",
+      "aliases": [
+        "config",
+        "preferences",
+        "prefs"
+      ],
+      "source": "builtin",
+      "execution": "interactive",
+      "classification": "interactive",
+      "availability": "docs-only",
+      "origin": "builtin"
+    },
+    {
+      "name": "timestamps",
+      "description": "Set which rows show the clock time: off, minimal (only your prompts and each turn's Worked for … line), or on (every message, the default). Same as the **Timestamps** row in",
+      "inputHint": "<off|minimal|on>",
+      "source": "builtin",
+      "execution": "pty",
+      "classification": "mutating",
+      "availability": "docs-only",
+      "origin": "builtin"
+    }
+  ]
+}

@@ -62,6 +62,13 @@ for (const file of [
   'src/command-bridge/types.ts',
   'src/command-bridge/providers/omp.js',
   'src/command-bridge/providers/omp-session.js',
+  'src/command-bridge/providers/grok.js',
+  'src/command-bridge/providers/opencode.js',
+  'src/command-bridge/providers/hermes.js',
+  'src/command-bridge/providers/hermes-commands.json',
+  'src/command-bridge/providers/codex.js',
+  'src/command-bridge/providers/codex-session.js',
+  'src/command-bridge/fixtures/codex-commands-0.172.0.json',
 ]) {
   assert(paths.has(file), `the packed tarball contains ${file}`)
 }

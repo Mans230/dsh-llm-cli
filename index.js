@@ -40,8 +40,19 @@ import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 import { acquireSessionLock } from './src/command-bridge/session-lock.js'
 import { createOmpSessions, defaultOmpSessionRoot } from './src/command-bridge/providers/omp-session.js'
+import { createCodexSessions, isMissingCodexThreadError } from './src/command-bridge/providers/codex-session.js'
 import { createOmpBridge, createOmpCatalogLoader } from './src/command-bridge/providers/omp.js'
-import { defaultSessionMapFile } from './src/command-bridge/session-map.js'
+import { createGrokBridge } from './src/command-bridge/providers/grok.js'
+import {
+  OPENCODE_BUILTIN_NAMES,
+  OPENCODE_PROBE_VERSION,
+  OPENCODE_TUI_SNAPSHOT,
+  createCatalogState as createOpencodeCatalogState,
+  createOpencodeBridge,
+} from './src/command-bridge/providers/opencode.js'
+import { createHermesBridge } from './src/command-bridge/providers/hermes.js'
+import { createCodexBridge } from './src/command-bridge/providers/codex.js'
+import { createSessionMap, defaultSessionMapFile } from './src/command-bridge/session-map.js'
 import { createCommandBridge, setCommandBridge } from './src/command-bridge/bridge.js'
 
 export const name = 'llm-cli'
@@ -3631,6 +3642,28 @@ class CliAdapter {
     return this._ompSessions
   }
 
+  /**
+   * Lazily create the shared C3 map for CLI routes without their own turn
+   * adapter (Grok, OpenCode, Hermes). Codex and OMP reuse the map their turn
+   * adapters write so a command resumes the session a turn created.
+   */
+  get cliSessions() {
+    this._cliSessions ??= createSessionMap({ file: this.config.sessionMapFile })
+    return this._cliSessions
+  }
+
+  /**
+   * Lazily create the Codex thread map: a mount without a Codex turn must not
+   * read or create the host's real `~/.dsh` session file.
+   */
+  get codexSessions() {
+    this._codexSessions ??= createCodexSessions({
+      file: this.config.sessionMapFile,
+      startThread: this.config.codexStartThread,
+    })
+    return this._codexSessions
+  }
+
   /** Record a failed turn so the dashboard shows it beside the successful ones. */
   recordFailure(provider, model, startedAt, message, retryAt) {
     this.ledger?.record({
@@ -4395,12 +4428,15 @@ class CliAdapter {
   }
 
   /**
-   * Serialize OMP turns per DSH session. The command writer uses the same
-   * `withSessionLock` primitive, so a turn and a slash command cannot append
-   * to one CLI transcript at the same time.
+   * Serialize shared-CLI turns per DSH session. The command writer uses the
+   * same `withSessionLock` primitive, so a turn and a slash command cannot
+   * append to one CLI transcript or durable thread at the same time.
    */
   async *stream(options) {
-    const sessionId = options?.provider === 'omp'
+    const provider = options?.provider
+    const route = provider ? this.config.providers?.[provider] : undefined
+    const sharesSession = provider === 'omp' || (provider === 'codex' && route?.appServer === true)
+    const sessionId = sharesSession
       && typeof options.sessionId === 'string'
       && options.sessionId.length > 0
       ? options.sessionId
@@ -4481,6 +4517,7 @@ class CliAdapter {
     let acpPrompt
     let codexInput
     let ompTurn
+    let codexTurn
     let ephemeralSessionDir
     const removePromptDir = () => { if (promptDir) { try { rmSync(promptDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
     const removeEphemeralSession = () => { if (ephemeralSessionDir) { try { rmSync(ephemeralSessionDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
@@ -4513,9 +4550,22 @@ class CliAdapter {
           }
         }
       }
+      if (provider === 'codex' && route.appServer && !taskMode
+        && typeof options.sessionId === 'string' && options.sessionId.length > 0) {
+        // A DSH conversation maps to one durable app-server thread. Plan the
+        // replay before the prompt is built so a resumed thread receives only
+        // the messages it does not already own.
+        codexTurn = this.codexSessions.plan(options.sessionId, allMessages, cwd, options.model)
+        if (codexTurn.skip) {
+          const message = `llm-cli: "${route.displayName}" has no new conversation messages to send; the Codex thread is already up to date.`
+          this.recordFailure(provider, options.model, turnStartedAt, message)
+          throw new Error(message)
+        }
+      }
       // A resumed CLI session already owns the earlier transcript, so only the
       // delta is flattened; images are resolved from the same slice.
-      const messages = ompTurn ? ompTurn.messages : allMessages
+      const sessionTurn = ompTurn ?? codexTurn
+      const messages = sessionTurn ? sessionTurn.messages : allMessages
       const messageImages = messages.map((message) => Array.isArray(message?.content)
         ? message.content.filter((block) => block?.type === 'image')
         : [])
@@ -4533,9 +4583,9 @@ class CliAdapter {
       const attachedImages = new Set(blocks)
       // The system prompt is part of the first replay only; a resumed CLI
       // session already has it, and repeating it would double-feed history.
-      const includeSystem = ompTurn && !ompTurn.fullReplay ? false : this.config.includeSystemPrompt === true
-      const promptOptions = ompTurn ? { ...options, messages } : options
-      const prompt = (taskMode ? options.taskPrompt : buildPrompt(promptOptions, includeSystem, attachedImages, Boolean(ompTurn && !ompTurn.fullReplay))) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
+      const includeSystem = sessionTurn && !sessionTurn.fullReplay ? false : this.config.includeSystemPrompt === true
+      const promptOptions = sessionTurn ? { ...options, messages } : options
+      const prompt = (taskMode ? options.taskPrompt : buildPrompt(promptOptions, includeSystem, attachedImages, Boolean(sessionTurn && !sessionTurn.fullReplay))) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
       const images = []
       const imageContent = []
       // Only Grok's ACP transport consumes inline base64; the file-path routes
@@ -4670,6 +4720,7 @@ class CliAdapter {
     let codexCompleted = false
     let codexTurnStarted = false
     let codexThreadId
+    let codexResumeId
     let codexTurnId
     const codexTextItems = new Map()
     let acpCompleted = false
@@ -4707,14 +4758,91 @@ class CliAdapter {
         if (codexInput) {
           let packet
           try { packet = JSON.parse(trimmed) } catch { continue }
-          if (packet?.error) { cliError = packet.error.message ?? 'Codex app-server request failed'; killProcessTree(child) }
+          if (packet?.id === 2) {
+            if (packet.error) {
+              if (codexResumeId) {
+                if (isMissingCodexThreadError(packet.error)) {
+                  // The mapped thread was deleted or is unreadable. Clear the
+                  // dead mapping and retry once without a resume.
+                  if (codexTurn?.sessionId) {
+                    try { this.codexSessions.taint(codexTurn.sessionId) } catch { /* the retry still starts a new thread */ }
+                  }
+                  retryWithoutResume = true
+                  killProcessTree(child)
+                  break
+                }
+                // A transient/auth resume failure must not churn the thread:
+                // keep the mapping and surface the reason so the same thread
+                // can be resumed by the next healthy turn.
+                cliError = packet.error.message ?? 'Codex app-server request failed'
+                killProcessTree(child)
+              } else {
+                cliError = packet.error.message ?? 'Codex app-server request failed'
+                killProcessTree(child)
+              }
+            } else {
+              const threadId = packet.result?.thread?.id
+              if (!threadId) {
+                cliError = 'Codex returned no thread id'
+                killProcessTree(child)
+              } else if (codexResumeId && threadId !== codexResumeId && !options._codexRetry) {
+                // Codex resumed a different thread than requested. Its history
+                // is incomplete, so reset the watermark and retry from scratch
+                // with a full replay into a new durable thread.
+                if (codexTurn?.sessionId) {
+                  try { this.codexSessions.reset(codexTurn.sessionId) } catch { /* the retry still replays */ }
+                }
+                retryWithoutResume = true
+                killProcessTree(child)
+                break
+              } else {
+                codexThreadId = threadId
+                if (codexTurn?.sessionId && !codexResumeId) {
+                  try {
+                    this.codexSessions.recordSession(
+                      codexTurn.sessionId,
+                      threadId,
+                      codexTurn.replayThroughSeq,
+                      options.messages,
+                      codexTurn.cwd,
+                      options.model,
+                    )
+                  } catch {
+                    /* session sharing is best effort; the turn itself still works */
+                  }
+                }
+                send({ id: 3, method: 'turn/start', params: { threadId: codexThreadId, input: codexInput, ...selection } })
+              }
+            }
+          } else if (packet?.error) { cliError = packet.error.message ?? 'Codex app-server request failed'; killProcessTree(child) }
           else if (packet?.id === 1) {
             send({ method: 'initialized' })
-            send({ id: 2, method: 'thread/start', params: { model: options.model, cwd, sandbox: route.sandbox ?? 'read-only', approvalPolicy: 'never', ephemeral: true } })
-          } else if (packet?.id === 2) {
-            codexThreadId = packet.result?.thread?.id
-            if (!codexThreadId) { cliError = 'Codex returned no thread id'; killProcessTree(child) }
-            else send({ id: 3, method: 'turn/start', params: { threadId: codexThreadId, input: codexInput, ...selection } })
+            codexResumeId = !options._codexRetry && typeof codexTurn?.resumeId === 'string' && codexTurn.resumeId.length > 0
+              ? codexTurn.resumeId
+              : undefined
+            if (codexResumeId) {
+              send({
+                id: 2,
+                method: 'thread/resume',
+                params: { threadId: codexResumeId, cwd: codexTurn.resumeCwd ?? cwd },
+              })
+            } else {
+              // A DSH session gets a durable thread (`ephemeral: false`, the
+              // probe's shape) so the TUI and the command bridge can resume it.
+              // A subagent task or a turn without a DSH session id stays
+              // throwaway.
+              send({
+                id: 2,
+                method: 'thread/start',
+                params: {
+                  model: options.model,
+                  cwd,
+                  sandbox: route.sandbox ?? 'read-only',
+                  approvalPolicy: 'never',
+                  ephemeral: !codexTurn,
+                },
+              })
+            }
           } else if (packet?.id === 3) {
             codexTurnId = packet.result?.turn?.id
             codexTurnStarted = !!codexTurnId
@@ -4863,10 +4991,13 @@ class CliAdapter {
       const exit = await closed
       if (retryWithoutResume) {
         // The mismatch was detected before any text; run the turn again as a
-        // new session. The mapping was cleared above, so plan() will replay
-        // the full DSH transcript into a fresh CLI session.
+        // new session/thread. The mapping was reset above, so plan() will
+        // replay the full DSH transcript into a fresh CLI session or thread.
         finishCleanup()
-        yield* this.streamUnlocked({ ...options, _ompRetry: true })
+        yield* this.streamUnlocked({
+          ...options,
+          ...(provider === 'codex' ? { _codexRetry: true } : { _ompRetry: true }),
+        })
         return
       }
       if (codexCompleted && !cliError) exit.code = 0
@@ -4957,6 +5088,21 @@ class CliAdapter {
           /* session sharing is best effort; the answer is still valid */
         }
       }
+      if (provider === 'codex' && codexTurn?.sessionId && codexThreadId) {
+        try {
+          this.codexSessions.commit(
+            codexTurn.sessionId,
+            codexThreadId,
+            options.messages?.length ?? 0,
+            options.messages,
+            codexTurn.cwd,
+            options.model,
+          )
+          committed = true
+        } catch {
+          /* session sharing is best effort; the answer is still valid */
+        }
+      }
 
       let calls = []
       try { if (bridgeEnabled) calls = bridgeCalls(text, offeredTools) } catch (error) {
@@ -5013,6 +5159,16 @@ class CliAdapter {
       if (provider === 'omp' && ompTurn?.sessionId && cliSessionId && !committed) {
         try {
           this.ompSessions.taint(ompTurn.sessionId)
+        } catch {
+          /* the failed turn is already reported; cleanup is best effort */
+        }
+      }
+      // Codex appends the user message to the durable thread even when the turn
+      // fails. Drop the mapping so a retry replays into a new thread instead of
+      // resuming partial history and writing the same user turn twice.
+      if (provider === 'codex' && codexTurn?.sessionId && codexThreadId && !committed) {
+        try {
+          this.codexSessions.taint(codexTurn.sessionId)
         } catch {
           /* the failed turn is already reported; cleanup is best effort */
         }
@@ -7423,6 +7579,30 @@ function normalizeConfig(raw) {
       typeof config.sessionMapFile === 'string' && config.sessionMapFile.length > 0
         ? config.sessionMapFile
         : defaultSessionMapFile(),
+    // The host may create a durable Codex thread for a command that arrives
+    // before any turn. X3's ensureThread seam calls this when no thread is mapped.
+    codexStartThread: typeof config.codexStartThread === 'function' ? config.codexStartThread : undefined,
+    // Optional TUI-aware command runner and the DSH terminal backend it needs.
+    // Without them the commands that need a TUI still register a menu and fail
+    // per command with a clear error; the bridge itself stays installed.
+    commandPty:
+      config.commandPty && typeof config.commandPty === 'object' && typeof config.commandPty.run === 'function'
+        ? config.commandPty
+        : undefined,
+    commandTerminalType:
+      typeof config.commandTerminalType === 'string' && config.commandTerminalType.trim() !== ''
+        ? config.commandTerminalType.trim()
+        : undefined,
+    // An OpenCode private server handle (`baseUrl`, optional token/password) is
+    // injected by the host; the bridge never starts an unmanaged server.
+    opencodeServer:
+      config.opencodeServer && typeof config.opencodeServer === 'object'
+        ? config.opencodeServer
+        : undefined,
+    opencodeVersion:
+      typeof config.opencodeVersion === 'string' && config.opencodeVersion.length > 0
+        ? config.opencodeVersion
+        : undefined,
     // Empty means remote reads are refused; loopback never needs it.
     dashboardToken: typeof config.dashboardToken === 'string' ? config.dashboardToken.trim() : '',
     signInTtlMs:
@@ -7453,6 +7633,38 @@ function normalizeConfig(raw) {
           }
         : null,
     providers,
+  }
+}
+
+/**
+ * Present an OpenCode bridge that has no private server or TUI runner. The
+ * shipped menu still loads, and a command that needs either dependency names
+ * exactly what is missing instead of looking like an unknown command.
+ */
+function catalogOnlyOpencode(bridge) {
+  const clarify = (error) => {
+    const message = error instanceof Error ? error.message : String(error ?? '')
+    if (/injected server handle|ACP connection|ACP session|server session route|unmanaged server|TUI-aware PTY runner/i.test(message)) {
+      return new Error(`OpenCode server/PTY not configured: ${message}`)
+    }
+    return error
+  }
+  return {
+    ...bridge,
+    async ensureSession(input) {
+      try {
+        return await bridge.ensureSession(input)
+      } catch (error) {
+        throw clarify(error)
+      }
+    },
+    async runCommand(input) {
+      try {
+        return await bridge.runCommand(input)
+      } catch (error) {
+        throw clarify(error)
+      }
+    },
   }
 }
 
@@ -7817,35 +8029,154 @@ export function apply(ctx, config) {
     try {
       commandBridge = createCommandBridge({ ctx, logger: ctx.logger })
 
+      // A provider bridge is optional at runtime. A construction failure is
+      // logged and skipped; it must never disable the other providers or the
+      // bridge itself.
+      const registerSafely = (id, factory) => {
+        try {
+          commandBridge.registerProvider(id, factory())
+        } catch (error) {
+          ctx.logger?.warn?.(
+            `llm-cli: command bridge provider "${id}" is unavailable: ${String(error?.message ?? error)}`,
+          )
+        }
+      }
+
+      // A lazily-created C3 map: only a command that actually runs touches the
+      // host's session file.
+      const lazySessions = (accessor) => ({
+        get: (dshSessionId, provider) => accessor().get(dshSessionId, provider),
+        set: (ref) => accessor().set(ref),
+        remove: (dshSessionId, provider) => accessor().remove(dshSessionId, provider),
+        resetWatermark: (dshSessionId, provider) => accessor().resetWatermark(dshSessionId, provider),
+        load: () => accessor().load(),
+      })
+
       const ompRoute = normalized.providers.omp
       if (ompRoute) {
-        // The provider bridge and the menu share the route's binary, shim
-        // prefix, and cwd. The same spawn path keeps a Windows `.cmd` shim
-        // launchable from both sides.
-        const ompSpawn = (_bin, args, options) => spawnCommand(ompRoute, args, options)
-        const loadCatalog = createOmpCatalogLoader({
-          bin: ompRoute.bin,
-          spawn: ompSpawn,
-          cwd: normalized.cwd,
+        registerSafely('omp', () => {
+          // The provider bridge and the menu share the route's binary, shim
+          // prefix, and cwd. The same spawn path keeps a Windows `.cmd` shim
+          // launchable from both sides.
+          const ompSpawn = (_bin, args, options) => spawnCommand(ompRoute, args, options)
+          const loadCatalog = createOmpCatalogLoader({
+            bin: ompRoute.bin,
+            spawn: ompSpawn,
+            cwd: normalized.cwd,
+          })
+          // Lazy on purpose: this is the same C3 map instance the OMP turn
+          // adapter writes, but touching it would read the host's session file
+          // on a mount that never selects OMP.
+          const ompSessionMap = {
+            get: (dshSessionId, provider) => adapter.ompSessions.map.get(dshSessionId, provider),
+            set: (ref) => adapter.ompSessions.map.set(ref),
+            remove: (dshSessionId, provider) => adapter.ompSessions.map.remove(dshSessionId, provider),
+            resetWatermark: (dshSessionId, provider) => adapter.ompSessions.map.resetWatermark(dshSessionId, provider),
+            load: () => adapter.ompSessions.map.load(),
+          }
+          return createOmpBridge({
+            loadCatalog,
+            spawn: ompSpawn,
+            catalogCache: commandBridge.catalogCache,
+            sessionMap: ompSessionMap,
+            sessionDir: normalized.sessionDir,
+            bin: ompRoute.bin,
+          })
         })
-        // Lazy on purpose: this is the same C3 map instance the OMP turn
-        // adapter writes, but touching it would read the host's session file
-        // on a mount that never selects OMP.
-        const ompSessionMap = {
-          get: (dshSessionId, provider) => adapter.ompSessions.map.get(dshSessionId, provider),
-          set: (ref) => adapter.ompSessions.map.set(ref),
-          remove: (dshSessionId, provider) => adapter.ompSessions.map.remove(dshSessionId, provider),
-          resetWatermark: (dshSessionId, provider) => adapter.ompSessions.map.resetWatermark(dshSessionId, provider),
-          load: () => adapter.ompSessions.map.load(),
-        }
-        commandBridge.registerProvider('omp', createOmpBridge({
-          loadCatalog,
-          spawn: ompSpawn,
-          catalogCache: commandBridge.catalogCache,
-          sessionMap: ompSessionMap,
-          sessionDir: normalized.sessionDir,
-          bin: ompRoute.bin,
+      }
+
+      const sharedSessions = lazySessions(() => adapter.cliSessions)
+      const tuiOptions = normalized.commandPty !== undefined && normalized.commandTerminalType !== undefined
+        ? { pty: normalized.commandPty, terminalType: normalized.commandTerminalType }
+        : {}
+
+      const grokRoute = normalized.providers.grok
+      if (grokRoute) {
+        registerSafely('grok', () => {
+          const grokSpawn = (_bin, args, options) => spawnCommand(grokRoute, args, options)
+          return createGrokBridge({
+            sessions: sharedSessions,
+            // The Grok factory builds its own TUI-aware runner over the shared
+            // Harness terminal service when no runner is injected.
+            terminals: commandBridge.services.terminals,
+            spawnProcess: grokSpawn,
+            bin: grokRoute.bin,
+            binArgs: grokRoute.binArgs,
+            ...tuiOptions,
+          })
+        })
+      }
+
+      const opencodeRoute = normalized.providers.opencode
+      if (opencodeRoute) {
+        registerSafely('opencode', () => {
+          const server = normalized.opencodeServer
+          const version = normalized.opencodeVersion ?? OPENCODE_PROBE_VERSION
+          const options = {
+            sessions: sharedSessions,
+            cwd: normalized.cwd,
+            bin: opencodeRoute.bin,
+            binArgs: opencodeRoute.binArgs,
+            version,
+          }
+          if (server !== undefined) options.server = server
+          if (tuiOptions.pty !== undefined) {
+            options.pty = tuiOptions.pty
+            options.terminalType = tuiOptions.terminalType
+          }
+          if (server === undefined) {
+            // Catalog-only: serve the shipped TUI menu so the `/` list is
+            // populated without a private server. A command that needs the
+            // server or a PTY returns a clear error instead of leaving the
+            // agent with no OpenCode commands at all.
+            const state = createOpencodeCatalogState({
+              // Only the bridgeable builtins are advertised as protocol; the
+              // full TUI snapshot supplies the rest of the menu with its own
+              // interactive/pty classification.
+              advertised: OPENCODE_BUILTIN_NAMES.map((name) => ({ name })),
+              tui: OPENCODE_TUI_SNAPSHOT,
+              version,
+            })
+            options.catalog = state
+            options.loadCatalog = async () => state.catalog
+          }
+          const provider = createOpencodeBridge(options)
+          return server === undefined ? catalogOnlyOpencode(provider) : provider
+        })
+      }
+
+      const hermesRoute = normalized.providers.hermes
+      if (hermesRoute) {
+        registerSafely('hermes', () => createHermesBridge({
+          sessions: sharedSessions,
+          bin: hermesRoute.bin,
+          binArgs: hermesRoute.binArgs,
+          cwd: normalized.cwd,
+          profile: hermesRoute.profile,
+          ...tuiOptions,
         }))
+      }
+
+      const codexRoute = normalized.providers.codex
+      if (codexRoute) {
+        registerSafely('codex', () => {
+          // The same C3 map and thread seam the Codex turn adapter uses, so a
+          // command resumes the thread a turn created.
+          const codexSessions = {
+            get: (dshSessionId, provider) => adapter.codexSessions.map.get(dshSessionId, provider),
+            set: (ref) => adapter.codexSessions.map.set(ref),
+            remove: (dshSessionId, provider) => adapter.codexSessions.map.remove(dshSessionId, provider),
+            resetWatermark: (dshSessionId, provider) => adapter.codexSessions.map.resetWatermark(dshSessionId, provider),
+            load: () => adapter.codexSessions.map.load(),
+          }
+          return createCodexBridge({
+            sessions: codexSessions,
+            ensureThread: (input) => adapter.codexSessions.ensureThread(input),
+            bin: codexRoute.bin,
+            cwd: normalized.cwd,
+            ...tuiOptions,
+          })
+        })
       }
 
       setCommandBridge(ctx, commandBridge)

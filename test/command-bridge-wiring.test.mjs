@@ -316,7 +316,13 @@ function config(overrides = {}) {
   assert(bridge !== undefined, 'the flag on creates a bridge')
   assertEqual(ctx.listeners.has('agent/created'), true, 'agent/created is observed')
   assertEqual(ctx.listeners.has('agent/disposed'), true, 'agent/disposed is observed')
-  assertEqual(Object.keys(bridge.providers).length, 0, 'the provider registry starts empty')
+  // Every enabled route registers its bridge up front; no agent has loaded a
+  // catalog yet, so this proves registration is host-owned, not agent-owned.
+  assertEqual(
+    Object.keys(bridge.providers).sort(),
+    ['opencode'],
+    'the enabled route registers a catalog-only provider before any agent attaches',
+  )
   assert(ctx.routes.includes('opencode'), 'the ordinary routes still register')
   await ctx.dispose()
 }

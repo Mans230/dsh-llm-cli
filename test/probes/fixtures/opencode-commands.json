@@ -1,0 +1,594 @@
+{
+  "provider": "opencode",
+  "cliVersion": "2.4.2",
+  "capturedAt": "2026-12-06",
+  "probe": "test/probes/opencode-probe.mjs",
+  "isolation": "All captures used XDG_DATA_HOME/XDG_CONFIG_HOME/XDG_STATE_HOME/XDG_CACHE_HOME under a temporary directory. No live config or auth was changed.",
+  "catalogs": {
+    "acp": {
+      "method": "ACP available_commands_update after session/new or session/load",
+      "completeForBridgeableCommands": true,
+      "includesCustomMarkdownCommands": true,
+      "notes": "Names and descriptions only; aliases and input hints are not structured fields."
+    },
+    "server": {
+      "method": "GET /api/command (experimental)",
+      "completeForBridgeableCommands": false,
+      "notes": "Omitted the built-in compact command in v2.4.2. Returns { name, description } only. Dispatch was verified with POST /api/session/:sessionID/command using a custom command; compact has a dedicated POST /api/session/:sessionID/compact route."
+    },
+    "tui": {
+      "method": "PTY rendering of the interactive / menu",
+      "completeForBridgeableCommands": false,
+      "notes": "Superset of ACP: adds UI-local commands such as /cd, /models, /sessions, /editor, /terminal and /worktrees. Alias groups are inferred from identical descriptions."
+    },
+    "skills": {
+      "method": "GET /api/skill (experimental)",
+      "notes": "Skills are separate from slash commands. They are attached to prompts; they are not expanded as /commands."
+    }
+  },
+  "commands": [
+    {
+      "name": "init",
+      "description": "guided AGENTS.md setup",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "acp",
+      "serverEndpoint": "/api/session/:sessionID/command"
+    },
+    {
+      "name": "review",
+      "description": "review changes [commit|branch|pr], defaults to uncommitted",
+      "aliases": [],
+      "inputHint": "commit|branch|pr (optional; defaults to uncommitted)",
+      "inputHintSource": "description-brackets",
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "acp",
+      "serverEndpoint": "/api/session/:sessionID/command"
+    },
+    {
+      "name": "goal",
+      "description": "keep working until an objective is met [pause|resume|clear]",
+      "aliases": [],
+      "inputHint": "pause|resume|clear (optional)",
+      "inputHintSource": "description-brackets",
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "acp",
+      "serverEndpoint": "/api/session/:sessionID/command"
+    },
+    {
+      "name": "automation",
+      "description": "create an automation, or list, pause, resume and delete this project's automations",
+      "aliases": [],
+      "inputHint": "create|list|pause|resume|delete (optional)",
+      "inputHintSource": "description-prose",
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "acp",
+      "serverEndpoint": "/api/session/:sessionID/command"
+    },
+    {
+      "name": "compact",
+      "description": "Compact the session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "acp",
+      "serverEndpoint": "/api/session/:sessionID/compact"
+    }
+  ],
+  "customCommands": [
+    {
+      "name": "opencode-probe-custom",
+      "description": "Probe custom command",
+      "aliases": [],
+      "inputHint": null,
+      "source": "custom",
+      "execution": "protocol",
+      "surface": "acp",
+      "fixtureOnly": true,
+      "file": ".opencode/command/opencode-probe-custom.md"
+    }
+  ],
+  "tuiCommands": [
+    {
+      "name": "agents",
+      "description": "Switch agent",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "auth",
+      "description": "Connect an integration",
+      "aliases": [
+        "login",
+        "connect"
+      ],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "automation",
+      "description": "create an automation, or list, pause, resume and delete this project's automations",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "tui"
+    },
+    {
+      "name": "btw",
+      "description": "One-shot answer from the session's context without adding to the conversation",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "cd",
+      "description": "Change working directory",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "clear",
+      "description": "Clear session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "compact",
+      "description": "Compact session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "tui"
+    },
+    {
+      "name": "connect",
+      "description": "Connect an integration",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "auth"
+    },
+    {
+      "name": "continue",
+      "description": "Switch session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "sessions"
+    },
+    {
+      "name": "copy",
+      "description": "Copy last assistant message",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "debug",
+      "description": "View debug info",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "diff",
+      "description": "Open diff viewer",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "editor",
+      "description": "Open editor",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "effort",
+      "description": "Switch model variant",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "thinking"
+    },
+    {
+      "name": "exit",
+      "description": "Exit the app",
+      "aliases": [
+        "q",
+        "quit"
+      ],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "export",
+      "description": "Export session transcript",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "fork",
+      "description": "Fork session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "goal",
+      "description": "keep working until an objective is met [pause|resume|clear]",
+      "aliases": [],
+      "inputHint": "pause|resume|clear (optional)",
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "tui",
+      "inputHintSource": "description-brackets"
+    },
+    {
+      "name": "help",
+      "description": "Help",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "highlights",
+      "description": "Show release highlights",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "init",
+      "description": "guided AGENTS.md setup",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "tui"
+    },
+    {
+      "name": "login",
+      "description": "Connect an integration",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "auth"
+    },
+    {
+      "name": "mcps",
+      "description": "MCP servers",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "models",
+      "description": "Switch model",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "new",
+      "description": "New session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "open",
+      "description": "Open session or project",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "project"
+    },
+    {
+      "name": "pair",
+      "description": "Pair device",
+      "aliases": [
+        "web"
+      ],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "plugins",
+      "description": "Plugins",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "project",
+      "description": "Open session or project",
+      "aliases": [
+        "projects",
+        "open"
+      ],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "projects",
+      "description": "Open session or project",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "project"
+    },
+    {
+      "name": "q",
+      "description": "Exit the app",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui",
+      "aliasOf": "exit"
+    },
+    {
+      "name": "quit",
+      "description": "Exit the app",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui",
+      "aliasOf": "exit"
+    },
+    {
+      "name": "reload",
+      "description": "Reload configuration",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "rename",
+      "description": "Rename session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "resume",
+      "description": "Switch session",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "sessions"
+    },
+    {
+      "name": "review",
+      "description": "review changes [commit|branch|pr], defaults to uncommitted",
+      "aliases": [],
+      "inputHint": "commit|branch|pr (optional; defaults to uncommitted)",
+      "source": "builtin",
+      "execution": "protocol",
+      "surface": "tui",
+      "inputHintSource": "description-brackets"
+    },
+    {
+      "name": "sessions",
+      "description": "Switch session",
+      "aliases": [
+        "continue",
+        "resume"
+      ],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "settings",
+      "description": "Open settings",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "skills",
+      "description": "Skills",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "stats",
+      "description": "Usage statistics",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "status",
+      "description": "View status",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "terminal",
+      "description": "New terminal",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "themes",
+      "description": "Switch theme",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "thinking",
+      "description": "Switch model variant",
+      "aliases": [
+        "effort",
+        "variants"
+      ],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "timeline",
+      "description": "Jump to message",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    },
+    {
+      "name": "undo",
+      "description": "Undo previous message",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "update",
+      "description": "Update OpenCode",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "usage",
+      "description": "View usage",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "pty",
+      "surface": "tui"
+    },
+    {
+      "name": "variants",
+      "description": "Switch model variant",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "thinking"
+    },
+    {
+      "name": "web",
+      "description": "Pair device",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui",
+      "aliasOf": "pair"
+    },
+    {
+      "name": "worktrees",
+      "description": "Manage workspaces",
+      "aliases": [],
+      "inputHint": null,
+      "source": "builtin",
+      "execution": "interactive",
+      "surface": "tui"
+    }
+  ],
+  "aliasInference": "aliasOf marks entries whose TUI description is identical to the canonical entry. This is strong but not a protocol-level guarantee.",
+  "execution": {
+    "protocol": "POST /api/session/:sessionID/command { name, text } then POST /api/experimental/session/:sessionID/wait and GET /api/session/:sessionID/message. Also reachable through ACP session/prompt with /name, but ACP does not stream the command turn.",
+    "pty": "Start the TUI on the shared session, send /name, render with a headless terminal, return the final screen text.",
+    "interactive": "Opens a picker, editor, browser or other UI that cannot be answered as text; use \"Open in CLI\" in phase 5."
+  }
+}

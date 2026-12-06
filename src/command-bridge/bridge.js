@@ -482,6 +482,9 @@ export function createCommandBridge({
     const live = [...states.keys()]
     await Promise.allSettled(live.map((agent) => detachAgent(agent, 'command bridge disposed')))
     await whenSettled()
+    // A disposed bridge must not keep advertising provider bridges: a caller
+    // that still holds the handle would otherwise see a live registry.
+    for (const id of Object.keys(providers)) delete providers[id]
     cache.clear()
   }
 
