@@ -1,10 +1,10 @@
-ï»¿# Changelog
+# Changelog
 
 All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.1]
 
 ### Fixed
 
@@ -14,7 +14,7 @@ All notable changes to this plugin are documented here. The format follows
   403 is classified as a rejected credential (upstream issue #58891) with the
   re-login steps, and no longer implies a paid plan is required.
 - Label the real Hermes scope. `hermes insights --days N` sums a rolling
-  window that ends now, so a 5-hour dashboard range reads a trailing 1Ã—24h
+  window that ends now, so a 5-hour dashboard range reads a trailing 1×24h
   window; the report's `Period:` line is parsed into `from`/`to`, and
   `scopeDays`/`scopeLabel` label the real scope in the card, the dashboard
   scope note and the coverage warnings instead of the false "whole-day window".
@@ -30,7 +30,7 @@ All notable changes to this plugin are documented here. The format follows
   model table is populated when the report lists models.
 - Report a partially priced estimate as a lower bound: `Unknown:` and
   `Included:` session counts are parsed, `costPartial`/`costUnknownSessions`
-  are exposed, and the card renders e.g. `â‰¥ $0.58 Â· 6 unpriced`.
+  are exposed, and the card renders e.g. `= $0.58 · 6 unpriced`.
 - Reconcile Hermes' total tokens: the difference above input + output becomes
   the cache slice (slices still sum to the total) and the reader no longer
   claims no cache counter exists.
@@ -58,7 +58,7 @@ All notable changes to this plugin are documented here. The format follows
 ### Added
 
 - Add the `hermes` CLI as a fifth model route. It streams
-  `hermes chat --query-file â€¦ --format stream-json`, reads the configured
+  `hermes chat --query-file … --format stream-json`, reads the configured
   `model.default` (pin `models` for more), forwards the documented reasoning
   levels, accepts one image, and reports `hermes insights` whole-day totals plus
   `hermes usage --json` account windows in the dashboard. Sign-in drives
@@ -97,7 +97,7 @@ All notable changes to this plugin are documented here. The format follows
 - Keep only the route-supported recent images attached to a turn, so historical
   images can no longer fail every later OpenCode, Grok or Codex request.
 - Read Hermes sign-in state from `hermes status --full`; the default summary has
-  no per-provider âœ“ rows, so a signed-in account read as signed out.
+  no per-provider ? rows, so a signed-in account read as signed out.
 - Read sub-cent `~$<0.0001` Hermes estimates and show `< $0.01` instead of
   "no estimated cost" or a rounded `$0.00`.
 - Launch interpreter-only `.cmd` shims through `cmd.exe`, so Hermes' command-file
@@ -239,7 +239,7 @@ All notable changes to this plugin are documented here. The format follows
   placed on the normalized object had no reader.
 - **Two palette entries** in the browser half (`grok`, `opencode`) that no chart
   colour lookup referenced.
-- A tautological `assert(true, â€¦)` at the end of the ledger suite, which could
+- A tautological `assert(true, …)` at the end of the ledger suite, which could
   never fail and proved nothing.
 
 ### Fixed
@@ -438,13 +438,13 @@ zero for a figure the CLI never produced.
   (`codex exec --json`), including a device-code sign-in flow
   (`codex login --device-auth`).
 - **Real Codex subscription limits**: the dashboard reads the 5-hour (`primary`)
-  and weekly (`secondary`) rate-limit windows â€” used percentage and reset time â€”
+  and weekly (`secondary`) rate-limit windows — used percentage and reset time —
   from Codex's own session rollouts, plus its published context window.
 - Codex model discovery from the CLI's own catalog
   (`~/.codex/models_cache.json`).
 - **5-hour** option in the usage window selector (alongside 7d/30d/90d/all),
   with fractional-day window support end to end.
-- `plan.grok.weeklyPremium` â€” configure the grok.com "Weekly Premium Limit"
+- `plan.grok.weeklyPremium` — configure the grok.com "Weekly Premium Limit"
   (used percent + reset time) since the Grok CLI exposes no quota. A
   `~/.grok/subscription.json` snapshot is honoured if one exists.
 - Best-effort Codex error surfacing: an error event from `codex exec --json`
