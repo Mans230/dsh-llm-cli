@@ -2,7 +2,7 @@
  * omp adapter defect regressions. Each case drives the built-in omp route
  * through a local stub and never touches an account or the network.
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -13,8 +13,14 @@ const root = join(tmpdir(), `dsh-llm-cli-omp-adapter-${process.pid}`)
 rmSync(root, { recursive: true, force: true })
 mkdirSync(root, { recursive: true })
 
-/** A batch shim that resolves to `node <stub>` and forwards the omp argv. */
+/** A launcher that resolves to `node <stub>` and forwards the omp argv. */
 function wrapperFor(stubName) {
+  if (process.platform !== 'win32') {
+    const file = join(root, `${stubName.replace(/\.mjs$/, '')}.sh`)
+    writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${join(root, stubName)}" "$@"\n`, 'utf8')
+    chmodSync(file, 0o755)
+    return file
+  }
   const file = join(root, `${stubName.replace(/\.mjs$/, '')}.cmd`)
   writeFileSync(
     file,
