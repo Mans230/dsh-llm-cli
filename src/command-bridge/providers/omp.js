@@ -15,12 +15,16 @@
  * tests, so no test ever has to launch the real CLI.
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 export const OMP_PROVIDER = 'omp'
 export const OMP_CATALOG_ID = 'catalog'
+export const OMP_RUN_ID = 'run'
 export const DEFAULT_TIMEOUT_MS = 20_000
+export const DEFAULT_RUN_TIMEOUT_MS = 120_000
+export const DEFAULT_TURN_TIMEOUT_MS = 30_000
+export const DEFAULT_MAX_OUTPUT = 12_000
 export const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
 
 /**
@@ -483,4 +487,662 @@ export async function loadCatalog(providerOrSignal, maybeSignal) {
     bin,
     readVersion: () => readOmpVersion(bin),
   })(providerOrSignal, maybeSignal)
+}
+
+/* ------------------------------------------------------------------------- *
+ * Command execution
+ *
+ * Builtin slash commands are local handlers: OMP streams their output as
+ * `command_output` events and ends them on the correlated `prompt` response
+ * with `agentInvoked:false`. The response is the hard stop; a local command
+ * never emits `prompt_result`. Anything absent from the live catalog is
+ * rejected host-side because OMP turns an unknown slash command into a real,
+ * billable model turn (`/help` is the proven example).
+ * ------------------------------------------------------------------------- */
+
+const CONTROL_INPUT = /[\u0000-\u001f\u007f-\u009f]/g
+const TURN_TERMINATORS = new Set([
+  'prompt_result',
+  'agent_end',
+  'turn_end',
+  'turn_complete',
+  'session_idle',
+])
+const INPUT_REQUESTS = new Set(['ask', 'editor', 'select'])
+const INTERACTIVE_EXECUTIONS = new Set(['interactive', 'pty'])
+
+/** A command that is absent from the catalog but has a documented RPC path. */
+const GOAL_COMMAND = Object.freeze({
+  name: 'goal',
+  description: 'Read or change goal mode',
+  source: 'builtin',
+  execution: 'protocol',
+})
+
+function runAbortError(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) return reason
+  const error = new Error(reason === undefined ? 'OMP command run aborted' : String(reason))
+  error.name = 'AbortError'
+  return error
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw runAbortError(signal)
+}
+
+/** Command input is one safe line: no newline can submit a second command. */
+function singleLine(value) {
+  return String(value ?? '').replace(CONTROL_INPUT, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function withoutProviderPrefix(name) {
+  const stripped = commandName(name)
+  const prefix = `${OMP_PROVIDER}:`
+  return stripped.startsWith(prefix) ? commandName(stripped.slice(prefix.length)) : stripped
+}
+
+function parseInvocation(command, rawInput) {
+  let raw = typeof rawInput === 'string' ? rawInput : ''
+  let name =
+    typeof command === 'string'
+      ? command
+      : command && typeof command === 'object'
+        ? command.name
+        : ''
+
+  name = withoutProviderPrefix(name)
+  if (name === '') {
+    const match = raw.trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/)
+    if (match) {
+      name = withoutProviderPrefix(match[1])
+      raw = match[2] ?? ''
+    }
+  }
+
+  return { name, rawInput: singleLine(raw) }
+}
+
+function catalogCommands(payload) {
+  if (Array.isArray(payload)) return payload
+  if (Array.isArray(payload?.commands)) return payload.commands
+  return []
+}
+
+function buildCatalogIndex(payload) {
+  const list = []
+  const byName = new Map()
+
+  for (const entry of catalogCommands(payload)) {
+    if (!entry || typeof entry !== 'object') continue
+    const name = withoutProviderPrefix(entry.name)
+    if (name === '') continue
+    const normalized = {
+      ...entry,
+      name,
+      execution: entry.execution ?? classifyExecution(entry),
+    }
+    list.push(normalized)
+    if (!byName.has(name)) byName.set(name, normalized)
+    if (Array.isArray(entry.aliases)) {
+      for (const alias of entry.aliases) {
+        const aliasName = withoutProviderPrefix(alias)
+        if (aliasName !== '' && !byName.has(aliasName)) byName.set(aliasName, normalized)
+      }
+    }
+  }
+
+  return { list, byName }
+}
+
+function dshSessionIdOf(agent) {
+  const candidates = [
+    agent?.session?.id,
+    agent?.session?.header?.id,
+    agent?.session?.sessionId,
+    agent?.sessionId,
+    agent?.id,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return ''
+}
+
+function safeSessionSegment(value) {
+  const segment = String(value ?? '').trim()
+  if (segment === '' || segment === '.' || segment === '..' || /[\\/]/.test(segment)) {
+    throw new Error('OMP command bridge: the DSH session id is not a safe directory segment')
+  }
+  return segment
+}
+
+function sessionDirectoryFor(ref, base) {
+  if (typeof ref?.sessionDir === 'string' && ref.sessionDir.trim().length > 0) {
+    return ref.sessionDir
+  }
+  if (typeof base === 'function') return base(ref)
+  const root =
+    typeof base === 'string' && base.trim().length > 0
+      ? join(base, OMP_PROVIDER)
+      : join(homedir(), '.dsh', 'llm-cli-sessions', OMP_PROVIDER)
+  return join(root, safeSessionSegment(ref.dshSessionId))
+}
+
+function bounded(text, maxOutput) {
+  const value = typeof text === 'string' ? text : String(text ?? '')
+  return value.length > maxOutput ? value.slice(value.length - maxOutput) : value
+}
+
+function formatCount(value) {
+  const number = Number(value)
+  return Number.isFinite(number) ? String(number) : undefined
+}
+
+function renderSessionStats(data, ref) {
+  const source =
+    data && typeof data === 'object'
+      ? data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+        ? data.data
+        : data
+      : {}
+
+  const sessionId = firstString(source.sessionId, source.session?.id, ref?.cliSessionId) || '(unknown)'
+  const lines = [`Session: ${sessionId}`]
+
+  const counts = []
+  const count = (label, value) => {
+    const formatted = formatCount(value)
+    if (formatted !== undefined) counts.push(`${label} ${formatted}`)
+  }
+  count('user', source.userMessages)
+  count('assistant', source.assistantMessages)
+  count('tool calls', source.toolCalls)
+  count('tool results', source.toolResults)
+  count('total', source.totalMessages)
+  if (counts.length > 0) lines.push(`Messages: ${counts.join(', ')}`)
+
+  const tokens = []
+  const token = (label, value) => {
+    const formatted = formatCount(value)
+    if (formatted !== undefined) tokens.push(`${label} ${formatted}`)
+  }
+  token('input', source.inputTokens ?? source.tokens?.input)
+  token('output', source.outputTokens ?? source.tokens?.output)
+  token('total', source.totalTokens ?? source.tokens?.total)
+  if (tokens.length > 0) lines.push(`Tokens: ${tokens.join(', ')}`)
+
+  if (lines.length === 1) lines.push('Session stats returned no message counts.')
+  return lines.join('\n')
+}
+
+function textFromMessage(payload) {
+  if (!payload || typeof payload !== 'object') return ''
+  const direct = [
+    payload.delta,
+    payload.text,
+    payload.data?.delta,
+    payload.data?.text,
+    payload.data?.output,
+    payload.message?.text,
+    payload.data?.message?.text,
+  ]
+  for (const value of direct) {
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+
+  const content =
+    payload.message?.content ??
+    payload.data?.message?.content ??
+    payload.data?.content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .filter((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('')
+  }
+  return ''
+}
+
+function uiRequestText(payload) {
+  return firstString(
+    payload.prompt,
+    payload.message,
+    payload.data?.prompt,
+    payload.data?.message,
+    'This command needs input. Open OMP to continue.',
+  )
+}
+
+function needsInputRequest(payload) {
+  const method = firstString(
+    payload.method,
+    payload.data?.method,
+    payload.data?.kind,
+    payload.data?.type,
+  )
+  return method !== undefined && INPUT_REQUESTS.has(method.toLowerCase())
+}
+
+function renderHelp(index) {
+  const commands = [...index.list].sort((a, b) => a.name.localeCompare(b.name))
+  if (commands.length === 0) {
+    return 'No OMP commands are available. Refresh the catalog or check the OMP installation.'
+  }
+  return commands
+    .map((command) => {
+      const hint = command.inputHint ? ` ${command.inputHint}` : ''
+      const description = command.description ? ` — ${command.description}` : ''
+      return `/${command.name}${hint}${description}`
+    })
+    .join('\n')
+}
+
+function firstToken(value) {
+  return String(value ?? '').trim().split(/\s+/)[0]
+}
+
+/**
+ * Build an OMP `ProviderBridge` command executor.
+ *
+ * Every command runs against the shared session:
+ * `omp --mode rpc --session-dir <dir> --resume <cliSessionId>`.
+ * A placeholder ref (`cliSessionId === ''`) omits `--resume`; OMP4 replaces it
+ * with the real id created by the turn adapter.
+ *
+ * @param {object} [options]
+ * @param {Array<object>|{ commands: Array<object> }} [options.catalog] Catalog
+ *   to gate on. When omitted, the bridge lazily calls `loadCatalog`.
+ * @param {Function} [options.loadCatalog] Injectable catalog loader.
+ * @param {object} [options.sessionMap] C3 `SessionMap` (get/set).
+ * @param {Function|string} [options.sessionDir] Session directory base.
+ * @param {Function} [options.spawn] child_process.spawn-compatible function.
+ * @param {Function} [options.killTree] Called with the child in `finally`.
+ * @param {string} [options.bin] OMP executable.
+ * @param {number} [options.timeoutMs] Hard command timeout.
+ * @param {number} [options.turnTimeoutMs] Budget after `agentInvoked:true`.
+ * @param {number} [options.maxOutput] Result text bound (default 12000).
+ * @param {() => number} [options.now] Clock for session refs.
+ * @param {string} [options.cwd] Working directory for the RPC process.
+ * @param {NodeJS.ProcessEnv} [options.env] Environment for the RPC process.
+ */
+export function createOmpBridge({
+  catalog,
+  loadCatalog: loadCatalogFn = loadCatalog,
+  sessionMap,
+  sessionDir,
+  spawn: spawnProcess = spawn,
+  killTree = defaultKillTree,
+  bin = defaultOmpBinary(),
+  timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
+  turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  maxOutput = DEFAULT_MAX_OUTPUT,
+  now = Date.now,
+  cwd = tmpdir(),
+  env = process.env,
+} = {}) {
+  let catalogIndex = catalog === undefined ? null : buildCatalogIndex(catalog)
+  const locks = new Map()
+
+  async function catalogIndexFor(signal) {
+    if (catalogIndex) return catalogIndex
+    const loaded = await loadCatalogFn(OMP_PROVIDER, signal)
+    catalogIndex = buildCatalogIndex(loaded)
+    return catalogIndex
+  }
+
+  function normalizeRef(ref, dshSessionId) {
+    return {
+      dshSessionId,
+      provider: OMP_PROVIDER,
+      cliSessionId: typeof ref?.cliSessionId === 'string' ? ref.cliSessionId : '',
+      replayThroughSeq: Number.isFinite(ref?.replayThroughSeq) ? ref.replayThroughSeq : -1,
+      updatedAt: Number.isFinite(ref?.updatedAt) ? ref.updatedAt : now(),
+      ...(typeof ref?.sessionDir === 'string' && ref.sessionDir.trim().length > 0
+        ? { sessionDir: ref.sessionDir }
+        : {}),
+    }
+  }
+
+  async function ensureSession({ provider = OMP_PROVIDER, agent, signal } = {}) {
+    void provider
+    throwIfAborted(signal)
+
+    const dshSessionId = dshSessionIdOf(agent)
+    if (dshSessionId === '') {
+      throw new Error('OMP command bridge: a DSH session id is required')
+    }
+
+    const stored = sessionMap?.get?.(dshSessionId, OMP_PROVIDER)
+    if (stored) return normalizeRef(stored, dshSessionId)
+
+    // OMP4 wires the real id. The placeholder is deterministic and deliberately
+    // not persisted: storing it would make the turn adapter resume a fake id.
+    return {
+      dshSessionId,
+      provider: OMP_PROVIDER,
+      cliSessionId: '',
+      replayThroughSeq: -1,
+      updatedAt: 0,
+    }
+  }
+
+  function serialize(key, task) {
+    const previous = locks.get(key) ?? Promise.resolve()
+    const run = previous.then(task)
+    const guard = run.then(
+      () => {},
+      () => {},
+    )
+    locks.set(key, guard)
+    guard.then(() => {
+      if (locks.get(key) === guard) locks.delete(key)
+    })
+    return run
+  }
+
+  async function runRpcProcess({ args, request, mode, name, ref, signal }) {
+    let child
+    try {
+      throwIfAborted(signal)
+      child = spawnProcess(bin, args, {
+        cwd,
+        env,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      })
+      if (!child || typeof child.on !== 'function' || !child.stdout || !child.stdin) {
+        throw new Error('OMP command bridge: the RPC spawner did not return a child process with stdio')
+      }
+
+      return await new Promise((resolve, reject) => {
+        let settled = false
+        let timer
+        let onAbort
+        let buffer = ''
+        let stderr = ''
+        let output = ''
+        let turn = false
+        const label = `/${name}`
+
+        const cleanup = () => {
+          if (timer) clearTimeout(timer)
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+        }
+        const settle = (result) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(result)
+        }
+        const fail = (error) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        }
+        const arm = (ms) => {
+          if (timer) clearTimeout(timer)
+          timer = setTimeout(() => {
+            settle({ text: bounded(output, maxOutput), status: 'timeout' })
+          }, ms)
+        }
+        const append = (value) => {
+          if (typeof value !== 'string' || value.length === 0) return
+          if (output === '') output = value
+          else output += output.endsWith('\n') ? value : `\n${value}`
+          if (output.length > maxOutput * 4) output = output.slice(-maxOutput * 2)
+        }
+        const handle = (payload) => {
+          if (!payload || typeof payload !== 'object') return
+
+          if (payload.type === 'command_output') {
+            append(payload.text ?? payload.data?.text)
+            return
+          }
+
+          if (payload.type === 'extension_ui_request') {
+            // Never answer a picker/editor/ask on the user's behalf.
+            if (needsInputRequest(payload)) {
+              settle({
+                text: bounded(output || uiRequestText(payload), maxOutput),
+                needsInput: true,
+              })
+            }
+            return
+          }
+
+          // OMP prompt responses are sometimes emitted without a `type` field:
+          // `{"id":"run","command":"prompt","success":true,...}`. Treat any
+          // correlated response-ish frame as the response.
+          const isResponse =
+            payload.id === OMP_RUN_ID &&
+            (payload.type === 'response' || payload.command !== undefined || payload.success !== undefined)
+          if (isResponse) {
+            if (payload.success === false) {
+              fail(new Error(`${label} failed: ${errorText(payload.error)}`))
+              return
+            }
+
+            if (mode === 'stats') {
+              settle({ text: bounded(renderSessionStats(payload.data, ref), maxOutput) })
+              return
+            }
+
+            if (mode === 'rpc') {
+              append(textFromMessage(payload))
+              settle({ text: bounded(output || `${label} completed.`, maxOutput) })
+              return
+            }
+
+            append(textFromMessage(payload))
+            if (payload.data?.agentInvoked === true) {
+              // The prompt response is not the end of an agentic command. Give
+              // the turn a bounded budget and return whatever streamed.
+              turn = true
+              arm(turnTimeoutMs)
+              return
+            }
+            settle({ text: bounded(output, maxOutput) })
+            return
+          }
+
+          if (turn) {
+            if (TURN_TERMINATORS.has(payload.type)) {
+              append(textFromMessage(payload))
+              settle({ text: bounded(output, maxOutput) })
+              return
+            }
+            append(textFromMessage(payload))
+          }
+        }
+
+        child.stdout.setEncoding?.('utf8')
+        child.stderr?.setEncoding?.('utf8')
+
+        const pipeError = (stream) => (error) => {
+          fail(new Error(`omp RPC ${stream} pipe error: ${errorText(error)}`))
+        }
+        child.stdin.on?.('error', pipeError('stdin'))
+        child.stdout.on?.('error', pipeError('stdout'))
+        child.stderr?.on?.('error', pipeError('stderr'))
+
+        child.stdout.on('data', (chunk) => {
+          buffer += String(chunk)
+          let index
+          while ((index = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, index).trim()
+            buffer = buffer.slice(index + 1)
+            if (!line) continue
+            let payload
+            try { payload = JSON.parse(line) } catch { continue }
+            handle(payload)
+            if (settled) return
+          }
+        })
+
+        child.stderr?.on('data', (chunk) => {
+          stderr = (stderr + String(chunk)).slice(-4_000)
+        })
+
+        child.on('error', (error) => {
+          fail(new Error(`failed to start omp RPC: ${errorText(error)}`))
+        })
+
+        child.on('close', (code, closeSignal) => {
+          if (settled) return
+          const reason = code ?? closeSignal ?? 'unknown'
+          const detail = stderr.trim() ? `: ${stderr.trim()}` : ''
+          fail(new Error(`omp RPC exited before completing ${label} (exit ${reason})${detail}`))
+        })
+
+        if (signal) {
+          onAbort = () => settle({ text: bounded(output, maxOutput), status: 'cancelled' })
+          if (signal.aborted) {
+            onAbort()
+            return
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+
+        arm(timeoutMs)
+
+        try {
+          child.stdin.write(`${JSON.stringify(request)}\n`)
+        } catch (error) {
+          fail(new Error(`failed to write omp RPC ${label} request: ${errorText(error)}`))
+        }
+      })
+    } finally {
+      if (child) {
+        try { await killTree(child) } catch { /* cleanup must not mask the result */ }
+      }
+    }
+  }
+
+  async function execute({ name, rawInput, signal, ref }) {
+    throwIfAborted(signal)
+    const index = await catalogIndexFor(signal)
+
+    let entry = index.byName.get(name)
+    if (!entry && name === GOAL_COMMAND.name) entry = GOAL_COMMAND
+    if (!entry) {
+      throw new Error(`Command "/${name}" is not available in OMP.`)
+    }
+
+    if (INTERACTIVE_EXECUTIONS.has(entry.execution)) {
+      return {
+        text: `/${entry.name} opens an interactive UI in OMP (browser/dashboard). Open OMP to run it.`,
+        needsInput: true,
+      }
+    }
+
+    const canonical = entry.name
+    const directory = sessionDirectoryFor(ref, sessionDir)
+    const args = ['--mode', 'rpc', '--session-dir', directory]
+    if (typeof ref.cliSessionId === 'string' && ref.cliSessionId.length > 0) {
+      args.push('--resume', ref.cliSessionId)
+    }
+
+    if (canonical === 'session' && firstToken(rawInput) === 'info') {
+      return runRpcProcess({
+        args,
+        request: { type: 'get_session_stats', id: OMP_RUN_ID },
+        mode: 'stats',
+        name: canonical,
+        ref,
+        signal,
+      })
+    }
+
+    if (canonical === 'compact' && rawInput === '') {
+      return runRpcProcess({
+        args,
+        request: { type: 'compact', id: OMP_RUN_ID },
+        mode: 'rpc',
+        name: canonical,
+        ref,
+        signal,
+      })
+    }
+
+    if (canonical === 'goal') {
+      const request = rawInput === ''
+        ? { type: 'goal', id: OMP_RUN_ID }
+        : { type: 'goal', id: OMP_RUN_ID, op: 'create', objective: rawInput }
+      return runRpcProcess({
+        args,
+        request,
+        mode: 'rpc',
+        name: canonical,
+        ref,
+        signal,
+      })
+    }
+
+    const message = rawInput === '' ? `/${canonical}` : `/${canonical} ${rawInput}`
+    return runRpcProcess({
+      args,
+      request: { type: 'prompt', id: OMP_RUN_ID, message },
+      mode: 'prompt',
+      name: canonical,
+      ref,
+      signal,
+    })
+  }
+
+  async function runCommand({
+    provider = OMP_PROVIDER,
+    command,
+    rawInput = '',
+    agent,
+    signal,
+    ref: suppliedRef,
+  } = {}) {
+    void provider
+    throwIfAborted(signal)
+
+    const invocation = parseInvocation(command, rawInput)
+    if (invocation.name === '') {
+      throw new Error('OMP command bridge: a command name is required')
+    }
+
+    // `/help` is absent from the catalog and must never become a model turn.
+    if (invocation.name === 'help') {
+      const index = await catalogIndexFor(signal)
+      return { text: bounded(renderHelp(index), maxOutput) }
+    }
+
+    const ref = suppliedRef ?? await ensureSession({ provider, agent, signal })
+    const key = `${OMP_PROVIDER}:${ref.dshSessionId}:${ref.cliSessionId || 'pending'}`
+    return serialize(key, () =>
+      execute({
+        name: invocation.name,
+        rawInput: invocation.rawInput,
+        signal,
+        ref,
+      }),
+    )
+  }
+
+  return {
+    provider: OMP_PROVIDER,
+    loadCatalog: loadCatalogFn,
+    runCommand,
+    ensureSession,
+  }
+}
+
+/** The default OMP bridge, suitable for the C8 provider registry. */
+export const ompBridge = createOmpBridge()
+
+/** ProviderBridge-shaped standalone exports backed by `ompBridge`. */
+export function runCommand(input) {
+  return ompBridge.runCommand(input)
+}
+
+export function ensureSession(input) {
+  return ompBridge.ensureSession(input)
 }
