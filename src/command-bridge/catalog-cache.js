@@ -1,15 +1,18 @@
 /**
  * In-memory command catalog cache.
  *
- * Catalogs can require spawning a CLI, so they are cached per provider for a
- * bounded TTL. Reads are single-flight: while one load for a provider is
- * pending every other read joins it. Failures and aborts are never cached and
- * always free the in-flight slot, so the next read retries.
+ * Catalogs can require spawning a CLI, so they are cached per key for a
+ * bounded TTL. Reads are single-flight: while one load for a key is pending
+ * every other read joins it. Failures and aborts are never cached and always
+ * free the in-flight slot, so the next read retries.
  *
- * Loaders are invoked as `loader(provider, signal)`, matching
- * `ProviderBridge.loadCatalog(provider, signal)`. The signal handed to the
- * loader is an internal one; aborting the caller's signal aborts it and rejects
- * the shared read.
+ * The key is an opaque string. It is typically the provider name, but a
+ * session-scoped catalog (see `catalog-key.js`) includes a session suffix, so
+ * two sessions never share an entry.
+ *
+ * Loaders are invoked as `loader(key, signal)`. The signal handed to the loader
+ * is an internal one; aborting the caller's signal aborts it and rejects the
+ * shared read.
  */
 
 function abortError(signal) {
@@ -25,8 +28,8 @@ function abortError(signal) {
  * @param {number} [options.ttlMs] How long a loaded catalog stays fresh.
  * @param {() => number} [options.now] Clock, injectable for tests.
  * @returns {{
- *   get(provider: string, loader: (provider: string, signal: AbortSignal) => Promise<object>, signal?: AbortSignal): Promise<object>,
- *   invalidate(provider: string): void,
+ *   get(key: string, loader: (key: string, signal: AbortSignal) => Promise<object>, signal?: AbortSignal): Promise<object>,
+ *   invalidate(key: string): void,
  *   clear(): void,
  * }}
  */
@@ -40,11 +43,11 @@ export function createCatalogCache({ ttlMs = 300_000, now = Date.now } = {}) {
     return entry !== undefined && now() - entry.at < ttlMs
   }
 
-  function get(provider, loader, signal) {
-    const cached = entries.get(provider)
+  function get(key, loader, signal) {
+    const cached = entries.get(key)
     if (fresh(cached)) return Promise.resolve(cached.catalog)
 
-    const pending = inflight.get(provider)
+    const pending = inflight.get(key)
     if (pending) return pending.promise
 
     if (signal?.aborted) return Promise.reject(abortError(signal))
@@ -57,10 +60,10 @@ export function createCatalogCache({ ttlMs = 300_000, now = Date.now } = {}) {
       reject = rej
     })
     const entry = { promise, controller, done: false }
-    inflight.set(provider, entry)
+    inflight.set(key, entry)
 
     const finish = () => {
-      if (inflight.get(provider) === entry) inflight.delete(provider)
+      if (inflight.get(key) === entry) inflight.delete(key)
       if (signal) signal.removeEventListener('abort', onAbort)
       entry.done = true
     }
@@ -77,7 +80,7 @@ export function createCatalogCache({ ttlMs = 300_000, now = Date.now } = {}) {
 
     let result
     try {
-      result = entry.done ? undefined : loader(provider, controller.signal)
+      result = entry.done ? undefined : loader(key, controller.signal)
     } catch (error) {
       finish()
       reject(error)
@@ -87,8 +90,8 @@ export function createCatalogCache({ ttlMs = 300_000, now = Date.now } = {}) {
     Promise.resolve(result).then(
       (catalog) => {
         if (entry.done) return
-        if (inflight.get(provider) === entry) {
-          entries.set(provider, { catalog, at: now() })
+        if (inflight.get(key) === entry) {
+          entries.set(key, { catalog, at: now() })
         }
         finish()
         resolve(catalog)
@@ -103,12 +106,12 @@ export function createCatalogCache({ ttlMs = 300_000, now = Date.now } = {}) {
     return promise
   }
 
-  function invalidate(provider) {
-    entries.delete(provider)
+  function invalidate(key) {
+    entries.delete(key)
     // Free the slot so the next read starts a fresh load. The current flight
     // still resolves for its callers, but it can no longer repopulate the cache
     // because it no longer owns the slot.
-    inflight.delete(provider)
+    inflight.delete(key)
   }
 
   function clear() {

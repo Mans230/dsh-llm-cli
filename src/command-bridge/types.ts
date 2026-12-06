@@ -46,8 +46,23 @@ export interface CommandRunResult {
   status?: 'completed' | 'cancelled' | 'timeout'
 }
 
+/**
+ * Context a catalog is loaded for. Most catalogs are provider-scoped and ignore
+ * it; session-scoped providers (Grok over ACP) build their catalog from the
+ * session's agent, cwd, trust and loaded skills.
+ */
+export interface CatalogContext {
+  agent?: unknown
+  sessionId?: string
+  cwd?: string
+}
+
 export interface ProviderBridge {
-  loadCatalog(provider: string, signal?: AbortSignal): Promise<CommandCatalog>
+  loadCatalog(provider: string, signal?: AbortSignal, context?: CatalogContext): Promise<CommandCatalog>
+  /** `session` catalogs must be cached per session; defaults to `provider`. */
+  catalogScope?: 'provider' | 'session'
+  /** Overrides `catalogScope`; must return a non-empty cache key. */
+  catalogKey?(provider: string, context?: CatalogContext): string
   runCommand(input: { provider: string; command: CliCommand; rawInput: string; agent: unknown; signal: AbortSignal }): Promise<CommandRunResult>
   ensureSession(input: { provider: string; agent: unknown; signal: AbortSignal }): Promise<CliSessionRef>
 }
