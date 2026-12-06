@@ -11,6 +11,11 @@ const injected = sanitizeCommandInput('/help\r\n/clear\x1b[2J\u0007\t--all')
 assertEqual(injected, '/help /clear [2J --all', 'injection collapses to one line of plain text')
 assertEqual(/[\r\n\x00-\x1f\x7f]/.test(injected), false, 'no control characters survive sanitizing')
 
+// C1 controls count too. U+0085 is NEL, a Unicode line break; U+0084 is IND.
+const c1 = sanitizeCommandInput('/help\u0085/clear\u0084--all')
+assertEqual(c1, '/help /clear --all', 'C1 line breaks and controls collapse to spaces')
+assertEqual(/[\u0000-\u001f\u007f-\u009f]/.test(c1), false, 'no C1 control characters survive sanitizing')
+
 // Whitespace collapses and trims.
 assertEqual(sanitizeCommandInput('  /help \t\t  --all  '), '/help --all', 'runs of whitespace collapse and trim')
 
@@ -26,6 +31,9 @@ assertEqual(classifyCommand('security cancel'), 'destructive', 'security cancel 
 assertEqual(classifyCommand('/session delete'), 'destructive', 'session delete is destructive')
 assertEqual(classifyCommand('rm -rf build'), 'destructive', 'rm with arguments is destructive')
 assertEqual(classifyCommand('handoff'), 'destructive', 'handoff is destructive even though it opens a picker')
+assertEqual(classifyCommand('  /clear'), 'destructive', 'a padded slash command is still destructive')
+assertEqual(classifyCommand('  / clear  '), 'destructive', 'a padded slash and space is still destructive')
+assertEqual(classifyCommand('\u0085/logout'), 'destructive', 'a leading C1 newline does not hide a destructive command')
 
 // Read-only information commands.
 assertEqual(classifyCommand('security status'), 'read-only', 'security status is read-only')
@@ -63,8 +71,18 @@ assertEqual(await confirmDestructive(confirm, 'clear'), true, 'accepted destruct
 assertEqual(calls.length, 1, 'confirm callback is called once for a destructive command')
 assert(calls[0].includes('clear'), 'confirmation message names the command')
 
+// The prompt names only the command: an argument that could carry a secret is
+// never echoed.
+const secret = `sk-${'a'.repeat(500)}`
+const secretPrompts = []
+assertEqual(await confirmDestructive(async (text) => { secretPrompts.push(text); return true }, `clear ${secret}`), true, 'destructive command with a long argument is approved')
+assertEqual(secretPrompts[0].includes(secret), false, 'prompt does not echo arguments')
+assertEqual(secretPrompts[0].includes('clear'), true, 'prompt still names the command')
+assert(secretPrompts[0].length < 240, 'prompt stays short')
+
 // A refusal must refuse.
 assertEqual(await confirmDestructive(async () => false, 'logout'), false, 'false confirmation refuses')
+assertEqual(await confirmDestructive(async () => 1, 'logout'), false, 'truthy non-boolean confirmation refuses')
 assertEqual(await confirmDestructive(async () => undefined, 'security cancel'), false, 'missing confirmation refuses')
 
 console.log('command-bridge safety PASS')

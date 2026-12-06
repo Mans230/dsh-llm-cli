@@ -11,8 +11,9 @@ const MAX_INPUT = 4000
 
 // Control characters other than a plain space are separators, not content.
 // Replacing them (rather than deleting them) prevents `help\nclear` from
-// collapsing into a different command word.
-const CONTROL = /[\u0000-\u001f\u007f]/g
+// collapsing into a different command word. The C1 range matters: U+0085 is
+// NEL, a Unicode line break that terminals can act on.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g
 
 export function sanitizeCommandInput(raw) {
   return String(raw ?? '')
@@ -35,11 +36,30 @@ const READ_ONLY = new Set(['help', 'version', 'status', 'info', 'list', 'show', 
 const READ_ONLY_PHRASES = ['security status', 'session info', 'session list']
 
 function normalize(command) {
+  // Classify the same plain text the sanitizer would produce: control
+  // characters are separators, so `security\ncancel` cannot dodge the gate.
+  // Trim and collapse first so a padded slash command is still recognized as
+  // one; strip the slash, then trim again for a space after the slash.
   return String(command ?? '')
+    .replace(CONTROL, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
     .replace(/^\/+/, '')
     .trim()
     .toLowerCase()
-    .replace(/\s+/g, ' ')
+}
+
+const COMMAND_PHRASES = new Set([...DESTRUCTIVE_PHRASES, ...INTERACTIVE_PHRASES, ...LONG_RUNNING_PHRASES, ...READ_ONLY_PHRASES])
+const MAX_PROMPT_NAME = 200
+
+// Name the command, never its arguments: the prompt must not echo a token that
+// could carry a secret. Known two-word names stay readable; anything else is
+// reduced to its first token and bounded.
+function promptName(command) {
+  const tokens = normalize(command).split(' ').filter(Boolean)
+  const phrase = tokens.slice(0, 2).join(' ')
+  const name = COMMAND_PHRASES.has(phrase) ? phrase : (tokens[0] ?? '')
+  return name.slice(0, MAX_PROMPT_NAME)
 }
 
 function classifyNormalized(command) {
@@ -68,11 +88,12 @@ export function needsConfirmation(command) {
 /**
  * Approve a destructive command before its PTY starts. Non-destructive
  * commands pass straight through; a destructive command calls `confirm` with a
- * message naming it. Anything other than a truthy answer refuses.
+ * short message naming the command (never its arguments). The callback must
+ * resolve exactly `true`; everything else, including other truthy values and a
+ * missing callback, refuses.
  */
 export async function confirmDestructive(confirm, command) {
   if (!needsConfirmation(command)) return true
   if (typeof confirm !== 'function') return false
-  const name = normalize(command)
-  return (await confirm(`Run destructive command "/${name}"?`)) === true
+  return (await confirm(`Run destructive command "/${promptName(command)}"?`)) === true
 }
