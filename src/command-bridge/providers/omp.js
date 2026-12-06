@@ -23,24 +23,23 @@ export const OMP_CATALOG_ID = 'catalog'
 export const DEFAULT_TIMEOUT_MS = 20_000
 export const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
 
-/** Commands that open a picker, editor, browser or account flow. */
-const INTERACTIVE_COMMANDS = new Set([
-  'agents',
-  'browser',
-  'git',
-  'handoff',
-  'login',
-  'open',
-  'settings',
-  'setup',
-])
+/**
+ * The authoritative builtin interactive set. Every other catalog builtin is
+ * `protocol`: OMP runs it locally through `prompt` with `/command`.
+ */
+const BUILTIN_INTERACTIVE_COMMANDS = new Set(['share', 'stats', 'trace'])
 
-/** Commands the TUI exposes but the RPC catalog does not list. */
-const TUI_ONLY_COMMANDS = new Set([
+/**
+ * Commands the TUI advertises but the RPC catalog does not list. This list is
+ * deliberately separate: it must never be applied to catalog builtins. OMP3's
+ * dispatch can use it for catalog-absent names.
+ */
+export const TUI_ONLY_COMMANDS = new Set([
   'clear',
   'exit',
   'goal',
   'help',
+  'login',
   'logout',
   'new',
   'pause',
@@ -48,18 +47,10 @@ const TUI_ONLY_COMMANDS = new Set([
   'quit',
   'resume',
   'secrets',
+  'settings',
+  'setup',
   'skill',
   'vibe',
-])
-
-/** `/todo <subcommand>` opens an editor for these subcommands. */
-const TODO_EDITING_SUBCOMMANDS = new Set([
-  'append',
-  'collapse',
-  'copy',
-  'edit',
-  'expand',
-  'import',
 ])
 
 const SOURCE_MAP = {
@@ -108,26 +99,20 @@ function commandName(value) {
 /**
  * Classify how the bridge should execute a catalog entry.
  *
- * The catalog only contains RPC-reachable commands, so the default is
- * `protocol` (a `prompt` with `/command`). Interactive pickers/editors are
- * marked explicitly. `pty` is reserved for the TUI-only commands that are
- * absent from this catalog in case one ever appears.
+ * The authoritative split for the 50 builtins is 47 `protocol`, 3
+ * `interactive` (`trace`, `share`, `stats`), and 0 `pty`. Everything in the
+ * catalog reaches OMP over the protocol path; `interactive` only marks the
+ * browser/dashboard UI risk. Catalog-absent TUI names are not classified here
+ * and must never be inferred from the catalog.
  *
- * @param {{ name?: unknown, subcommands?: Array<{ name?: unknown }> }} command
- * @returns {'protocol' | 'pty' | 'interactive'}
+ * @param {{ name?: unknown, source?: unknown }} command
+ * @returns {'protocol' | 'interactive'}
  */
 export function classifyExecution(command) {
   const name = commandName(command?.name)
-
-  if (INTERACTIVE_COMMANDS.has(name)) return 'interactive'
-  if (
-    name === 'todo'
-    && Array.isArray(command?.subcommands)
-    && command.subcommands.some((subcommand) => TODO_EDITING_SUBCOMMANDS.has(commandName(subcommand?.name)))
-  ) {
+  if (mapSource(command?.source) === 'builtin' && BUILTIN_INTERACTIVE_COMMANDS.has(name)) {
     return 'interactive'
   }
-  if (TUI_ONLY_COMMANDS.has(name)) return 'pty'
   return 'protocol'
 }
 

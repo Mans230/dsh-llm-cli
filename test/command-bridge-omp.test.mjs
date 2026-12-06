@@ -63,10 +63,39 @@ test('parses the committed OMP fixture as 50 builtin commands', () => {
   )
   assert.equal(security.execution, 'protocol')
 
-  assert.equal(commands.find((command) => command.name === 'browser').execution, 'interactive')
-  assert.equal(commands.find((command) => command.name === 'handoff').execution, 'interactive')
-  assert.equal(commands.find((command) => command.name === 'todo').execution, 'interactive')
+  const executions = commands.reduce((counts, command) => {
+    counts[command.execution] = (counts[command.execution] || 0) + 1
+    return counts
+  }, {})
+  assert.deepEqual(executions, { protocol: 47, interactive: 3 })
+
+  const interactive = commands
+    .filter((command) => command.execution === 'interactive')
+    .map((command) => command.name)
+    .sort()
+  assert.deepEqual(interactive, ['share', 'stats', 'trace'])
+
+  assert.equal(commands.find((command) => command.name === 'browser').execution, 'protocol')
+  assert.equal(commands.find((command) => command.name === 'handoff').execution, 'protocol')
+  assert.equal(commands.find((command) => command.name === 'todo').execution, 'protocol')
   assert.equal(commands.find((command) => command.name === 'compact').execution, 'protocol')
+  assert.ok(commands.every((command) => command.execution !== 'pty'))
+})
+
+test('does not apply TUI-only names to catalog builtins', () => {
+  const commands = parseCatalog({
+    commands: [
+      { name: 'settings', description: 'Settings UI', source: 'builtin' },
+      { name: 'help', description: 'Help', source: 'builtin' },
+      { name: 'trace', description: 'Open the trace dashboard', source: 'builtin' },
+      { name: 'trace', description: 'A user command named trace', source: 'custom' },
+    ],
+  })
+
+  assert.equal(commands[0].execution, 'protocol', 'settings is TUI-only, not a catalog class')
+  assert.equal(commands[1].execution, 'protocol', 'TUI-only help is not classified from the catalog')
+  assert.equal(commands[2].execution, 'interactive', 'trace is a builtin interactive command')
+  assert.equal(commands[3].execution, 'protocol', 'the interactive set is for builtins only')
 })
 
 test('maps skill, custom, file and extension sources without dropping user commands', () => {
@@ -184,7 +213,7 @@ test('accepts the unsolicited available_commands_update event', async () => {
   child.stdout.emit('data', `${JSON.stringify({
     type: 'available_commands_update',
     data: {
-      commands: [{ name: 'browser', description: 'Toggle browser mode', source: 'builtin' }],
+      commands: [{ name: 'trace', description: 'Open the trace dashboard', source: 'builtin' }],
     },
   })}\n`)
 
