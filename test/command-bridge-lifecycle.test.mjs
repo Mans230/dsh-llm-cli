@@ -57,28 +57,52 @@ function createContext(terminals) {
 let agentLedger = 0
 
 function createAgent(provider = 'alpha', id = `agent-${++agentLedger}`) {
+  const definitions = new Map()
+  const ctx = {
+    commands: {
+      register(definition) {
+        if (definitions.has(definition.name)) {
+          throw new Error(`duplicate command "${definition.name}"`)
+        }
+        definitions.set(definition.name, definition)
+        return () => {
+          if (definitions.get(definition.name) === definition) definitions.delete(definition.name)
+        }
+      },
+      find(name) { return definitions.get(name) },
+      list() { return [...definitions.values()] },
+    },
+    effect(execute) {
+      const dispose = execute()
+      return () => {
+        if (typeof dispose === 'function') dispose()
+      }
+    },
+    on() { return () => {} },
+  }
   return {
     id,
     session: { id, header: { cwd: 'C:\\work' } },
     options: { provider },
     model: { current() { return { provider, model: 'model-1' } } },
-    ctx: { on() { return () => {} } },
+    ctx,
+    definitions,
   }
 }
 
-function createBridge(terminals) {
+function createBridge(terminals, options = {}) {
   const harness = createContext(terminals)
-  const bridge = createCommandBridge({ ctx: harness.ctx, confirm: async () => true })
+  const bridge = createCommandBridge({ ctx: harness.ctx, confirm: async () => true, ...options })
   return { bridge, ...harness }
 }
 
-function provider(name, { dispose } = {}) {
+function provider(name, { dispose, commands = [], runCommand } = {}) {
   const calls = { loads: 0, disposes: 0 }
   const adapter = {
     calls,
     async loadCatalog(providerName) {
       calls.loads += 1
-      return { provider: providerName, commands: [], fetchedAt: Date.now() }
+      return { provider: providerName, commands, fetchedAt: Date.now() }
     },
     async ensureSession() {
       return {
@@ -86,7 +110,8 @@ function provider(name, { dispose } = {}) {
         replayThroughSeq: -1, updatedAt: 0,
       }
     },
-    async runCommand() {
+    async runCommand(input) {
+      if (runCommand !== undefined) return runCommand(input)
       return { text: `ran on ${name}` }
     },
   }
@@ -172,14 +197,19 @@ async function until(predicate, label) {
   const agent = createAgent('alpha')
   await bridge.attachAgent(agent)
 
-  const running = bridge.pty.run(agent, { type: 'bash', cwd: 'C:\\work', text: '/status' })
+  const running = bridge.pty.run(agent, {
+    type: 'bash',
+    cwd: 'C:\\work',
+    text: '/status',
+    timeoutMs: 250,
+  })
   await until(() => spawns.length === 1, 'the generic runner to spawn')
   await bridge.dispose()
-  await running
 
   assertEqual(kills.length, 1, 'bridge disposal closes the active generic-runner PTY')
   assertEqual(kills[0].sessionId, 'pty-1', 'the exact spawned session is closed')
   assertMatch(kills[0].reason, /bridge disposed/i, 'the close reason names the bridge')
+  await running
 }
 
 // Disposal that wins an unpublished spawn closes the late session and rejects.
@@ -255,6 +285,162 @@ async function until(predicate, label) {
 
   await bridge.dispose()
   assertEqual(kills.map((kill) => kill.sessionId), ['pty-1', 'pty-2'], 'the other provider PTY closes with the bridge')
+}
+
+// Provider removal aborts and awaits that provider's in-flight command before
+// disposing the adapter.
+{
+  const events = []
+  const adapter = provider('alpha', {
+    dispose: async () => { events.push('dispose') },
+    commands: [{ name: 'status', description: 'status', source: 'builtin', execution: 'protocol' }],
+    runCommand: async ({ signal }) => {
+      events.push('run')
+      await new Promise((resolve) => {
+        if (signal?.aborted === true) {
+          resolve()
+          return
+        }
+        signal?.addEventListener('abort', () => {
+          events.push('aborted')
+          resolve()
+        }, { once: true })
+      })
+      events.push('run-settled')
+      return { text: 'ok' }
+    },
+  })
+  const { terminals } = fakeTerminals()
+  const { bridge } = createBridge(terminals)
+  const agent = createAgent('alpha')
+  const remove = bridge.registerProvider('alpha', adapter)
+  await bridge.attachAgent(agent)
+  await bridge.whenSettled()
+
+  const definition = agent.definitions.get('status')
+  assert(definition !== undefined, 'the provider command is registered')
+  const running = definition.handler({
+    agent,
+    rawInput: '',
+    attachments: [],
+    signal: new AbortController().signal,
+  })
+  running.catch(() => {})
+  await until(() => events.includes('run'), 'the command to start')
+
+  remove()
+  await bridge.whenSettled()
+  await running
+
+  assertEqual(
+    events,
+    ['run', 'aborted', 'run-settled', 'dispose'],
+    'removal aborts, awaits the command, then disposes the adapter',
+  )
+}
+
+// A failed close during agent detach is reported once and stays retained.
+{
+  const { terminals, kills } = fakeTerminals({
+    kill: async () => { throw new Error('detach kill failed') },
+  })
+  const { bridge, logs } = createBridge(terminals)
+  const agent = createAgent('alpha')
+  await bridge.attachAgent(agent)
+  const facade = bridge.terminalServiceFor('alpha')
+  await facade.spawn(agent, { type: 'bash', cwd: 'C:\\work' })
+
+  await bridge.detachAgent(agent, 'agent disposed')
+  assertEqual(kills.length, 1, 'the close was attempted')
+  assertEqual(
+    logs.filter((line) => /could not be closed/i.test(line)).length,
+    1,
+    'detach reports the retained session instead of swallowing it',
+  )
+
+  await bridge.detachAgent(agent, 'agent disposed')
+  assertEqual(
+    logs.filter((line) => /could not be closed/i.test(line)).length,
+    1,
+    'the retained session is not reported twice',
+  )
+}
+
+// A failed close of an unpublished session is retained and retried by disposal.
+{
+  let releaseSpawn
+  const spawnGate = new Promise((resolve) => { releaseSpawn = resolve })
+  let killAttempts = 0
+  const { terminals, kills } = fakeTerminals({
+    spawn: async () => {
+      await spawnGate
+      return { sessionId: 'late-pty', motd: '' }
+    },
+    kill: async () => {
+      killAttempts += 1
+      if (killAttempts === 1) throw new Error('late close failed')
+      return true
+    },
+  })
+  const { bridge, logs } = createBridge(terminals)
+  const agent = createAgent('alpha')
+  await bridge.attachAgent(agent)
+  const facade = bridge.terminalServiceFor('alpha')
+
+  const spawnPromise = facade.spawn(agent, { type: 'bash', cwd: 'C:\\work' })
+  const disposal = bridge.dispose()
+  releaseSpawn()
+  await assertRejects(() => spawnPromise)
+  await disposal
+
+  assertEqual(kills.length, 2, 'the unpublished session is retried during disposal')
+  assertEqual(
+    logs.filter((line) => /could not be closed/i.test(line)).length,
+    1,
+    'the unpublished failure is reported once',
+  )
+  assertEqual(
+    await bridge.closeTerminalSession(agent, 'late-pty', 'retry'),
+    false,
+    'the successful retry released the retained record',
+  )
+}
+
+// Provider-bound ownership hooks let an injected runner's PTY close with the
+// provider that dispatched it.
+{
+  const { terminals, kills } = fakeTerminals()
+  const { bridge } = createBridge(terminals)
+  const agent = createAgent('alpha')
+  const adapter = provider('alpha', { dispose: async () => {} })
+  const remove = bridge.registerProvider('alpha', adapter)
+  await bridge.attachAgent(agent)
+  await bridge.whenSettled()
+
+  const hooks = bridge.terminalHooksFor('alpha', agent)
+  const release = hooks.ownTerminalSession('injected-pty')
+  assertEqual(typeof release, 'function', 'the hook returns an idempotent release')
+
+  remove()
+  await bridge.whenSettled()
+
+  assertEqual(kills.map((kill) => kill.sessionId), ['injected-pty'], 'provider removal closes the injected PTY')
+  assertEqual(kills[0].reason, 'provider "alpha" removed', 'the reason names the provider')
+}
+
+// A post-disposal spawn is rejected before creating any provider slot.
+{
+  const { terminals, spawns } = fakeTerminals()
+  const { bridge } = createBridge(terminals)
+  const agent = createAgent('alpha')
+  await bridge.attachAgent(agent)
+  await bridge.dispose()
+
+  const facade = bridge.terminalServiceFor('ghost')
+  const error = await assertRejects(() => facade.spawn(agent, { type: 'bash', cwd: 'C:\\work' }))
+  assertMatch(error.message, /disposed/i, 'the post-disposal spawn is rejected')
+  assertEqual(spawns.length, 0, 'the terminal service is never called')
+  assertEqual(bridge.providerSlotCount, 0, 'no dead provider slot is created')
 }
 
 // Replacement disposes the displaced adapter and its PTYs, not the new one.

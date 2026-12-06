@@ -26,6 +26,8 @@ import { registerForAgent } from './register.js'
 /** Provider catalogs are cached for the same five minutes as the model list. */
 const CATALOG_TTL_MS = 5 * 60 * 1000
 const DEFAULT_PTY_TIMEOUT_MS = 120 * 1000
+/** A provider must drain before its adapter is disposed, but never forever. */
+const DEFAULT_PROVIDER_DRAIN_TIMEOUT_MS = 10 * 1000
 /**
  * A catalog load must never hold up agent creation indefinitely. The load is
  * fire-and-forget from `agent/created`, and this bounds how long it may linger
@@ -182,6 +184,8 @@ function createUserQuestionConfirm(userQuestions) {
  * @param {number} [options.catalogTimeoutMs] bound on one catalog load; a load
  *   that takes longer is aborted and logged. `0` disables the bound.
  * @param {number} [options.ptyTimeoutMs] default timeout for `bridge.pty`.
+ * @param {number} [options.providerDrainTimeoutMs] bound on waiting for one
+ *   provider generation's spawns and commands during removal/replacement.
  * @returns {object} the bridge lifecycle handle.
  */
 export function createCommandBridge({
@@ -192,6 +196,7 @@ export function createCommandBridge({
   catalogCache,
   catalogTimeoutMs = DEFAULT_CATALOG_TIMEOUT_MS,
   ptyTimeoutMs = DEFAULT_PTY_TIMEOUT_MS,
+  providerDrainTimeoutMs = DEFAULT_PROVIDER_DRAIN_TIMEOUT_MS,
 } = {}) {
   if (ctx === null || typeof ctx !== 'object') {
     throw new TypeError('command bridge: a plugin context is required')
@@ -219,9 +224,9 @@ export function createCommandBridge({
   const states = new Map()
   /** In-flight registrations, so tests (and disposal) can await them. */
   const pending = new Set()
-  /** In-flight facade spawns and command runs, tracked apart from catalogs. */
-  const spawns = new Set()
-  const commands = new Set()
+  /** In-flight facade spawns and command runs, tagged by provider generation. */
+  const spawns = new Map()
+  const commands = new Map()
   /** sessionId -> bridge-owned terminal record. */
   const terminalRecords = new Map()
   /** provider id -> current lifecycle slot (generation, controller, adapter). */
@@ -243,8 +248,8 @@ export function createCommandBridge({
     return promise
   }
 
-  function trackSpawn(promise) {
-    spawns.add(promise)
+  function trackSpawn(promise, slot) {
+    spawns.set(promise, slot)
     void promise.then(
       () => spawns.delete(promise),
       () => spawns.delete(promise),
@@ -252,13 +257,37 @@ export function createCommandBridge({
     return promise
   }
 
-  function trackCommand(promise) {
-    commands.add(promise)
+  function trackCommand(promise, slot) {
+    commands.set(promise, slot)
     void promise.then(
       () => commands.delete(promise),
       () => commands.delete(promise),
     )
     return promise
+  }
+
+  /** Await only the work tagged with one provider generation, with a bound. */
+  async function settleProviderWork(tracking, slot) {
+    const work = [...tracking.entries()]
+      .filter(([, tagged]) => tagged === slot)
+      .map(([promise]) => promise)
+    if (work.length === 0) return
+    const limit = providerDrainTimeoutMs
+    if (!Number.isFinite(limit) || limit <= 0) {
+      await Promise.allSettled(work)
+      return
+    }
+    await new Promise((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(finish, limit)
+      void Promise.allSettled(work).then(finish)
+    })
   }
 
   /**
@@ -316,8 +345,16 @@ export function createCommandBridge({
   function runForAgent(state, input) {
     // Disposal must be able to interrupt an active command, not just stop new
     // work. The effective signal combines the caller's cancellation with the
-    // bridge and exact agent lifecycles.
-    const signal = combineSignals(input?.signal, bridgeLifecycle.signal, state.lifecycle?.signal)
+    // bridge, exact agent, and current provider-generation lifecycles.
+    const providerSlotForRun = state.provider === undefined
+      ? undefined
+      : providerSlots.get(state.provider)
+    const signal = combineSignals(
+      input?.signal,
+      bridgeLifecycle.signal,
+      state.lifecycle?.signal,
+      providerSlotForRun?.controller.signal,
+    )
     const effective = signal === input?.signal ? input : { ...input, signal }
     state.commandSignals.push(signal)
     const settle = () => {
@@ -331,7 +368,7 @@ export function createCommandBridge({
       started = Promise.reject(error)
     }
     const tracked = started.finally(settle)
-    return trackCommand(tracked)
+    return trackCommand(tracked, providerSlotForRun)
   }
 
   function ensureAgentState(agent) {
@@ -419,18 +456,38 @@ export function createCommandBridge({
 
   /**
    * Close every PTY owned by one provider generation and then release the
-   * adapter itself. Failed closes remain in `terminalRecords` for a later retry.
+   * adapter itself. The generation is aborted, its in-flight spawns/commands
+   * are awaited (bounded), and failed closes remain for a later retry.
    */
   async function disposeProviderSlot(slot, reason) {
     if (slot === undefined) return
     slot.active = false
     slot.controller.abort(lifecycleError(`provider "${providerLabel(slot.id)}"`, 'disposed'))
+    await settleProviderWork(spawns, slot)
+    await settleProviderWork(commands, slot)
     const owned = [...terminalRecords.values()].filter((record) => record.slot === slot)
-    await Promise.allSettled(owned.map((record) =>
+    const results = await Promise.allSettled(owned.map((record) =>
       closeTerminalSession(record.owner, record.id, reason)))
+    for (let index = 0; index < results.length; index += 1) {
+      if (results[index].status === 'rejected') reportCloseFailure(owned[index])
+    }
     const adapter = slot.adapter
     slot.adapter = undefined
     await disposeAdapter(adapter)
+  }
+
+  /**
+   * Report one retained session failure once per record. The record stays in
+   * place, so a later disposal can retry the close without duplicate warnings.
+   */
+  function reportCloseFailure(record) {
+    if (record === undefined || record.reported === true) return
+    record.reported = true
+    warn(
+      `command bridge: terminal session ${providerLabel(record.id)} for agent `
+      + `${providerLabel(record.owner?.id)} could not be closed: `
+      + `${record.lastError ?? 'unknown error'}`,
+    )
   }
 
   /**
@@ -458,6 +515,7 @@ export function createCommandBridge({
       release: undefined,
       closePromise: undefined,
       lastError: undefined,
+      reported: false,
     }
     record.release = () => {
       // Releasing is only safe after the close succeeded (or the owner decided
@@ -505,16 +563,35 @@ export function createCommandBridge({
     return closePromise
   }
 
-  /** Close a session whose owner we never got to publish. */
-  async function closeUnpublished(agent, sessionId, reason) {
+  /**
+   * Close a session whose owner we never got to publish. A failed close is
+   * retained (with the provider generation) so disposal can retry it.
+   */
+  async function closeUnpublished(agent, sessionId, providerId, slot, reason) {
     try {
       await terminals.kill(agent, sessionId, reason)
       return true
     } catch (error) {
-      warn(
-        `command bridge: could not close unowned terminal session ${providerLabel(sessionId)}: `
-        + describeError(error),
-      )
+      let record = terminalRecords.get(sessionId)
+      if (record === undefined) {
+        record = {
+          id: sessionId,
+          owner: agent,
+          provider: providerId,
+          slot,
+          state: undefined,
+          release: undefined,
+          closePromise: undefined,
+          lastError: undefined,
+          reported: false,
+        }
+        record.release = () => {
+          if (terminalRecords.get(sessionId) === record) terminalRecords.delete(sessionId)
+        }
+        terminalRecords.set(sessionId, record)
+      }
+      record.lastError = describeError(error)
+      reportCloseFailure(record)
       return false
     }
   }
@@ -533,6 +610,9 @@ export function createCommandBridge({
    * returning a session the caller could send input to.
    */
   async function facadeSpawn(providerId, agent, request, signal) {
+    // Check disposal before allocating a slot: a post-disposal call must not
+    // leave a dead generation behind or attribute work to the wrong one.
+    if (disposed) throw lifecycleError('the command bridge', 'disposed')
     const slot = providerSlot(providerId)
     const state = assertFacadeUsable(providerId, agent, slot)
     const lifecycle = combineSignals(
@@ -554,19 +634,19 @@ export function createCommandBridge({
         throw error
       }
       if (disposed || !slot.active || state.disposed || lifecycle?.aborted === true) {
-        await closeUnpublished(agent, spawned.sessionId, 'command aborted')
+        await closeUnpublished(agent, spawned.sessionId, providerId, slot, 'command aborted')
         throw facadeAbortError(providerId, agent, slot, state, signal)
       }
       try {
         ownTerminalSession(agent, spawned.sessionId, { provider: providerId, slot })
       } catch (error) {
-        await closeUnpublished(agent, spawned.sessionId, 'command aborted')
+        await closeUnpublished(agent, spawned.sessionId, providerId, slot, 'command aborted')
         throw error
       }
       return spawned
     })()
 
-    return trackSpawn(operation)
+    return trackSpawn(operation, slot)
   }
 
   function assertFacadeUsable(providerId, agent, slot) {
@@ -626,6 +706,35 @@ export function createCommandBridge({
   }
 
   /**
+   * Additive `spec.ownTerminalSession` / `spec.closeTerminalSession` hooks for
+   * an injected runner. The registration is bound to the provider generation
+   * current at dispatch time, so removing or replacing that provider closes
+   * the PTY exactly like a facade-owned session.
+   */
+  function terminalHooksFor(providerId, agent) {
+    if (typeof providerId !== 'string' || providerId.trim() === '') {
+      throw new TypeError('command bridge: a provider id must be a non-empty string')
+    }
+    if (agent === null || typeof agent !== 'object') {
+      throw new TypeError('command bridge: terminal hooks require an agent')
+    }
+    if (disposed) throw lifecycleError('the command bridge', 'disposed')
+    const key = providerId.trim()
+    const slot = providerSlot(key)
+    if (!slot.active) throw lifecycleError(`provider "${providerLabel(key)}"`, 'disposed')
+    return {
+      ownTerminalSession(sessionId) {
+        if (disposed) throw lifecycleError('the command bridge', 'disposed')
+        if (!slot.active) throw lifecycleError(`provider "${providerLabel(key)}"`, 'disposed')
+        return ownTerminalSession(agent, sessionId, { provider: key, slot })
+      },
+      closeTerminalSession(sessionId, reason) {
+        return closeTerminalSession(agent, sessionId, reason)
+      },
+    }
+  }
+
+  /**
    * Remove every contribution this bridge made for one agent, including any
    * PTY it still owns. A failed close stays tracked so disposal can retry it.
    */
@@ -644,8 +753,11 @@ export function createCommandBridge({
     }
     disposeRegistration(state)
     const owned = [...state.terminalSessions]
-    await Promise.allSettled(owned.map((record) =>
+    const results = await Promise.allSettled(owned.map((record) =>
       closeTerminalSession(agent, record.id, reason)))
+    for (let index = 0; index < results.length; index += 1) {
+      if (results[index].status === 'rejected') reportCloseFailure(owned[index])
+    }
   }
 
   /**
@@ -814,8 +926,8 @@ export function createCommandBridge({
       }
       await Promise.allSettled(live.map((agent) => detachAgent(agent, 'command bridge disposed')))
       await whenSettled()
-      await Promise.allSettled([...spawns])
-      await Promise.allSettled([...commands])
+      await Promise.allSettled([...spawns.keys()])
+      await Promise.allSettled([...commands.keys()])
 
       // Close any PTY that was published during teardown, then release the
       // provider adapters themselves.
@@ -825,13 +937,7 @@ export function createCommandBridge({
       const leftovers = [...terminalRecords.values()]
       await Promise.allSettled(leftovers.map((record) =>
         closeTerminalSession(record.owner, record.id, 'command bridge disposed')))
-      for (const record of terminalRecords.values()) {
-        warn(
-          `command bridge: terminal session ${providerLabel(record.id)} for agent `
-          + `${providerLabel(record.owner?.id)} could not be closed: `
-          + `${record.lastError ?? 'unknown error'}`,
-        )
-      }
+      for (const record of terminalRecords.values()) reportCloseFailure(record)
       // A disposed bridge must not keep advertising provider bridges: a caller
       // that still holds the handle would otherwise see a live registry.
       for (const id of Object.keys(providers)) delete providers[id]
@@ -871,10 +977,13 @@ export function createCommandBridge({
     ownTerminalSession,
     closeTerminalSession,
     terminalServiceFor,
+    terminalHooksFor,
     registerProvider,
     whenSettled,
     dispose,
     get disposed() { return disposed },
+    /** Diagnostic used by lifecycle tests; no slot should exist after disposal. */
+    get providerSlotCount() { return providerSlots.size },
   }
   return handle
 }
