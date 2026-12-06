@@ -237,6 +237,7 @@ export function createOpencodeServerManager({
   const waiters = new Map()
   /** active startup controllers for disposal. */
   const startups = new Set()
+  let startupFailureSequence = 0
   let disposed = false
   let disposalPromise
 
@@ -252,8 +253,12 @@ export function createOpencodeServerManager({
       ...(record.headers !== undefined ? { headers: record.headers } : {}),
       release() {
         if (releasePromise !== undefined) return releasePromise
-        releasePromise = releaseRecord(record)
-        return releasePromise
+        const attempt = releaseRecord(record)
+        releasePromise = attempt
+        attempt.catch(() => {
+          if (releasePromise === attempt) releasePromise = undefined
+        })
+        return attempt
       },
     }
   }
@@ -638,6 +643,32 @@ export function createOpencodeServerManager({
     })
   }
 
+  function retainStartupFailure(key, child) {
+    startupFailureSequence += 1
+    const retainedKey = `\u0000startup-failure:${String(key)}:${startupFailureSequence}`
+    const record = {
+      key: retainedKey,
+      child,
+      baseUrl: undefined,
+      port: undefined,
+      password: undefined,
+      token: undefined,
+      version: undefined,
+      owned: true,
+      externalHandle: undefined,
+      leases: 0,
+      closed: false,
+      closePromise: undefined,
+      retainedStartup: true,
+    }
+    records.set(retainedKey, record)
+    child.once?.('exit', () => {
+      record.closed = true
+      if (records.get(retainedKey) === record) records.delete(retainedKey)
+    })
+    return record
+  }
+
   async function startAttempt({ key, cwd, dshSessionId, controller, deadline }) {
     if (route?.launchError) {
       throw serverFailure('cannot start', String(route.launchError))
@@ -723,7 +754,12 @@ export function createOpencodeServerManager({
       } catch {
         /* the startup error is the primary failure; cleanup is deadline-bounded */
       }
-      await waitForChildExit(child, Math.max(0, Math.min(budget, deadline - Date.now())))
+      const exited = await waitForChildExit(child, Math.max(0, Math.min(budget, deadline - Date.now())))
+      if (!exited) {
+        // A failed/hung cleanup must remain visible to a later dispose(). Keep
+        // the child in a retryable owned record instead of dropping it.
+        retainStartupFailure(key, child)
+      }
       throw error
     } finally {
       for (const remove of removeAbort) remove()

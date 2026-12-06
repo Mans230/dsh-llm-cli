@@ -760,6 +760,98 @@ test('host refreshCatalog updates the live catalog through its held lease', asyn
   }
 })
 
+test('catalog: null keeps the shipped menu instead of throwing', async () => {
+  const host = createManagedOpencodeBridge({
+    catalog: null,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+  })
+  const agent = registrableAgent('opencode', 'dsh-null-catalog', CWD)
+  try {
+    const catalog = await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    assert(Array.isArray(catalog.commands) && catalog.commands.length > 0, 'the shipped menu is available')
+    assert.equal(catalog.commands.some((command) => command.name === 'review'), true)
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('a failed startup kill is retained and retried by dispose until the child exits', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(async () => {})
+  let failKill = true
+  const manager = managerFor(
+    { spawnProcess },
+    {
+      fetch,
+      extra: {
+        startupTimeoutMs: 25,
+        killTree: async (child) => {
+          if (failKill) throw new Error('kill exploded')
+          child.kill()
+        },
+      },
+    },
+  )
+  const pending = manager.acquire({ profileKey: 'dispose-kill', cwd: CWD }).catch((error) => error)
+  await delay(5)
+  await assert.rejects(manager.dispose(), /cleanup failure|kill exploded/i)
+  assert.equal(spawns[0].child.killed, false, 'the child is still alive after the failed cleanup')
+  failKill = false
+  await manager.dispose()
+  assert.equal(spawns[0].child.killed, true, 'the retry kills the retained startup child')
+  const settled = await pending
+  assert(settled instanceof Error, 'the acquire observed the failed startup')
+})
+
+test('configured handle headers reach the localLease catalog context', async () => {
+  const headers = { 'x-opencode-tenant': 'local-tenant' }
+  const handle = { baseUrl: 'http://127.0.0.1:32208', headers }
+  let seenHeaders
+  const host = createManagedOpencodeBridge({
+    server: handle,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async (_provider, _signal, context) => {
+      seenHeaders = context.headers
+      return liveCatalog()
+    },
+  })
+  const agent = registrableAgent('opencode', 'dsh-local-headers', CWD)
+  try {
+    await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    assert.deepEqual(seenHeaders, headers, 'localLease preserves configured headers')
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('a failed local lease close is retained and retried by host dispose', async () => {
+  let closeCalls = 0
+  const handle = {
+    baseUrl: 'http://127.0.0.1:32209',
+    async close() {
+      closeCalls += 1
+      if (closeCalls === 1) throw new Error('local close exploded')
+    },
+  }
+  const host = createManagedOpencodeBridge({
+    server: handle,
+    serverOwned: true,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => liveCatalog(),
+  })
+  const agent = registrableAgent('opencode', 'dsh-local-close', CWD)
+  await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+  await assert.rejects(host.dispose(), /cleanup failure|local close exploded/i)
+  await host.dispose()
+  assert.equal(closeCalls, 2, 'host dispose retried the retained local lease close')
+})
+
 test('catalog failure keeps the shipped menu and reports a sanitized catalog-only reason', async () => {
   const logs = []
   const manager = {

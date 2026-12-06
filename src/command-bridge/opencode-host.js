@@ -93,8 +93,8 @@ export function createManagedOpencodeBridge(options = {}) {
   } = options
 
   const version = providerOptions.version
-  const fallbackProviderState = configuredCatalog === undefined ? fallbackState(version) : undefined
-  const fallback = configuredCatalog ?? fallbackProviderState.catalog
+  const fallbackProviderState = configuredCatalog == null ? fallbackState(version) : undefined
+  const fallback = configuredCatalog == null ? fallbackProviderState.catalog : configuredCatalog
   const inner = createOpencodeBridge({ ...providerOptions, catalog: fallback })
 
   /** key -> {lease, reasons:Set<string>}. */
@@ -218,14 +218,18 @@ export function createManagedOpencodeBridge(options = {}) {
       owned,
       release() {
         if (releasePromise !== undefined) return releasePromise
-        releasePromise = (async () => {
+        const attempt = (async () => {
           if (!owned) return
           if (typeof handle.close === 'function') await handle.close()
           else if (typeof handle.stop === 'function') await handle.stop()
           else if (typeof handle.release === 'function') await handle.release()
           else throw new Error('owned OpenCode server handle has no close, stop, or release')
         })()
-        return releasePromise
+        releasePromise = attempt
+        attempt.catch(() => {
+          if (releasePromise === attempt) releasePromise = undefined
+        })
+        return attempt
       },
     }
   }
@@ -424,12 +428,16 @@ export function createManagedOpencodeBridge(options = {}) {
   function dispose() {
     if (disposalPromise !== undefined) return disposalPromise
     const run = (async () => {
-      const entries = [...holds.values()]
-      holds.clear()
+      const entries = [...holds.entries()]
       const failures = []
-      const results = await Promise.allSettled(entries.map((entry) => entry.lease.release()))
-      for (const result of results) {
-        if (result.status === 'rejected') failures.push(result.reason)
+      for (const [key, entry] of entries) {
+        try {
+          await entry.lease.release()
+          if (holds.get(key) === entry) holds.delete(key)
+        } catch (error) {
+          // Keep the hold so a later dispose() retries the same local close.
+          failures.push(error)
+        }
       }
       if (manager !== undefined && typeof manager.dispose === 'function') {
         try {
