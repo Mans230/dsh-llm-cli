@@ -326,6 +326,30 @@ const expired = new SignInManager({
 })
 assertEqual((await expired.status('hermes')).signedIn, false, 'an expired credential row does not count as signed in')
 
+// Hermes keeps credentials per profile. A host signed in under a named
+// profile must be probed with that profile, not the default home.
+const profileStub = join(root, 'hermes-profile-stub.mjs')
+writeFileSync(
+  profileStub,
+  `const args = process.argv.slice(2)
+const at = args.indexOf('-p')
+const profile = at >= 0 ? args[at + 1] : null
+const rest = at >= 0 ? [...args.slice(0, at), ...args.slice(at + 2)] : args
+if (rest[0] === 'status') console.log(profile === 'ym-gmail' ? '  Z.AI / GLM  \\u001b[32m✓\\u001b[0m configured' : '  Z.AI / GLM  ✗ not configured')
+`,
+  'utf8',
+)
+const profiled = new SignInManager({
+  cwd: root,
+  providers: { hermes: { bin: process.execPath, binArgs: [profileStub], profile: 'ym-gmail', statusArgs: ['status', '--full'] } },
+})
+assertEqual((await profiled.status('hermes')).signedIn, true, 'the Hermes status probe follows the configured profile')
+const unprofiled = new SignInManager({
+  cwd: root,
+  providers: { hermes: { bin: process.execPath, binArgs: [profileStub], statusArgs: ['status', '--full'] } },
+})
+assertEqual((await unprofiled.status('hermes')).signedIn, false, 'without a profile the default Hermes home is probed')
+
 // --- filtered environment for read-only probes -------------------------------
 process.env.BOGUS_SECRET = 'hermes-test-secret'
 try {

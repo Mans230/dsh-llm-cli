@@ -140,6 +140,10 @@ function probeEnv(source = process.env) {
  */
 function codexBinCandidates() {
   return [
+    // The Codex app's own installer puts the signed-in executable here; the
+    // npm package's vendor copy is often absent or stale. Prefer the installer
+    // so `codex login status` reads the account the user actually signed in.
+    localAppDataPath('Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'),
     appDataPath(
       'npm',
       'node_modules',
@@ -3203,12 +3207,20 @@ function spawnCommand(route, args, options) {
   if (!Array.isArray(prefix) || prefix.some((arg) => typeof arg !== 'string')) {
     throw new TypeError('llm-cli: the CLI prefix must be an array of strings')
   }
+  // Hermes keeps credentials per profile. A route may name its profile so the
+  // status probe, model list, sign-in and chat all read the same credential
+  // store instead of the CLI's default home.
+  const profile = typeof route === 'object' && typeof route?.profile === 'string' && route.profile.trim().length > 0
+    ? route.profile.trim()
+    : null
+  const profileArgs = profile ? ['-p', profile] : []
+  const launchArgs = [...profileArgs, ...args]
   const shim = cmdShimTarget(bin, prefix)
   if (shim) {
     // cmd.exe /s /c strips the first and last quote, so the command itself is
     // wrapped once more and every argument is quoted for cmd.
     const percentVar = `DSH_LLM_PCT_${randomUUID().replace(/-/g, '')}`
-    const tail = args.map((arg) => quoteCmdArg(arg, percentVar)).join(' ')
+    const tail = launchArgs.map((arg) => quoteCmdArg(arg, percentVar)).join(' ')
     const command = `""${shim}"${tail ? ` ${tail}` : ''}"`
     return spawn(bin, ['/d', '/s', '/c', command], {
       ...options,
@@ -3216,7 +3228,7 @@ function spawnCommand(route, args, options) {
       windowsVerbatimArguments: true,
     })
   }
-  return spawn(bin, [...prefix, ...args], options)
+  return spawn(bin, [...prefix, ...launchArgs], options)
 }
 
 /** The message to show when a route's executable cannot be launched at all. */
@@ -7405,6 +7417,7 @@ function usageCacheStats() {
 
 export {
   buildTools,
+  codexBinCandidates,
   compareVersions,
   computePlans,
   createTurnStdoutWindow,
