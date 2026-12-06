@@ -34,10 +34,12 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
+import { createOmpSessions, defaultOmpSessionRoot } from './src/command-bridge/providers/omp-session.js'
+import { defaultSessionMapFile } from './src/command-bridge/session-map.js'
 
 export const name = 'llm-cli'
 export const inject = ['llm']
@@ -270,7 +272,10 @@ function defaultRoutes() {
       promptStdin: true,
       plainTextFallback: false,
       buildArgs: (model, prompt, promptFile, execution = {}) => {
-        const args = ['-p', '--mode', 'json', '--no-session', '--no-title', '--model', model]
+        const args = ['-p', '--mode', 'json']
+        if (execution.ompSession?.sessionDir) args.push('--session-dir', execution.ompSession.sessionDir)
+        if (execution.ompSession?.resumeId) args.push('--resume', execution.ompSession.resumeId)
+        args.push('--no-title', '--model', model)
         if (execution.effort) args.push('--thinking', execution.effort)
         if (execution.images?.length) {
           args.push(...execution.images.map((file) => `@${file}`))
@@ -2310,13 +2315,15 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
  * request names the exact message to write, so the answer cannot read as a
  * continuation of the user's line or as a description of the prompt itself.
  */
-function buildPrompt(options, includeSystem, attachedImages) {
+function buildPrompt(options, includeSystem, attachedImages, continuing = false) {
   const parts = []
   if (includeSystem && typeof options.system === 'string' && options.system.trim().length > 0) {
     parts.push(`System instructions (authoritative):\n${options.system.trim()}`)
   }
   const turns = []
-  let hasAssistant = false
+  // A resumed CLI session already contains the assistant replies, so a delta
+  // prompt must not claim to be the opening message of the chat.
+  let hasAssistant = continuing
   for (const message of options.messages ?? []) {
     const role = message?.role ?? 'user'
     // Forward harness instructions unless the profile explicitly opts out.
@@ -2663,6 +2670,10 @@ function parseOmpLine(line) {
     event = JSON.parse(line)
   } catch {
     return null
+  }
+  if (event?.type === 'session') {
+    // The first NDJSON line names the CLI session that later turns resume.
+    return typeof event.id === 'string' && event.id.length > 0 ? { sessionId: event.id } : null
   }
   if (event?.type === 'error') {
     const message = event?.message ?? event?.error?.message ?? (typeof event?.error === 'string' ? event.error : undefined)
@@ -3605,6 +3616,18 @@ class CliAdapter {
     this.quotaFailures = new Map()
   }
 
+  /**
+   * Lazily create the OMP session map: a mount without an OMP turn must not
+   * read or create the host's real `~/.dsh` session file.
+   */
+  get ompSessions() {
+    this._ompSessions ??= createOmpSessions({
+      file: this.config.sessionMapFile,
+      sessionRoot: this.config.sessionDir,
+    })
+    return this._ompSessions
+  }
+
   /** Record a failed turn so the dashboard shows it beside the successful ones. */
   recordFailure(provider, model, startedAt, message, retryAt) {
     this.ledger?.record({
@@ -4431,14 +4454,42 @@ class CliAdapter {
     let child
     let acpPrompt
     let codexInput
+    let ompTurn
+    let ephemeralSessionDir
     const removePromptDir = () => { if (promptDir) { try { rmSync(promptDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
+    const removeEphemeralSession = () => { if (ephemeralSessionDir) { try { rmSync(ephemeralSessionDir, { recursive: true, force: true }) } catch { /* best effort */ } } }
     try {
       const taskMode = typeof options.taskPrompt === 'string'
       // omp's conservative unspecified-provider budget is five images; the
       // other file-path routes already advertise eight. A route may override
       // the limit when its CLI accepts a different number.
       const imageLimit = route.imageLimit ?? (provider === 'opencode' ? 1 : provider === 'omp' ? 5 : 8)
-      const messages = options.messages ?? []
+      const allMessages = options.messages ?? []
+      if (provider === 'omp') {
+        if (!taskMode && typeof options.sessionId === 'string' && options.sessionId.length > 0) {
+          ompTurn = this.ompSessions.plan(options.sessionId, allMessages)
+          if (ompTurn.skip) {
+            const message = `llm-cli: "${route.displayName}" has no new conversation messages to send; the OMP session is already up to date.`
+            this.recordFailure(provider, options.model, turnStartedAt, message)
+            throw new Error(message)
+          }
+        } else {
+          // A subagent task or a turn without a DSH session id still gets a
+          // session directory, but it is throwaway: no shared map entry.
+          ephemeralSessionDir = mkdtempSync(join(tmpdir(), 'dsh-llm-cli-omp-'))
+          ompTurn = {
+            sessionId: undefined,
+            sessionDir: ephemeralSessionDir,
+            resumeId: undefined,
+            fullReplay: true,
+            replayThroughSeq: -1,
+            messages: allMessages,
+          }
+        }
+      }
+      // A resumed CLI session already owns the earlier transcript, so only the
+      // delta is flattened; images are resolved from the same slice.
+      const messages = ompTurn ? ompTurn.messages : allMessages
       const messageImages = messages.map((message) => Array.isArray(message?.content)
         ? message.content.filter((block) => block?.type === 'image')
         : [])
@@ -4454,7 +4505,11 @@ class CliAdapter {
       // slice(-0) would mean "all"; an explicit zero limit attaches none.
       const blocks = imageLimit > 0 ? messageImages.flat().slice(-imageLimit) : []
       const attachedImages = new Set(blocks)
-      const prompt = (taskMode ? options.taskPrompt : buildPrompt(options, this.config.includeSystemPrompt === true, attachedImages)) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
+      // The system prompt is part of the first replay only; a resumed CLI
+      // session already has it, and repeating it would double-feed history.
+      const includeSystem = ompTurn && !ompTurn.fullReplay ? false : this.config.includeSystemPrompt === true
+      const promptOptions = ompTurn ? { ...options, messages } : options
+      const prompt = (taskMode ? options.taskPrompt : buildPrompt(promptOptions, includeSystem, attachedImages, Boolean(ompTurn && !ompTurn.fullReplay))) + (bridgeEnabled ? toolBridgePrompt(offeredTools) : '')
       const images = []
       const imageContent = []
       // Only Grok's ACP transport consumes inline base64; the file-path routes
@@ -4500,6 +4555,7 @@ class CliAdapter {
         writeFileSync(promptFile, prompt, { mode: 0o600 })
       }
       options.signal?.throwIfAborted()
+      if (ompTurn?.sessionDir) mkdirSync(ompTurn.sessionDir, { recursive: true })
       if (provider === 'grok' && images.length && route.imageTransport === 'acp') acpPrompt = [{ type: 'text', text: prompt }, ...imageContent]
       if (provider === 'codex' && route.appServer) codexInput = [{ type: 'text', text: prompt }, ...images.map(path => ({ type: 'localImage', path }))]
       const args = codexInput ? (route.appServerArgs ?? ['app-server', '--listen', 'stdio://']) : route.buildArgs(options.model, prompt, promptFile, {
@@ -4507,6 +4563,7 @@ class CliAdapter {
         sandbox: route.sandbox,
         images,
         provider: route.provider,
+        ompSession: ompTurn ? { sessionDir: ompTurn.sessionDir, resumeId: ompTurn.resumeId } : undefined,
         timeoutMs: Number.isFinite(route.timeoutMs) && route.timeoutMs > 0 ? route.timeoutMs : this.config.timeoutMs,
         maxTurns: route.maxTurns,
         yolo: route.yolo === true,
@@ -4525,6 +4582,7 @@ class CliAdapter {
       if (promptStdin && !acpPrompt && !codexInput) child.stdin?.end(prompt)
     } catch (error) {
       removePromptDir()
+      removeEphemeralSession()
       this.recordFailure(provider, options.model, turnStartedAt, error.message)
       throw error
     }
@@ -4565,6 +4623,7 @@ class CliAdapter {
       options.signal?.removeEventListener('abort', onAbort)
       if (child.exitCode === null) killProcessTree(child)
       removePromptDir()
+      removeEphemeralSession()
     }
 
     let started = false
@@ -4590,6 +4649,7 @@ class CliAdapter {
     let acpCompleted = false
     let acpStopReason
     let cliStopReason
+    let cliSessionId
     let finalTextFromMessage = ''
     let sawTerminalResult = false
     const parseLine = route.parseLine
@@ -4697,6 +4757,16 @@ class CliAdapter {
           }
         }
         const parsed = codexInput ? codexParsed : parseLine ? parseLine(trimmed) : null
+        if (parsed?.sessionId) {
+          cliSessionId = parsed.sessionId
+          if (ompTurn?.sessionId) {
+            try {
+              this.ompSessions.recordSession(ompTurn.sessionId, parsed.sessionId, ompTurn.replayThroughSeq)
+            } catch {
+              /* session sharing is best effort; the turn itself still works */
+            }
+          }
+        }
         if (firstResponseTimer && (parsed?.text || parsed?.reasoning || parsed?.usage || codexWorkStarted)) {
           clearTimeout(firstResponseTimer)
           firstResponseTimer = undefined
@@ -4823,6 +4893,16 @@ class CliAdapter {
           : `${await this.describeEmptyTurn(route, provider, exit, stderr, options.signal)}${reported}`
         this.recordFailure(provider, options.model, turnStartedAt, message)
         throw new Error(message)
+      }
+
+      // The turn succeeded, so the CLI owns everything it was sent. Advance the
+      // watermark; a later compaction resets it to -1 for a full replay.
+      if (provider === 'omp' && ompTurn?.sessionId && cliSessionId) {
+        try {
+          this.ompSessions.commit(ompTurn.sessionId, cliSessionId, options.messages?.length ?? 0)
+        } catch {
+          /* session sharing is best effort; the answer is still valid */
+        }
       }
 
       let calls = []
@@ -7267,6 +7347,16 @@ function normalizeConfig(raw) {
       typeof config.ompUsageDir === 'string' && config.ompUsageDir.length > 0
         ? config.ompUsageDir
         : profilePath('.omp', 'agent', 'sessions'),
+    // OMP turns and commands share one CLI session per DSH session; the
+    // directory holds the CLI transcripts and the map remembers the id.
+    sessionDir:
+      typeof config.sessionDir === 'string' && config.sessionDir.length > 0
+        ? config.sessionDir
+        : defaultOmpSessionRoot(),
+    sessionMapFile:
+      typeof config.sessionMapFile === 'string' && config.sessionMapFile.length > 0
+        ? config.sessionMapFile
+        : defaultSessionMapFile(),
     // Empty means remote reads are refused; loopback never needs it.
     dashboardToken: typeof config.dashboardToken === 'string' ? config.dashboardToken.trim() : '',
     signInTtlMs:
