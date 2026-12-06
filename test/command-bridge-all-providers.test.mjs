@@ -37,6 +37,17 @@ import {
 } from '../src/command-bridge/providers/codex.js'
 
 const root = mkdtempSync(join(tmpdir(), 'dsh-all-providers-'))
+
+/** A cross-platform Codex shim that answers `--version` for the fingerprint. */
+function fakeCodexBin() {
+  const dir = mkdtempSync(join(root, 'codex-bin-'))
+  const file = join(dir, process.platform === 'win32' ? 'codex.cmd' : 'codex')
+  writeFileSync(file, process.platform === 'win32'
+    ? '@echo off\r\necho codex-cli 0.172.0\r\n'
+    : '#!/bin/sh\necho codex-cli 0.172.0\n')
+  if (process.platform !== 'win32') chmodSync(file, 0o755)
+  return file
+}
 const AGENT = {
   session: {
     id: 'dsh-session-1',
@@ -173,7 +184,7 @@ function allRoutesConfig() {
     providers: {
       opencode: { ...enabled },
       grok: { ...enabled },
-      codex: { ...enabled },
+      codex: { bin: fakeCodexBin() },
       omp: { ...enabled },
       hermes: { ...enabled },
     },
@@ -297,7 +308,9 @@ function routesConfig(providers, overrides = {}) {
   const enabled = { bin: process.execPath }
   const configured = { opencode: false, grok: false, codex: false, omp: false, hermes: false }
   for (const [id, value] of Object.entries(providers)) {
-    configured[id] = value === true ? { ...enabled } : value
+    configured[id] = value === true
+      ? (id === 'codex' ? { bin: fakeCodexBin() } : { ...enabled })
+      : value
   }
   return {
     cwd: root,
@@ -785,6 +798,10 @@ function routesConfig(providers, overrides = {}) {
   // Codex: a TUI runner is configured and no thread is mapped. The host's
   // default app-server creator must open one instead of failing.
   const codexBin = fakeExecutable('fake-codex', `
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.172.0\\n')
+  process.exit(0)
+}
 let buffer = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
@@ -825,7 +842,11 @@ process.stdin.on('data', (chunk) => {
   await codexBridge.whenSettled()
 
   const codexResult = await invoke(codexAgent.definitions, 'agents', codexAgent)
-  assertEqual(codexResult.kind, 'success', 'the Codex PTY command succeeds with no mapped thread')
+  assertEqual(
+    codexResult.kind,
+    'success',
+    `the Codex PTY command succeeds with no mapped thread: ${codexResult.text}`,
+  )
   assertMatch(codexResult.text, /CODEX PTY THREAD/, 'the Codex TUI runner result is returned')
   assertEqual(codexPtyCalls.length, 1, 'the Codex TUI runner ran once after thread creation')
   await codexCtx.dispose()

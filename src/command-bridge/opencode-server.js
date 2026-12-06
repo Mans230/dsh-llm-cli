@@ -145,7 +145,9 @@ function waitForChildExit(child, ms) {
       return
     }
     timer = setTimeout(() => finish(child.exitCode !== null), ms)
-    timer.unref?.()
+    // Keep the grace timer referenced: a caller awaiting this promise in an
+    // otherwise idle process must still settle (an unref'd timer lets the
+    // event loop empty and strands the promise).
   })
 }
 

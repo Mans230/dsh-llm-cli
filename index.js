@@ -8260,6 +8260,7 @@ export function apply(ctx, config) {
             sessions: codexSessions,
             ensureThread: (input) => adapter.codexSessions.ensureThread(input),
             bin: codexRoute.bin,
+            binArgs: codexRoute.binArgs,
             spawn: codexSpawn,
             cwd: normalized.cwd,
             ...tuiOptions,

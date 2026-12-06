@@ -464,7 +464,8 @@ const OMP_BIN_BASENAME = /^omp(?:\.(?:exe|cmd|bat|ps1))?$/i
  */
 export function isTrustedOmpBin(bin) {
   if (typeof bin !== 'string' || bin.length === 0) return false
-  if (!isAbsolute(bin)) return OMP_BIN_BASENAME.test(bin)
+  // Use the basename on every platform: a profile may carry a Windows-style
+  // path even when the diagnostic runs on POSIX (and vice versa).
   return OMP_BIN_BASENAME.test(basename(bin))
 }
 

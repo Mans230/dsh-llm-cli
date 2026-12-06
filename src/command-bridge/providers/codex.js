@@ -24,7 +24,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const CODEX_PROVIDER = 'codex'
@@ -620,12 +620,15 @@ function resolveCodexBinary({
 }
 
 /** Best-effort `codex --version`; the catalog fixture is the fallback. */
-function readCodexVersion(bin) {
+function readCodexVersion(bin, binArgs = []) {
   try {
-    const result = spawnSync(bin, ['--version'], {
+    const result = spawnSync(bin, [...binArgs, '--version'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5_000,
+      // A Windows `.cmd`/`.bat` shim cannot be launched directly without a
+      // shell; the fingerprint must probe the configured route binary.
+      shell: process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin),
     })
     return normalizeVersion(String(result.stdout || result.stderr || ''))
   } catch {
@@ -634,9 +637,10 @@ function readCodexVersion(bin) {
 }
 
 /** Best-effort binary mtime in epoch milliseconds. */
-function readCodexBinaryMtime(bin) {
+function readCodexBinaryMtime(bin, binArgs = []) {
+  const probe = binArgs.find((arg) => typeof arg === 'string' && isAbsolute(arg)) ?? bin
   try {
-    return statSync(bin).mtimeMs
+    return statSync(probe).mtimeMs
   } catch {
     return undefined
   }
@@ -761,12 +765,19 @@ export async function loadCatalog(providerOrSignal, maybeSignal, maybeContext) {
     platform: context.platform,
     home: context.home,
   })
+  // A resolved Windows shim is `node <script>`: the catalog probe must append
+  // the version flag after the script, not pass it to node.
+  const binArgs = Array.isArray(context.binArgs)
+    ? context.binArgs.filter((arg) => typeof arg === 'string')
+    : []
 
   let codexVersion = normalizeVersion(firstString(context.codexVersion, context.version))
   if (codexVersion === undefined && context.detectVersion !== false) {
-    const readVersion = typeof context.readVersion === 'function' ? context.readVersion : readCodexVersion
+    const injected = typeof context.readVersion === 'function'
     try {
-      codexVersion = normalizeVersion(readVersion(bin))
+      codexVersion = normalizeVersion(injected
+        ? context.readVersion(bin)
+        : readCodexVersion(bin, binArgs))
     } catch {
       codexVersion = undefined
     }
@@ -778,11 +789,11 @@ export async function loadCatalog(providerOrSignal, maybeSignal, maybeContext) {
     && context.detectVersion !== false
     && context.detectBinaryMtime !== false
   ) {
-    const readMtime = typeof context.readBinaryMtime === 'function'
-      ? context.readBinaryMtime
-      : readCodexBinaryMtime
+    const injected = typeof context.readBinaryMtime === 'function'
     try {
-      binaryMtime = firstNumber(readMtime(bin))
+      binaryMtime = firstNumber(injected
+        ? context.readBinaryMtime(bin)
+        : readCodexBinaryMtime(bin, binArgs))
     } catch {
       binaryMtime = undefined
     }
@@ -1811,6 +1822,8 @@ export function createCodexBridge(options = {}) {
           agent: input.agent,
           sessionId: dshSessionIdFromAgent(input.agent),
           cwd: agentCwd(input.agent),
+          bin: options.bin,
+          binArgs: options.binArgs,
         },
       ))
     }
