@@ -83,7 +83,7 @@ export function selectUsage(data, { provider = 'all', model = 'all', days = 7 } 
     if (!source.available) return [`${source.name}: ${source.usage.note || 'no recorded usage in this range'}.`]
     const notes = []
     if (source.id === 'opencode') notes.push(`OpenCode provides whole-day totals and daily steps. Hourly and per-model token history are unavailable.${source.usage.scopeDays > days && days > 0 ? ` Totals cover ${source.usage.scopeDays} full day(s).` : ''}`)
-    if (source.id === 'hermes') notes.push(`Hermes reports whole-day token and estimated-cost totals from its session store. Hourly, per-day, per-model and per-request history is unavailable.${days > 0 && days < 1 ? ' A range shorter than one day reads the current day.' : ''}`)
+    if (source.id === 'hermes') notes.push(`Hermes reports token and estimated-cost totals from its session store, summed over a rolling window of whole days that ends now. Hourly, per-day and per-request history is unavailable.${source.usage.scopeDays > days && days > 0 ? ` Totals cover a trailing ${source.usage.scopeDays}\u00d724h window.` : ''}${number(source.usage.cacheReadTokens) > 0 && source.usage.capabilities?.cache !== false ? ' Cache reads are reconciled from the reported total (total minus input and output).' : ''}`)
     if (source.usage.timelinePrecision === 'session' || source.usage.timelinePrecision === 'mixed') notes.push(`${source.name} history includes session totals grouped by last activity where exact timestamps are unavailable.`)
     return notes
   })
