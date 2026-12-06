@@ -1111,8 +1111,8 @@ function serverBaseUrl(server) {
 }
 
 async function resolveServerHandle(input, options) {
-  let source = input?.server ?? input?.context?.server ?? options.server
-  if (typeof source === 'function') source = await source()
+  let source = input?.server ?? input?.serverResolver ?? input?.context?.server ?? options.server
+  if (typeof source === 'function') source = await source(input)
   return source && serverBaseUrl(source) ? source : undefined
 }
 

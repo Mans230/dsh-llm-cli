@@ -344,8 +344,8 @@ function routesConfig(providers, overrides = {}) {
   assertEqual(opencodeRun.kind, 'error', 'the OpenCode command returns an error result')
   assertMatch(
     opencodeRun.text,
-    /OpenCode server\/PTY not configured/i,
-    'the OpenCode error names the missing server/PTY',
+    /TUI-aware PTY runner|catalog-only/i,
+    'the OpenCode error names the missing command dependency',
   )
 
   const hermesAgent = createAgent('hermes', 'agent-hermes', 'dsh-hermes')
@@ -442,6 +442,61 @@ function routesConfig(providers, overrides = {}) {
   assertEqual(existsSync(sessionMapFile), false, 'interactive commands write no session mapping')
 
   await ctx.dispose()
+}
+
+// --- 1c. Server startup failure keeps the shipped menu and other routes -----
+{
+  const ctx = createContext()
+  let factoryOptions
+  apply(ctx, routesConfig(
+    { opencode: true, hermes: true, codex: true },
+    {
+      sessionMapFile: join(root, `sessions-server-fail-${Math.random().toString(16).slice(2)}.json`),
+      opencodeServerManagerFactory(options) {
+        factoryOptions = options
+        return {
+          async acquire() {
+            throw new Error('simulated startup failure: server password server-secret-123')
+          },
+          async dispose() {},
+        }
+      },
+    },
+  ))
+  const bridge = commandBridgeFor(ctx)
+  assert(bridge !== undefined, 'the bridge installs when managed server startup fails')
+  assert(factoryOptions !== undefined, 'the server manager factory seam is used')
+  assertEqual(typeof factoryOptions.spawnProcess, 'function', 'the manager receives the route spawner')
+  assertEqual(factoryOptions.route.bin, process.execPath, 'the manager receives the normalized route')
+
+  const agents = {
+    opencode: createAgent('opencode', 'agent-opencode-server-fail', 'dsh-opencode-server-fail'),
+    hermes: createAgent('hermes', 'agent-hermes-server-fail', 'dsh-hermes-server-fail'),
+    codex: createAgent('codex', 'agent-codex-server-fail', 'dsh-codex-server-fail'),
+  }
+  for (const agent of Object.values(agents)) {
+    await ctx.emit('agent/created', { agent })
+  }
+  await bridge.whenSettled()
+
+  assertEqual(bridge.providers.opencode !== undefined, true, 'OpenCode remains registered')
+  assert(agents.opencode.definitions.size > 0, 'the shipped OpenCode menu stays visible')
+  const opencodeRun = await invoke(agents.opencode.definitions, 'review', agents.opencode)
+  assertEqual(opencodeRun.kind, 'error', 'a server-dependent command is refused')
+  assertMatch(opencodeRun.text, /OpenCode server unavailable; catalog-only:/, 'the refusal names the catalog-only fallback')
+  assertEqual(/server-secret-123/.test(ctx.logs.join('\n')), false, 'startup logs never contain the password')
+
+  // The failure is per provider: Hermes and Codex keep their menus and
+  // interactive commands dispatch normally.
+  assert(agents.hermes.definitions.size > 0, 'the Hermes menu remains registered')
+  assert(agents.codex.definitions.size > 0, 'the Codex menu remains registered')
+  const hermesPrompt = await invoke(agents.hermes.definitions, 'prompt', agents.hermes)
+  assertEqual(hermesPrompt.kind, 'success', 'Hermes still dispatches an interactive command')
+  const codexModel = await invoke(agents.codex.definitions, 'permissions', agents.codex)
+  assertEqual(codexModel.kind, 'success', 'Codex still dispatches an interactive command')
+
+  await ctx.dispose()
+  assertEqual(bridge.disposed, true, 'disposal still closes the bridge')
 }
 
 // --- 2. A fake catalog/command dispatches through each provider -------------
