@@ -4,6 +4,18 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Start OMP sessions from OMP's own configured `modelRoles.default` (for
+  example `openai-codex/gpt-6.1-sol`) and offer it first in the picker, instead
+  of whichever provider sorts first in the catalog.
+- Make the "Workspace access denied" guidance route-aware: OMP failures now name
+  the selected provider and the configured default and suggest picking an
+  authenticated provider or `omp login`, instead of OpenCode's credential
+  commands.
+
 ## [0.8.3]
 
 ### Fixed
