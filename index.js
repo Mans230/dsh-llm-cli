@@ -7452,12 +7452,13 @@ export function apply(ctx, config) {
       ),
       child.webServer.register({
         kind: 'exact', path: '/llm-cli/setup.json',
-        handler: async (request, response) => {
-          // The host always may manage its CLIs. A remote owner may sign in,
-          // sign out, check status and cancel with the dashboard token, but
-          // installation stays on the host.
+        handler: async (request, response, peer) => {
+          // The host always may manage its CLIs. A signed-in Harness owner (or
+          // a remote holder of the dashboard token) may sign in, sign out,
+          // check status and cancel; installation stays on the host.
           const local = isLoopbackRequest(request)
-          const auth = local ? { ok: true } : authorizeDashboard(request, normalized.dashboardToken)
+          const owner = peer?.principal?.kind === 'owner' && peer.signal?.aborted === false
+          const auth = local || owner ? { ok: true } : authorizeDashboard(request, normalized.dashboardToken)
           const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
           if (auth.setCookie) headers['set-cookie'] = auth.setCookie
           response.writeHead(auth.ok ? 200 : 403, headers)
@@ -7471,10 +7472,11 @@ export function apply(ctx, config) {
       }),
       child.webServer.register({
         kind: 'exact', path: '/llm-cli/setup',
-        handler: async (request, response) => {
+        handler: async (request, response, peer) => {
           const reply = (code, value) => { response.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); response.end(JSON.stringify(value)) }
           const local = isLoopbackRequest(request)
-          const dashboard = local ? { ok: true } : authorizeDashboard(request, normalized.dashboardToken)
+          const owner = peer?.principal?.kind === 'owner' && peer.signal?.aborted === false
+          const dashboard = local || owner ? { ok: true } : authorizeDashboard(request, normalized.dashboardToken)
           const token = request?.headers?.['x-llm-cli-setup']
           if (!dashboard.ok || typeof token !== 'string' || token !== updates.actionToken) { reply(403, { error: 'Host setup action token required' }); return }
           if (request.method !== 'POST') { reply(405, { error: 'Use POST' }); return }

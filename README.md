@@ -44,8 +44,8 @@ Harness, so if Harness runs in a VM, set up the CLIs there.
 By default, the first turn or sign-in request can install a missing default
 CLI. For explicit setup, use the sign-in and sign-out buttons beside each
 provider's status, or open **Host management**. A browser on the Harness host
-always can manage CLIs; a remote owner with the dashboard token can sign in,
-sign out, check status and cancel, while installing a binary still requires the
+always can manage CLIs; a signed-in Harness owner can do the same remotely
+(the dashboard token also works), while installing a binary still requires the
 host. It can install a CLI, start device sign-in, check status, cancel a
 pending sign-in, or sign out. Existing CLI logins are reused. The plugin provides
 `provider_signin` and `provider_signin_status` tools for authorized Harness

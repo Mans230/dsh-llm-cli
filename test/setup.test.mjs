@@ -25,9 +25,9 @@ assertEqual(existsSync(join(refused.root,'ledger.json')),true,'a refused turn re
 
 const setup=m.webRoutes.find(r=>r.path==='/llm-cli/setup.json'),action=m.webRoutes.find(r=>r.path==='/llm-cli/setup')
 assert(setup&&action,'setup status and actions are registered')
-async function call(route,{address='127.0.0.1',method='GET',body='',token,dashboard}={}){
+async function call(route,{address='127.0.0.1',method='GET',body='',token,dashboard,owner}={}){
  const response={status:0,body:'',writeHead(code){this.status=code},end(value){this.body=String(value)}}
- await route.handler({url:route.path,method,body,headers:{'x-llm-cli-setup':token,'x-llm-cli-token':dashboard},socket:{remoteAddress:address}},response)
+ await route.handler({url:route.path,method,body,headers:{'x-llm-cli-setup':token,'x-llm-cli-token':dashboard},socket:{remoteAddress:address}},response,owner?{principal:{kind:'owner'},signal:{aborted:false}}:undefined)
  return response
 }
 const local=await call(setup),view=JSON.parse(local.body)
@@ -53,6 +53,15 @@ assertEqual(remoteBody.remote,true,'remote setup is labelled as remote')
 assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:remoteBody.actionToken,body:JSON.stringify({provider:'opencode',action:'status'})})).status,403,'the setup token alone is not enough remotely')
 assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:remoteBody.actionToken,dashboard:'r'.repeat(32),body:JSON.stringify({provider:'opencode',action:'status'})})).status,200,'a remote owner can check sign-in status')
 assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:remoteBody.actionToken,dashboard:'r'.repeat(32),body:JSON.stringify({provider:'opencode',action:'install'})})).status,403,'installation stays on the host')
+
+// A signed-in Harness owner is already authenticated; the separate dashboard
+// token is not needed to see or use the credential controls.
+const ownerView=await call(remoteSetup,{address:'192.0.2.2',owner:true})
+assertEqual(ownerView.status,200,'a signed-in Harness owner can read setup remotely')
+const ownerBody=JSON.parse(ownerView.body)
+assertEqual(ownerBody.remote,true,'owner setup is labelled as remote')
+assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:ownerBody.actionToken,owner:true,body:JSON.stringify({provider:'opencode',action:'status'})})).status,200,'a signed-in Harness owner can check sign-in status remotely')
+assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:ownerBody.actionToken,owner:true,body:JSON.stringify({provider:'opencode',action:'install'})})).status,403,'owner installation still stays on the host')
 
 const broken=mount({providers:{grok:false,codex:false,opencode:{bin:'missing-test-cli',installCommand:{bin:process.execPath,args:['-e','process.exit(9)'],binPath:process.execPath}}}})
 let error

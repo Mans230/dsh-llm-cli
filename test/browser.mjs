@@ -52,7 +52,7 @@ await page.route('http://dashboard.test/**', async route => {
   if (url.pathname.endsWith('usage.json')) {
     const days = url.searchParams.get('days') === 'all' ? 0 : Number(url.searchParams.get('days') || 7)
     await route.fulfill({ json: payload(days) })
-  } else if (url.pathname.endsWith('setup.json')) await route.fulfill({ json: { providers: [] } })
+  } else if (url.pathname.endsWith('setup.json')) await route.fulfill({ json: { actionToken: 'fixture', remote: false, providers: payload(7).routes.map(route => ({ id: route.id, installed: true })) } })
   else if (url.pathname.startsWith('/llm-cli/assets/')) {
     const css = url.pathname.endsWith('.css')
     await route.fulfill({ contentType: css ? 'text/css' : 'text/javascript', body: readFileSync(css ? 'dist/dashboard.css' : 'dist/standalone.js', 'utf8') })
@@ -64,8 +64,10 @@ try {
   await page.goto('http://dashboard.test/llm-cli/usage?refresh=off')
   await page.getByRole('heading', { name: 'Usage, in focus.' }).waitFor()
   await page.locator('.recharts-bar-rectangle').first().waitFor()
-  assert((await page.getByRole('region', { name: 'Provider status' }).textContent()).includes('Signed out'), 'provider readiness survives the redesign')
-  await page.getByText('Sign in on the Harness host under Host management.', { exact: true }).waitFor()
+  const readiness = page.getByRole('region', { name: 'Provider status' })
+  assert(!/Signed (?:in|out)/.test(await readiness.textContent()), 'the status labels are replaced by actions')
+  assertEqual(await readiness.getByRole('button', { name: 'Sign out' }).count(), 4, 'signed-in routes offer Sign out')
+  assertEqual(await readiness.getByRole('button', { name: 'Sign in', exact: true }).count(), 1, 'the signed-out route offers Sign in')
   await page.getByText(/opencode\/free hit its free usage limit/).waitFor()
   assertEqual(await page.locator('.du-panel').first().evaluate(el => getComputedStyle(el).borderRadius), '10px', 'scoped coss styles load')
   assertEqual(await page.locator('.dsh-dashboard').first().evaluate(el => getComputedStyle(el).getPropertyValue('--du-blue').trim()), '#3370e6', 'theme tokens apply to the scope root')
