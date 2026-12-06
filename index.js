@@ -197,12 +197,17 @@ function defaultRoutes() {
       imageTransport: 'acp',
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         const effort = execution.effort ? ['--reasoning-effort', execution.effort] : []
+        // Text mode runs unattended, so the CLI gets the read-only sandbox, no
+        // interactive permission prompts, no web tools and no subagent spawn;
+        // each flag is confirmed by the installed `grok --help`. ACP image mode
+        // negotiates its own session and keeps the published `agent stdio` list.
+        const sandbox = ['--sandbox', 'read-only', '--permission-mode', 'dontAsk', '--disable-web-search', '--no-subagents']
         return execution.images?.length
           // Agent mode parses --reasoning-effort on the `agent` subcommand.
           ? ['agent', ...effort, '-m', model, 'stdio']
           : promptFile
-          ? [...effort, '--prompt-file', promptFile, '-m', model, '--output-format', 'streaming-json']
-          : [...effort, '-p', prompt, '-m', model, '--output-format', 'streaming-json']
+          ? [...effort, '--prompt-file', promptFile, '-m', model, ...sandbox, '--output-format', 'streaming-json']
+          : [...effort, '-p', prompt, '-m', model, ...sandbox, '--output-format', 'streaming-json']
       },
     },
     omp: {
@@ -353,13 +358,29 @@ function readGrokModelLimits(file = profilePath('.grok', 'models_cache.json')) {
     const limits = Object.create(null)
     for (const [id, entry] of Object.entries(parsed?.models ?? {})) {
       const info = entry?.info ?? {}
+      const published = Number.isSafeInteger(info.context_window) && info.context_window > 0
+        ? info.context_window
+        : undefined
+      const windows = (Array.isArray(info.context_windows) ? info.context_windows : [])
+        .filter((window) => Number.isSafeInteger(window) && window > 0)
       limits[id] = {
-        providerContextWindow: Number.isSafeInteger(info.context_window) && info.context_window > 0
-          ? info.context_window : undefined,
+        // `context_window` is the published default; `context_windows` lists
+        // the windows an account may unlock, so their maximum stands in when
+        // no default window is published.
+        contextWindow: published ?? (windows.length > 0 ? Math.max(...windows) : undefined),
+        providerContextWindow: published,
         maxOutputTokens:
           typeof info.max_completion_tokens === 'number' && info.max_completion_tokens > 0
             ? info.max_completion_tokens
             : undefined,
+        supportsReasoningEffort: info.supports_reasoning_effort === true ? true
+          : info.supports_reasoning_effort === false ? false
+          : undefined,
+        reasoningEfforts: Array.isArray(info.reasoning_efforts)
+          ? [...new Set(info.reasoning_efforts
+            .map((level) => (typeof level?.id === 'string' ? level.id : undefined))
+            .filter((id) => typeof id === 'string' && id.length > 0))]
+          : undefined,
         source: 'grok models cache',
       }
     }
@@ -1012,6 +1033,8 @@ const EFFORT_NAMES = {
 }
 /** The levels `hermes --reasoning` documents; broader UI names stay out. */
 const HERMES_REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+/** The levels the Grok CLI's `--reasoning-effort` flag accepts, in UI order. */
+const GROK_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh']
 const effortName = (id) => Object.hasOwn(EFFORT_NAMES, id) ? EFFORT_NAMES[id] : id
 
 /** Collect `.jsonl` files under `dir` (bounded depth) for the Codex reader. */
@@ -2375,11 +2398,22 @@ function parseOpencodeLine(line) {
 }
 
 /**
+ * Truncation spellings normalize onto `max_tokens`; every other raw stop
+ * reason passes through untouched so the turn's real ending stays visible.
+ */
+function grokStopReason(raw) {
+  return typeof raw === 'string'
+    ? (['length', 'max_tokens', 'max-tokens'].includes(raw) ? 'max_tokens' : raw)
+    : undefined
+}
+
+/**
  * Parse one Grok `--output-format streaming-json` line. Observed bare event
  * shapes: `{"type":"text","data":"…"}` per delta, `{"type":"usage","usage":{…}}`,
- * and `{"type":"end","stopReason":"end_turn"}`. ACP `session/update` frames and
- * OpenAI-style chunks are also accepted so a different CLI release still
- * streams text instead of failing the turn.
+ * and `{"type":"end","stopReason":"end_turn"}`. ACP `session/update` frames,
+ * OpenAI-style chunks and the Anthropic Messages wire format that
+ * `--output-format streaming-messages-json` publishes are also accepted so a
+ * different CLI release still streams text instead of failing the turn.
  */
 function parseGrokLine(line) {
   let event
@@ -2399,27 +2433,56 @@ function parseGrokLine(line) {
     const message = event?.error?.message ?? event?.result ?? event?.message
     if (typeof message === 'string' && message.length > 0) return { error: message }
   }
-  if (event?.type === 'text' && typeof event.data === 'string' && event.data.length > 0) {
-    return { text: event.data }
+  if (event?.type === 'text') {
+    if (typeof event.data === 'string' && event.data.length > 0) return { text: event.data }
+    if (typeof event.text === 'string' && event.text.length > 0) return { text: event.text }
   }
   if (['thought', 'thinking', 'reasoning'].includes(event?.type) && typeof event.data === 'string') {
     return { reasoning: event.data }
   }
-  const rawStopReason = event?.stopReason ?? event?.stop_reason
-  const stopReason = typeof rawStopReason === 'string'
-    ? (['length', 'max_tokens', 'max-tokens'].includes(rawStopReason) ? 'max_tokens' : rawStopReason)
-    : undefined
-  if (event?.type === 'usage' && event.usage && typeof event.usage === 'object') {
-    return { usage: grokUsage(event.usage), ...(stopReason && { stopReason }) }
+  // `--output-format streaming-messages-json` streams the Anthropic Messages
+  // wire format: per-block `content_block_delta` deltas, `message_delta`
+  // frames that carry the final stop reason and usage, and whole `assistant`
+  // message snapshots that repeat the reply.
+  if (event?.type === 'content_block_delta') {
+    const delta = event.delta
+    if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+      return { text: delta.text }
+    }
+    const thinking = delta?.thinking ?? delta?.reasoning ?? delta?.text
+    if ((delta?.type === 'thinking_delta' || delta?.type === 'reasoning_delta') && typeof thinking === 'string' && thinking.length > 0) {
+      return { reasoning: thinking }
+    }
+  }
+  if (event?.type === 'message_delta') {
+    const wireStop = grokStopReason(event.stop_reason ?? event.delta?.stop_reason)
+    const usage = event.usage && typeof event.usage === 'object' ? grokUsage(event.usage) : undefined
+    if (usage || wireStop) return { usage, ...(wireStop && { stopReason: wireStop }) }
+    return null
+  }
+  if (event?.type === 'assistant' && event.message && typeof event.message === 'object') {
+    const message = event.message
+    const finalText = Array.isArray(message.content)
+      ? message.content.filter((block) => typeof block?.text === 'string' && block.text.length > 0).map((block) => block.text).join('')
+      : message.content
+    const usage = message.usage && typeof message.usage === 'object' ? grokUsage(message.usage) : undefined
+    const stopReason = grokStopReason(message.stop_reason ?? message.stopReason)
+    const parsed = {}
+    if (typeof finalText === 'string' && finalText.length > 0) parsed.finalText = finalText
+    if (usage) parsed.usage = usage
+    if (stopReason) parsed.stopReason = stopReason
+    return Object.keys(parsed).length > 0 ? parsed : null
+  }
+  const stopReason = grokStopReason(event?.stopReason ?? event?.stop_reason)
+  if (event?.type === 'usage') {
+    const usage = event.usage && typeof event.usage === 'object' ? grokUsage(event.usage) : undefined
+    if (usage || stopReason) return { usage, ...(stopReason && { stopReason }) }
   }
   // An ACP session update can arrive as a bare JSON-RPC response: the result
   // object carries the stop reason, and it has no `type` to match below.
   if (event?.type === undefined && event.result && typeof event.result === 'object') {
     const result = event.result
-    const raw = result.stopReason ?? result.stop_reason
-    const resultStop = typeof raw === 'string'
-      ? (['length', 'max_tokens', 'max-tokens'].includes(raw) ? 'max_tokens' : raw)
-      : undefined
+    const resultStop = grokStopReason(result.stopReason ?? result.stop_reason)
     const cost = firstNumber(result.total_cost_usd, result.cost_usd, result.cost)
     const usage = result.usage && typeof result.usage === 'object' ? grokUsage(result.usage) : undefined
     if (cost !== undefined || usage || resultStop) return { cost, usage, stopReason: resultStop }
@@ -2434,7 +2497,11 @@ function parseGrokLine(line) {
   const update = event?.params?.update ?? event?.update
   if (update && typeof update === 'object') {
     const kind = update.sessionUpdate ?? update.type
-    const text = typeof update.content?.text === 'string' ? update.content.text : undefined
+    // ACP content is a block array (a single block on older releases); the
+    // message chunks therefore carry an array of text/image blocks, and only
+    // the text blocks of either spelling contribute to the turn.
+    const blocks = Array.isArray(update.content) ? update.content : update.content ? [update.content] : []
+    const text = blocks.map((block) => (typeof block?.text === 'string' ? block.text : '')).join('')
     if (kind === 'agent_message_chunk' || kind === 'agent_message') {
       if (text) return { text }
     }
@@ -2605,15 +2672,37 @@ function hermesUsage(tokens) {
   }
 }
 
-/** Map Grok's snake_case token counters onto the harness usage vocabulary. */
+/**
+ * Map Grok's snake_case token counters onto the harness usage vocabulary;
+ * other releases send the camelCase spellings. An unreadable counter set or
+ * one that maps to all zeros returns `undefined`, so a zero chunk the parser
+ * cannot genuinely read is never recorded as real usage.
+ */
 function grokUsage(usage) {
-  return {
-    inputTokens: toCount(usage.input_tokens),
-    outputTokens: toCount(usage.output_tokens),
-    cacheReadTokens: toCount(usage.cache_read_input_tokens),
-    cacheWriteTokens: toCount(usage.cache_creation_input_tokens),
-    reasoningTokens: toCount(usage.reasoning_tokens),
+  const mapped = {
+    inputTokens: toCount(usage.input_tokens ?? usage.inputTokens),
+    outputTokens: toCount(usage.output_tokens ?? usage.outputTokens),
+    cacheReadTokens: toCount(usage.cache_read_input_tokens ?? usage.cacheReadTokens ?? usage.cache_read_tokens),
+    cacheWriteTokens: toCount(usage.cache_creation_input_tokens ?? usage.cacheWriteTokens ?? usage.cache_write_tokens),
+    reasoningTokens: toCount(usage.reasoning_tokens ?? usage.reasoningTokens),
   }
+  if (mapped.inputTokens + mapped.outputTokens + mapped.cacheReadTokens + mapped.cacheWriteTokens + mapped.reasoningTokens === 0) {
+    return undefined
+  }
+  return mapped
+}
+
+/**
+ * Map the route's final stop reason onto the finish chunk. `max_tokens` keeps
+ * its own kind; any other non-standard reason rides along verbatim instead of
+ * being presented to the harness as a clean stop.
+ */
+function finishStopReason(rawStop) {
+  if (rawStop === 'max_tokens') return { kind: 'max-tokens' }
+  if (rawStop && !['end_turn', 'stop', 'stop_sequence', 'end', 'completed', 'complete'].includes(rawStop)) {
+    return { kind: 'stop', raw: rawStop }
+  }
+  return { kind: 'stop' }
 }
 
 /**
@@ -3537,12 +3626,14 @@ class CliAdapter {
     const found = byModel[model]
     return {
       ...found,
-      contextWindow: configuredContext ?? found?.providerContextWindow ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+      // The cache's effective limit is the published default window, or the
+      // maximum unlockable window when the cache carries `context_windows`.
+      contextWindow: configuredContext ?? found?.contextWindow ?? route?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
       ...maxField,
       source:
         configuredContext !== undefined
           ? 'configured for this model'
-          : found?.providerContextWindow ? found.source
+          : found?.contextWindow ? found.source
             : route?.contextWindow ? 'configured for this route'
             : Object.keys(byModel).length === 0
             ? 'grok models cache unavailable: sign in with the grok CLI to refresh it'
@@ -3849,8 +3940,17 @@ class CliAdapter {
         .map(id => ({ id, name: effortName(id), execution: { variant: id } }))
     }
     if (provider === 'grok') {
-      const efforts = model === 'grok-4.7' ? ['low', 'medium', 'high', 'xhigh'] : []
-      return efforts.map(id => ({ id, name: effortName(id), execution: { effort: id } }))
+      const entry = readGrokModelLimits(this.config.providers.grok?.modelsCacheFile)[model]
+      // The models cache is the only per-model source: a model with the flag
+      // disabled offers none, cached levels are offered, and the four known
+      // levels stand in only where effort support is established (the legacy
+      // grok-4.7 default keeps answering when the cache lists nothing).
+      if (entry?.supportsReasoningEffort === false) return []
+      const cached = GROK_EFFORT_LEVELS.filter((id) => entry?.reasoningEfforts?.includes(id))
+      const efforts = cached.length > 0
+        ? cached
+        : entry !== undefined || model === 'grok-4.7' ? GROK_EFFORT_LEVELS : []
+      return efforts.map((id) => ({ id, name: effortName(id), execution: { effort: id } }))
     }
     if (provider !== 'codex') return []
     const entry = readCodexCatalog(this.config.providers.codex?.modelsCacheFile ?? this.config.codexModelsCache).find(row => row.slug === model)
@@ -4001,7 +4101,9 @@ class CliAdapter {
         }
         promptDir ??= mkdtempSync(join(tmpdir(), 'dsh-llm-cli-'))
         const file = join(promptDir, `image-${images.length}.${extension}`)
-        writeFileSync(file, stored.data, { mode: 0o600 })
+        // Grok's ACP transport carries the bytes inline in its prompt; a temp
+        // copy it never reads would only spend a write on every image turn.
+        if (!needsInlineImage) writeFileSync(file, stored.data, { mode: 0o600 })
         images.push(file)
         if (needsInlineImage) {
           imageContent.push({
@@ -4391,7 +4493,9 @@ class CliAdapter {
         costUsd: cost,
         ok: true,
       })
-      yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : (cliStopReason ?? acpStopReason) === 'max_tokens' ? 'max-tokens' : 'stop' } }
+      // `max_tokens` keeps its own finish kind; other non-standard stop
+      // reasons ride along verbatim so a filtered or refused turn is visible.
+      yield { type: 'finish', reason: calls.length ? { kind: 'tool-calls' } : finishStopReason(cliStopReason ?? acpStopReason) }
     } finally {
       finishCleanup()
     }
@@ -4597,6 +4701,9 @@ const LOGIN = {
   grok: {
     loginArgs: ['login', '--device-auth'],
     statusArgs: ['models'],
+    // `grok models` prints its list to stdout while CLI warnings land on
+    // stderr, so a signed-out-sounding stderr line must not veto the anchor.
+    signedInStdout: true,
     // A reachable model list is the strongest signal; banner wording alone can
     // read "authenticated" inside a signed-out notice.
     signedIn: (out) => {
@@ -6883,6 +6990,7 @@ export {
   detectInstall,
   parseDeviceInfo,
   periodWindow,
+  parseGrokLine,
   readGrokCliUsage,
   readGrokModelLimits,
   readCodexCliUsage,
