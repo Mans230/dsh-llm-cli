@@ -218,15 +218,21 @@ function defaultRoutes() {
       signedInFromCatalog: true,
       defaultModel: 'openai-codex/gpt-6.1-sol',
       parseLine: parseOmpLine,
-      // omp reads a piped prompt exactly and accepts @image attachments as
-      // separate argv elements. Stdin avoids both the command-line limit and
-      // omp's 5 MiB text-attachment cap for long transcripts.
+      // omp's documented attachment cap is 5 MiB, so reject at the route
+      // boundary instead of letting a larger file fail late inside omp.
+      imageMaxBytes: 5 * 1024 * 1024,
+      // omp reads a piped prompt exactly for text-only turns. When images are
+      // attached, the prompt must travel with the @file argv elements: omp can
+      // ignore piped stdin once an argv message exists.
       promptStdin: true,
       plainTextFallback: false,
       buildArgs: (model, prompt, promptFile, execution = {}) => {
         const args = ['-p', '--mode', 'json', '--no-session', '--no-title', '--model', model]
         if (execution.effort) args.push('--thinking', execution.effort)
-        if (execution.images?.length) args.push(...execution.images.map((file) => `@${file}`))
+        if (execution.images?.length) {
+          args.push(...execution.images.map((file) => `@${file}`))
+          args.push(promptFile ? `@${promptFile}` : prompt)
+        }
         return args
       },
     },
@@ -1660,7 +1666,9 @@ async function readOmpQuotas(route, cwd, timeoutMs = 15000) {
     if (limits.length === 0) continue
     quotas.push({
       provider: typeof report?.provider === 'string' ? report.provider : 'omp',
-      account: firstNumber(report?.metadata?.credentialId) ?? index + 1,
+      account: typeof report?.metadata?.accountId === 'string' && report.metadata.accountId.length > 0
+        ? report.metadata.accountId
+        : firstNumber(report?.metadata?.credentialId) ?? index + 1,
       plan: typeof report?.metadata?.planType === 'string' ? report.metadata.planType : undefined,
       limits,
     })
@@ -2910,6 +2918,22 @@ const FAILURE_HINTS = {
 /** Shared last line of a turn that produced no answer, so every route reads alike. */
 const RETRY_ADVICE = 'Send the message again; if it keeps happening, check the CLI sign-in and provider access on the Harness host.'
 
+/**
+ * omp prints a fatal startup failure as one `error: ...` line followed by a
+ * source-code frame dump. Keep the actionable line and drop the frames; other
+ * routes keep the compact one-line stderr report they already used.
+ */
+function stderrDetail(provider, stderr) {
+  const text = stripAnsi(String(stderr ?? ''))
+  if (provider === 'omp') {
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^\s*error:\s*(.+?)\s*$/i.exec(line)
+      if (match) return match[1]
+    }
+  }
+  return text.trim().replace(/\s+/g, ' ').slice(0, 500)
+}
+
 /** One CLI-backed adapter serving every configured route. */
 class CliAdapter {
   constructor(ctx, config, signIn, ledger) {
@@ -3084,7 +3108,7 @@ class CliAdapter {
         /* fall through to the plain explanation */
       }
     }
-    const reported = stderr.trim().replace(/\s+/g, ' ').slice(0, 500)
+    const reported = stderrDetail(provider, stderr)
     const detail = reported ? `The CLI reported: ${reported}` : ''
     return [
       `llm-cli: "${route.displayName}" produced no reply (exit ${exit?.code ?? 'null'}), so there is no answer to show.`,
@@ -3722,9 +3746,13 @@ class CliAdapter {
           })
         }
       }
-      // Codex's app-server, Grok's ACP and omp's stdin transport receive the
-      // prompt on stdin, so a transcript file would only add an unused write.
-      const promptFileUsed = !route.promptStdin && !(
+      // Codex's app-server, Grok's ACP and omp's text-only stdin transport
+      // receive the prompt on stdin, so a transcript file would only add an
+      // unused write. omp image turns carry the prompt on argv (or an @file
+      // when it is too long), because omp may ignore piped stdin once an argv
+      // message exists.
+      const promptStdin = route.promptStdin === true && images.length === 0
+      const promptFileUsed = !promptStdin && !(
         (provider === 'codex' && route.appServer) ||
         (provider === 'grok' && images.length && route.imageTransport === 'acp')
       )
@@ -3750,11 +3778,11 @@ class CliAdapter {
       }
       child = spawnCommand(route, args, {
         cwd, windowsHide: true, env: process.env,
-        stdio: [acpPrompt || codexInput || route.promptStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        stdio: [acpPrompt || codexInput || promptStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       })
       child.stdin?.on('error', () => {})
       // omp reads a piped prompt until EOF; closing stdin starts the turn.
-      if (route.promptStdin && !acpPrompt && !codexInput) child.stdin?.end(prompt)
+      if (promptStdin && !acpPrompt && !codexInput) child.stdin?.end(prompt)
     } catch (error) {
       removePromptDir()
       this.recordFailure(provider, options.model, turnStartedAt, error.message)
@@ -4008,7 +4036,7 @@ class CliAdapter {
       }
 
       if (cliError || (text.length > 0 && exit?.code !== 0)) {
-        const detail = cliError || stderr.trim().slice(0, 500) || 'the CLI did not complete'
+        const detail = cliError || stderrDetail(provider, stderr) || 'the CLI did not complete'
         const hint = FAILURE_HINTS[classifyFailure(detail)]
         const message = `llm-cli: "${route.displayName}" failed (exit ${exit?.code ?? 'null'}): ${detail}`
         this.recordFailure(provider, options.model, turnStartedAt, message, retryAt)
