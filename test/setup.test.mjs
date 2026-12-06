@@ -25,9 +25,9 @@ assertEqual(existsSync(join(refused.root,'ledger.json')),true,'a refused turn re
 
 const setup=m.webRoutes.find(r=>r.path==='/llm-cli/setup.json'),action=m.webRoutes.find(r=>r.path==='/llm-cli/setup')
 assert(setup&&action,'setup status and actions are registered')
-async function call(route,{address='127.0.0.1',method='GET',body='',token}={}){
+async function call(route,{address='127.0.0.1',method='GET',body='',token,dashboard}={}){
  const response={status:0,body:'',writeHead(code){this.status=code},end(value){this.body=String(value)}}
- await route.handler({url:route.path,method,body,headers:{'x-llm-cli-setup':token},socket:{remoteAddress:address}},response)
+ await route.handler({url:route.path,method,body,headers:{'x-llm-cli-setup':token,'x-llm-cli-token':dashboard},socket:{remoteAddress:address}},response)
  return response
 }
 const local=await call(setup),view=JSON.parse(local.body)
@@ -40,6 +40,19 @@ assertEqual((await call(action,{method:'POST',token:view.actionToken,body:JSON.s
 assertEqual((await call(action,{method:'POST',address:'192.0.2.2',token:view.actionToken,body:JSON.stringify({provider:'opencode',action:'install'})})).status,403,'a remote action is refused even with a token')
 assertEqual((await call(action,{token:view.actionToken})).status,405,'setup changes require POST')
 assertEqual((await call(action,{method:'POST',token:view.actionToken,body:JSON.stringify({provider:'__proto__',action:'install'})})).status,400,'prototype keys cannot select installer routes')
+
+// A remote owner holding the dashboard token may manage credentials, but
+// installing a binary still requires the host.
+const remoteMount=mount({dashboardToken:'r'.repeat(32),autoInstall:false,providers:{grok:false,codex:false,opencode:{bin:process.execPath,statusArgs:['-e','process.exit(1)']}}})
+const remoteSetup=remoteMount.webRoutes.find(r=>r.path==='/llm-cli/setup.json'),remoteAction=remoteMount.webRoutes.find(r=>r.path==='/llm-cli/setup')
+assertEqual((await call(remoteSetup,{address:'192.0.2.2'})).status,403,'a remote reader without the dashboard token cannot obtain the setup token')
+const remoteView=await call(remoteSetup,{address:'192.0.2.2',dashboard:'r'.repeat(32)})
+assertEqual(remoteView.status,200,'a remote owner with the dashboard token can read setup')
+const remoteBody=JSON.parse(remoteView.body)
+assertEqual(remoteBody.remote,true,'remote setup is labelled as remote')
+assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:remoteBody.actionToken,body:JSON.stringify({provider:'opencode',action:'status'})})).status,403,'the setup token alone is not enough remotely')
+assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:remoteBody.actionToken,dashboard:'r'.repeat(32),body:JSON.stringify({provider:'opencode',action:'status'})})).status,200,'a remote owner can check sign-in status')
+assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:remoteBody.actionToken,dashboard:'r'.repeat(32),body:JSON.stringify({provider:'opencode',action:'install'})})).status,403,'installation stays on the host')
 
 const broken=mount({providers:{grok:false,codex:false,opencode:{bin:'missing-test-cli',installCommand:{bin:process.execPath,args:['-e','process.exit(9)'],binPath:process.execPath}}}})
 let error

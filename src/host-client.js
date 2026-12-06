@@ -203,6 +203,19 @@ window.__ModuleLoader__.load({
         }
       }, [tick, days, props?.view])
 
+      // The first setup.json read can be refused before the dashboard token is
+      // unlocked. Retry once the usage view is ready, so a remote owner gets the
+      // same sign-in/out controls after entering the token.
+      React.useEffect(() => {
+        if (props?.view === 'summary' || setup || state.status !== 'ready') return undefined
+        let live = true
+        fetch('/llm-cli/setup.json', { headers: { accept: 'application/json' } })
+          .then(response => response.ok ? response.json() : null)
+          .then(value => { if (live && value) setSetup(value) })
+          .catch(() => {})
+        return () => { live = false }
+      }, [props?.view, setup, state.status])
+
       // Auto-refresh keeps the charts live while the panel is open.
       const needsDashboardAccess = state.code === 'dashboard-token-required' || state.code === 'dashboard-token-unconfigured'
       React.useEffect(() => {
@@ -276,7 +289,8 @@ window.__ModuleLoader__.load({
         h('style', null, dashboardStyles),
         h(UsageExplorer, { data, days, onDaysChange: setDays, refreshing: !!state.refreshing,
           onRefresh: () => { forceNext.current = true; setTick(value => value + 1) },
-          auto, onAutoChange: setAuto, providerStatus: setup?.providers ?? [] }),
+          auto, onAutoChange: setAuto, providerStatus: setup?.providers ?? [],
+          providerActions: auth, onProviderAction: providerAction, canManage: !!setup?.actionToken }),
         h('details', { className: 'du-management' },
         h('summary', null, 'Host management / setup, sign-in & updates'),
         // This harness's own ledger
@@ -310,13 +324,16 @@ window.__ModuleLoader__.load({
               return h('div', { key: route.id, style: S.card },
                 h('div', { style: S.k }, route.displayName),
                 h('p', null, installed?.installed ? (signedIn === null ? 'Sign-in unknown' : signedIn ? 'Signed in' : route.signInOptional ? 'Sign-in optional (free models need no sign-in)' : 'Not signed in') : 'CLI not installed'),
-                !installed?.installed ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'install') }, 'Install CLI') : null,
-                !signedIn && !current.pending ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'signin') }, installed?.installed ? (route.signInOptional ? 'Sign in for paid models' : 'Sign in') : 'Install and sign in') : null,
+                !installed?.installed && !setup.remote ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'install') }, 'Install CLI') : null,
+                !installed?.installed && setup.remote ? h('p', { style: S.note }, 'Install this CLI on the host.') : null,
+                !signedIn && !current.pending && (installed?.installed || !setup.remote) ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'signin') }, installed?.installed ? (route.signInOptional ? 'Sign in for paid models' : 'Sign in') : 'Install and sign in') : null,
+                signedIn && !current.pending ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName} on the host?`)) providerAction(route.id, 'signout') } }, 'Sign out') : null,
                 h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'status') }, 'Check sign-in'),
                 current.pending ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'cancel') }, 'Cancel sign-in') : null,
                 current.url ? h('p', null, h('a', { href: current.url, target: '_blank', rel: 'noreferrer', style: S.link }, 'Open sign-in page')) : null,
                 current.code ? h('p', null, 'Device code: ', h('strong', null, current.code)) : null,
                 current.pending ? h('p', { style: S.note }, 'Waiting for browser approval. Status checks run every 5 seconds.') : null,
+                current.output ? h('p', { style: S.note }, current.output) : null,
                 current.busy ? h('p', { style: S.note }, 'Working on the host…') : null,
                 current.error || installed?.error ? h('p', { style: S.note }, current.error || installed.error) : null,
               )

@@ -42,9 +42,12 @@ Harness, so if Harness runs in a VM, set up the CLIs there.
    the same panel under **Plugins → Grok + Codex + OpenCode + OMP + Hermes (CLI)**.
 
 By default, the first turn or sign-in request can install a missing default
-CLI. For explicit setup, open **Host management** from a browser on the Harness
-host. It can install a CLI, start device sign-in, check status, or cancel a
-pending sign-in. Existing CLI logins are reused. The plugin provides
+CLI. For explicit setup, use the sign-in and sign-out buttons beside each
+provider's status, or open **Host management**. A browser on the Harness host
+always can manage CLIs; a remote owner with the dashboard token can sign in,
+sign out, check status and cancel, while installing a binary still requires the
+host. It can install a CLI, start device sign-in, check status, cancel a
+pending sign-in, or sign out. Existing CLI logins are reused. The plugin provides
 `provider_signin` and `provider_signin_status` tools for authorized Harness
 calls, too.
 
@@ -249,9 +252,9 @@ returning `403` through nginx. Upgrade Harness as well, or configure
 | Symptom | Check |
 | --- | --- |
 | Routes are present, but the embedded panel is missing | Confirm the plugin is installed and listed as a bundle in a Web-enabled profile. Restart the profile. A direct file mount only exposes the standalone dashboard. |
-| A CLI is missing or signed out | Run the CLI under the Harness process account or check **Host management** on the host. Complete any device sign-in and verify the status there. On Windows, an explicit `bin` can point to the CLI's actual executable if its shim can't be resolved. |
+| A CLI is missing or signed out | Use the **Sign in** button beside the provider's status (or under **Host management**) on the Harness host, or run the CLI under the Harness process account. Complete any device sign-in and verify the status there. **Sign out** removes the credential the CLI stored. On Windows, an explicit `bin` can point to the CLI's actual executable if its shim can't be resolved. |
 | A model doesn't appear or is rejected | Check the exact ID and available models in the installed CLI. A profile's pinned `models` list overrides discovery. |
-| Remote usage or the version check returns `401` or `403` | Sign in as the Harness owner and confirm the plugin build supports remote version checks. Older hosts may need a dashboard token for usage reads. Remote setup and installation are expected to be refused. |
+| Remote usage or the version check returns `401` or `403` | Sign in as the Harness owner and confirm the plugin build supports remote version checks. Older hosts may need a dashboard token for usage reads. A remote owner with that token can also sign in or out; installing a CLI remains host-only. |
 | The dashboard behind nginx says it needs a `dashboardToken` | See [Behind nginx](#behind-nginx). Check both the Harness and plugin versions; an older Harness can require the token even when the owner is signed in. |
 | A chart is empty or a number looks different from the CLI | Compare the same source, model, and date range. Check the displayed scope and whether that CLI reports the metric. Refresh if you just ran a turn. |
 

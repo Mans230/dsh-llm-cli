@@ -36,6 +36,9 @@
 .du-readiness > div { display: grid; grid-template-columns: auto auto; column-gap: 8px; align-items: baseline; }
 .du-readiness strong { font-weight: 500; }.du-readiness span { color: var(--du-muted); }
 .du-readiness small { grid-column: 1 / -1; font-size: 11px; color: var(--du-warning); }
+.du-readiness .du-provider-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.du-readiness .du-provider-actions a { color: var(--du-blue); text-decoration: underline; }
+.du-readiness .du-provider-actions small { color: var(--du-muted); }
 .du-filterbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 14px 0; border-block: 1px solid var(--du-border); }
 .du-scope-tabs, .du-periods { display: flex; gap: 2px; flex-wrap: wrap; }
 .du-periods { background: var(--du-hover); padding: 3px; border-radius: 9px; }

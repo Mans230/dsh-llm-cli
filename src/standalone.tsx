@@ -14,8 +14,42 @@ function Standalone() {
   const [tick, setTick] = React.useState(0)
   const [refreshing, setRefreshing] = React.useState(false)
   const [error, setError] = React.useState('')
+  const [setup, setSetup] = React.useState(null)
+  const [auth, setAuth] = React.useState({})
   const force = React.useRef(false)
   const first = React.useRef(true)
+  React.useEffect(() => {
+    let live = true
+    fetch('/llm-cli/setup.json', { headers: { accept: 'application/json' } })
+      .then(response => response.ok ? response.json() : null)
+      .then(value => { if (live) setSetup(value) })
+      .catch(() => { if (live) setSetup(null) })
+    return () => { live = false }
+  }, [])
+  const providerAction = (provider, action) => {
+    if (!setup?.actionToken) return
+    setAuth(current => ({ ...current, [provider]: { ...current[provider], busy: true, error: '' } }))
+    fetch('/llm-cli/setup', {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json', 'x-llm-cli-setup': setup.actionToken },
+      body: JSON.stringify({ provider, action }),
+    }).then(async response => {
+      const value = await response.json()
+      if (!response.ok) throw new Error(value.error ?? `HTTP ${response.status}`)
+      return value
+    }).then(value => {
+      setAuth(current => ({ ...current, [provider]: { ...value, busy: false } }))
+      force.current = true
+      setTick(value => value + 1)
+    }).catch(error => setAuth(current => ({ ...current, [provider]: { ...current[provider], busy: false, error: error.message } })))
+  }
+  React.useEffect(() => {
+    if (!setup?.actionToken || !Object.values(auth).some(value => value.pending)) return
+    const timer = setInterval(() => {
+      for (const [provider, value] of Object.entries(auth)) if (value.pending && !value.busy) providerAction(provider, 'status')
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [auth, setup?.actionToken])
   React.useEffect(() => {
     if (first.current) { first.current = false; return }
     const abort = new AbortController()
@@ -33,7 +67,7 @@ function Standalone() {
     setDays(value)
     const url = new URL(location.href); url.searchParams.delete('hours'); url.searchParams.set('days', String(value || 'all')); history.replaceState(null, '', url)
   }
-  return <>{error && <p role="alert">{error}</p>}<UsageExplorer data={data} days={days} onDaysChange={changeDays} auto={auto} onAutoChange={setAuto} refreshing={refreshing} onRefresh={() => { force.current = true; setTick(value => value + 1) }}/></>
+  return <>{error && <p role="alert">{error}</p>}<UsageExplorer data={data} days={days} onDaysChange={changeDays} auto={auto} onAutoChange={setAuto} refreshing={refreshing} onRefresh={() => { force.current = true; setTick(value => value + 1) }} providerActions={auth} onProviderAction={providerAction} canManage={!!setup?.actionToken}/></>
 }
 const mount = document.getElementById('du-root')
 if (mount) {
