@@ -130,6 +130,17 @@ const lastProbe = (dir) => {
   return all[all.length - 1]
 }
 
+/** Probe files are written by the stub child; allow a bounded flush window. */
+async function waitForProbes(dir, count, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs
+  let all = probes(dir)
+  while (all.length < count && Date.now() < deadline) {
+    await delay(10)
+    all = probes(dir)
+  }
+  return all
+}
+
 function readMap(file) {
   return JSON.parse(readFileSync(file, 'utf8'))
 }
@@ -325,7 +336,7 @@ test('a resumed id that OMP changes is retried once as a new session', async () 
     message('user', 'MISMATCH-SECOND-MARKER'),
   ]))
   assertEqual(result.error, null, 'the mismatch is retried instead of failing the turn')
-  const all = probes(dir)
+  const all = await waitForProbes(dir, 3)
   assert(all.length >= 3, 'seed, mismatched resume and retry all reached the stub')
   const retried = all[all.length - 1]
   assert(!retried.argv.includes('--resume'), 'the retry does not pass --resume')
