@@ -37,6 +37,8 @@ export interface CliSessionRef {
   provider: string
   cliSessionId: string
   replayThroughSeq: number
+  /** Fingerprint of the transcript through `replayThroughSeq`; detects rewrites. */
+  replayDigest?: string
   updatedAt: number
 }
 

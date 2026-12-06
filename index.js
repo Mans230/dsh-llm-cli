@@ -34,10 +34,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
+import { acquireSessionLock } from './src/command-bridge/session-lock.js'
 import { createOmpSessions, defaultOmpSessionRoot } from './src/command-bridge/providers/omp-session.js'
 import { defaultSessionMapFile } from './src/command-bridge/session-map.js'
 
@@ -4391,7 +4392,30 @@ class CliAdapter {
     return this.config.providers[options.provider]?.cwd ?? this.config.cwd
   }
 
+  /**
+   * Serialize OMP turns per DSH session. The command writer uses the same
+   * `withSessionLock` primitive, so a turn and a slash command cannot append
+   * to one CLI transcript at the same time.
+   */
   async *stream(options) {
+    const sessionId = options?.provider === 'omp'
+      && typeof options.sessionId === 'string'
+      && options.sessionId.length > 0
+      ? options.sessionId
+      : undefined
+    if (!sessionId) {
+      yield* this.streamUnlocked(options)
+      return
+    }
+    const release = await acquireSessionLock(sessionId)
+    try {
+      yield* this.streamUnlocked(options)
+    } finally {
+      release()
+    }
+  }
+
+  async *streamUnlocked(options) {
     const provider = options.provider
     const route = this.config.providers[provider]
     if (!route) throw new Error(`llm-cli: unknown provider route "${provider}"`)
@@ -4555,7 +4579,7 @@ class CliAdapter {
         writeFileSync(promptFile, prompt, { mode: 0o600 })
       }
       options.signal?.throwIfAborted()
-      if (ompTurn?.sessionDir) mkdirSync(ompTurn.sessionDir, { recursive: true })
+      if (ompTurn?.sessionDir) mkdirSync(ompTurn.sessionDir, { recursive: true, mode: 0o700 })
       if (provider === 'grok' && images.length && route.imageTransport === 'acp') acpPrompt = [{ type: 'text', text: prompt }, ...imageContent]
       if (provider === 'codex' && route.appServer) codexInput = [{ type: 'text', text: prompt }, ...images.map(path => ({ type: 'localImage', path }))]
       const args = codexInput ? (route.appServerArgs ?? ['app-server', '--listen', 'stdio://']) : route.buildArgs(options.model, prompt, promptFile, {
@@ -4650,6 +4674,8 @@ class CliAdapter {
     let acpStopReason
     let cliStopReason
     let cliSessionId
+    let retryWithoutResume = false
+    let committed = false
     let finalTextFromMessage = ''
     let sawTerminalResult = false
     const parseLine = route.parseLine
@@ -4758,10 +4784,26 @@ class CliAdapter {
         }
         const parsed = codexInput ? codexParsed : parseLine ? parseLine(trimmed) : null
         if (parsed?.sessionId) {
+          const requested = ompTurn?.resumeId
+          if (requested && parsed.sessionId !== requested && !options._ompRetry) {
+            // OMP started a different session instead of appending to the one
+            // we asked for. Its new history is incomplete, so discard the
+            // mapping and retry once with a full replay and no --resume.
+            retryWithoutResume = true
+            if (ompTurn?.sessionId) {
+              try {
+                this.ompSessions.taint(ompTurn.sessionId)
+              } catch {
+                /* the retry still creates a fresh session */
+              }
+            }
+            killProcessTree(child)
+            break
+          }
           cliSessionId = parsed.sessionId
           if (ompTurn?.sessionId) {
             try {
-              this.ompSessions.recordSession(ompTurn.sessionId, parsed.sessionId, ompTurn.replayThroughSeq)
+              this.ompSessions.recordSession(ompTurn.sessionId, parsed.sessionId, ompTurn.replayThroughSeq, options.messages)
             } catch {
               /* session sharing is best effort; the turn itself still works */
             }
@@ -4817,6 +4859,14 @@ class CliAdapter {
       }
 
       const exit = await closed
+      if (retryWithoutResume) {
+        // The mismatch was detected before any text; run the turn again as a
+        // new session. The mapping was cleared above, so plan() will replay
+        // the full DSH transcript into a fresh CLI session.
+        finishCleanup()
+        yield* this.streamUnlocked({ ...options, _ompRetry: true })
+        return
+      }
       if (codexCompleted && !cliError) exit.code = 0
       if (codexInput && !codexCompleted && !cliError && !aborted && !timedOut) cliError = 'Codex app-server exited before completing the turn'
       if (acpCompleted && !cliError) exit.code = 0
@@ -4899,7 +4949,8 @@ class CliAdapter {
       // watermark; a later compaction resets it to -1 for a full replay.
       if (provider === 'omp' && ompTurn?.sessionId && cliSessionId) {
         try {
-          this.ompSessions.commit(ompTurn.sessionId, cliSessionId, options.messages?.length ?? 0)
+          this.ompSessions.commit(ompTurn.sessionId, cliSessionId, options.messages?.length ?? 0, options.messages)
+          committed = true
         } catch {
           /* session sharing is best effort; the answer is still valid */
         }
@@ -4954,6 +5005,16 @@ class CliAdapter {
       // reasons ride along verbatim so a filtered or refused turn is visible.
       yield { type: 'finish', reason: calls.length ? { kind: 'tool-calls' } : finishStopReason(cliStopReason ?? acpStopReason) }
     } finally {
+      // OMP appends the user message even when the turn fails. Drop the
+      // mapping so the retry replays into a new session instead of resuming
+      // partial history and writing the same user turn twice.
+      if (provider === 'omp' && ompTurn?.sessionId && cliSessionId && !committed) {
+        try {
+          this.ompSessions.taint(ompTurn.sessionId)
+        } catch {
+          /* the failed turn is already reported; cleanup is best effort */
+        }
+      }
       finishCleanup()
     }
   }

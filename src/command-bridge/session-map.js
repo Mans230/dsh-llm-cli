@@ -65,10 +65,12 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
   }
 
   const save = () => {
-    mkdirSync(dirname(target), { recursive: true })
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     const payload = { version: 1, sessions: [...refs.values()] }
     const temp = `${target}.tmp`
-    writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`)
+    // The map names CLI sessions that carry conversation content; keep it
+    // private to the host user. The rename preserves the temp file's mode.
+    writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
     renameSync(temp, target)
   }
 
@@ -98,6 +100,11 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
         }
       }
       if (changed) save()
+    },
+
+    /** Remove one provider mapping without touching the session's other routes. */
+    remove(dshSessionId, provider) {
+      if (refs.delete(keyOf(dshSessionId, provider))) save()
     },
 
     resetWatermark(dshSessionId, provider) {
