@@ -165,12 +165,13 @@ if (process.platform === 'win32') {
   assertEqual(assignedResolved.bin, process.execPath, 'an assigned script runs under node')
 
   // A launcher that names only an interpreter keeps its inline code in the
-  // shim, so the shim itself must run through cmd.exe.
+  // shim. Rather than letting cmd.exe re-parse argv, the shim's own command
+  // line is launched directly so `&` in a prompt cannot become a command.
   const interpreterShim = join(shimDir, 'interpreter.cmd')
   writeFileSync(interpreterShim, `@echo off\r\n"${process.execPath}" -e "console.log('INTERPRETER-OK')" %*\r\n`)
   const interpreterResolved = resolveWindowsShim(interpreterShim)
-  assert(/cmd\.exe$/i.test(interpreterResolved.bin), 'an interpreter-only shim runs through cmd.exe')
-  assert(interpreterResolved.prefix.includes('/c'), 'cmd.exe receives the shim as its command')
+  assertEqual(interpreterResolved.bin, process.execPath, 'an interpreter-only shim launches the interpreter directly')
+  assertEqual(interpreterResolved.prefix, ['-e', "console.log('INTERPRETER-OK')"], 'the inline launcher code is kept')
   const interpreterLaunch = spawnSync(interpreterResolved.bin, [...interpreterResolved.prefix, 'arg'], { encoding: 'utf8' })
   assertEqual(interpreterLaunch.status, 0, 'the interpreter-only shim launches')
   assertMatch(interpreterLaunch.stdout, /INTERPRETER-OK/, 'the inline launcher code runs')

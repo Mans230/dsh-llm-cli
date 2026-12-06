@@ -69,6 +69,12 @@ const UPDATE_TTL_MS = 10 * 60 * 1000
 const MAX_DIAGNOSTIC_BYTES = 64 * 1024
 /** A captured catalog/report larger than this is a broken probe, not a payload. */
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+/** The turn buffer keeps a head and a tail; beyond this it is only diagnostics. */
+const MAX_TURN_STDOUT_BYTES = 1024 * 1024
+/** A recovered plain-text answer is capped at this size. */
+const MAX_PLAIN_ANSWER_BYTES = 256 * 1024
+/** After a child exits, stop waiting for pipes a grandchild may still hold. */
+const CLOSE_GRACE_MS = 250
 /** How long an install command may run before it is killed. */
 const UPDATE_TIMEOUT_MS = 3 * 60 * 1000
 /** How often an auto-updating install looks for a new version. */
@@ -2248,24 +2254,59 @@ function isJsonLine(line) {
   }
 }
 
+/** Keep a bounded head and tail, so a flood cannot grow memory or lose its end. */
+function appendStreamWindow(text, chunk, limit) {
+  const next = text + chunk
+  if (next.length <= limit) return next
+  const half = Math.floor(limit / 2)
+  return next.slice(0, half) + next.slice(-half)
+}
+
+/**
+ * The turn loop captures stdout only for the plain-text fallback. Once a JSON
+ * event has been parsed that fallback cannot be used, so further lines are
+ * dropped; before that, a first+tail window bounds a noisy CLI.
+ */
+function createTurnStdoutWindow(limit = MAX_TURN_STDOUT_BYTES) {
+  let text = ''
+  let stopped = false
+  return {
+    push(line) {
+      if (stopped) return
+      if (isJsonLine(line)) {
+        stopped = true
+        return
+      }
+      text = appendStreamWindow(text, `${line}\n`, limit)
+    },
+    get value() {
+      return text
+    },
+  }
+}
+
 /**
  * A CLI release that ignores the JSON flag still prints its answer as plain
  * text. Recover it only when stdout carried no JSON at all, so a malformed or
  * unexpected event is never passed off as the reply, and fall back to stderr
- * only when stdout was empty.
+ * only when stdout was empty. A clean exit is required: a killed or failed CLI
+ * must not turn its diagnostics into an answer, and the recovered text is
+ * capped so a junk flood cannot become the reply.
  */
-function plainTextAnswer(stdout, stderr) {
+function plainTextAnswer(stdout, stderr, exitCode) {
+  if (exitCode !== 0) return ''
   const clean = (source) =>
     String(source ?? '')
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !/reading additional input from stdin/i.test(line))
 
+  const cap = (text) => (text.length > MAX_PLAIN_ANSWER_BYTES ? text.slice(0, MAX_PLAIN_ANSWER_BYTES) : text)
   const outLines = clean(stdout)
   if (outLines.some(isJsonLine)) return ''
   const answer = outLines.join('\n').trim()
-  if (answer.length > 0) return answer
-  return clean(stderr).filter((line) => !isJsonLine(line)).join('\n').trim()
+  if (answer.length > 0) return cap(answer)
+  return cap(clean(stderr).filter((line) => !isJsonLine(line)).join('\n').trim())
 }
 
 /** Parse `opencode models` output: one `provider/model` id per line. */
@@ -2653,7 +2694,7 @@ async function readLiveCodexLimits(route, cwd) {
       settled = true
       clearTimeout(timer)
       reader.close()
-      child.kill()
+      killProcessTree(child)
       error ? reject(error) : resolve(result)
     }
     const timer = setTimeout(() => finish(new Error('Codex live quota request timed out')), 8000)
@@ -2704,6 +2745,99 @@ function firstNumber(...values) {
 }
 
 /**
+ * Kill the whole process tree. On Windows, killing the direct child leaves a
+ * grandchild that may still hold the stdout/stderr pipes, so `close` never
+ * fires; `taskkill /T` takes the descendants with it.
+ */
+function killProcessTree(child) {
+  if (!child || child.exitCode !== null) return
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      // Do not kill the parent before taskkill has enumerated the tree: that
+      // race leaves the grandchild behind. Fall back only if taskkill fails.
+      killer.on('error', () => {
+        try {
+          child.kill()
+        } catch {
+          /* already gone */
+        }
+      })
+      killer.on('exit', (code) => {
+        if (code !== 0 && child.exitCode === null) {
+          try {
+            child.kill()
+          } catch {
+            /* already gone */
+          }
+        }
+      })
+      const fallback = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill()
+          } catch {
+            /* already gone */
+          }
+        }
+      }, 1000)
+      fallback.unref?.()
+      killer.unref?.()
+      return
+    } catch {
+      /* fall through to the direct kill */
+    }
+  }
+  try {
+    child.kill()
+  } catch {
+    /* already gone */
+  }
+}
+
+/**
+ * Resolve on `close`, but never wait forever: once the process itself has
+ * exited, a grandchild holding a pipe must not keep the turn open.
+ */
+function waitForClose(child, graceMs = CLOSE_GRACE_MS) {
+  return new Promise((resolve) => {
+    let settled = false
+    let grace
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(grace)
+      resolve(value)
+    }
+    child.on('close', (code, signal) => finish({ code, signal }))
+    child.on('error', (error) => finish({ code: null, signal: null, error }))
+    child.on('exit', (code, signal) => {
+      grace = setTimeout(() => finish({ code, signal }), graceMs)
+      grace.unref?.()
+    })
+  })
+}
+
+/** The shim path behind a cmd.exe launch, or null for an ordinary spawn. */
+function cmdShimTarget(bin, prefix) {
+  if (process.platform !== 'win32' || !/(?:^|[\\/])cmd\.exe$/i.test(String(bin ?? ''))) return null
+  if (prefix.length !== 4) return null
+  if (!/^\/d$/i.test(prefix[0]) || !/^\/s$/i.test(prefix[1]) || !/^\/c$/i.test(prefix[2])) return null
+  return prefix[3]
+}
+
+/**
+ * Quote one argument for cmd.exe. Every argument gets its own quotes, so
+ * `& | < > ( ) ^` stay literal; embedded quotes are doubled. A unique
+ * environment placeholder preserves literal `%` because cmd expands `%VAR%`
+ * even inside quotes.
+ */
+function quoteCmdArg(arg, percentVar) {
+  const protectedArg = percentVar ? arg.replace(/%/g, `%${percentVar}%`) : arg
+  return `"${protectedArg.replace(/"/g, '""')}"`
+}
+
+/**
  * A route carries the executable and any arguments that must come before the
  * real ones. A Windows shim resolved to a node script needs `node <script>`
  * ahead of the CLI arguments.
@@ -2716,6 +2850,19 @@ function spawnCommand(route, args, options) {
   const prefix = typeof route === 'string' ? [] : route?.binArgs ?? []
   if (!Array.isArray(prefix) || prefix.some((arg) => typeof arg !== 'string')) {
     throw new TypeError('llm-cli: the CLI prefix must be an array of strings')
+  }
+  const shim = cmdShimTarget(bin, prefix)
+  if (shim) {
+    // cmd.exe /s /c strips the first and last quote, so the command itself is
+    // wrapped once more and every argument is quoted for cmd.
+    const percentVar = `DSH_LLM_PCT_${randomUUID().replace(/-/g, '')}`
+    const tail = args.map((arg) => quoteCmdArg(arg, percentVar)).join(' ')
+    const command = `""${shim}"${tail ? ` ${tail}` : ''}"`
+    return spawn(bin, ['/d', '/s', '/c', command], {
+      ...options,
+      env: { ...(options.env ?? process.env), [percentVar]: '%' },
+      windowsVerbatimArguments: true,
+    })
   }
   return spawn(bin, [...prefix, ...args], options)
 }
@@ -2738,24 +2885,24 @@ function runCapture(route, args, { cwd, timeoutMs, env = process.env, signal }) 
     }
     let stdout = ''
     let stderr = ''
-    const timer = timeoutMs ? setTimeout(() => child.kill(), timeoutMs) : undefined
+    const timer = timeoutMs ? setTimeout(() => killProcessTree(child), timeoutMs) : undefined
+    const onAbort = () => killProcessTree(child)
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', (chunk) => {
       if (stdout.length >= MAX_CAPTURE_BYTES) return
       stdout += chunk.slice(0, MAX_CAPTURE_BYTES - stdout.length)
-      if (stdout.length >= MAX_CAPTURE_BYTES) child.kill()
+      if (stdout.length >= MAX_CAPTURE_BYTES) killProcessTree(child)
     })
     child.stderr?.on('data', (chunk) => {
       stderr = (stderr + chunk).slice(-MAX_DIAGNOSTIC_BYTES)
     })
-    child.on('error', (error) => {
-      if (timer) clearTimeout(timer)
-      reject(error)
-    })
-    child.on('close', (code) => {
-      if (timer) clearTimeout(timer)
-      resolve({ code, stdout, stderr })
+    waitForClose(child).then((result) => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      if (result.error) reject(result.error)
+      else resolve({ code: result.code, stdout, stderr })
     })
   })
 }
@@ -2819,6 +2966,106 @@ function findOnPath(name) {
   return null
 }
 
+/** Split one batch invocation line into words, or null on shell operators. */
+function tokenizeBatchLine(line) {
+  const tokens = []
+  let current = ''
+  let started = false
+  let quoted = false
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]
+    if (quoted) {
+      if (char === '"') quoted = false
+      else current += char
+    } else if (char === '"') {
+      quoted = true
+      started = true
+    } else if (char === '^') {
+      current += line[index + 1] ?? ''
+      index += 1
+      started = true
+    } else if (/\s/.test(char)) {
+      if (started) {
+        tokens.push(current)
+        current = ''
+        started = false
+      }
+    } else if ('&|<>'.includes(char)) {
+      return null
+    } else {
+      current += char
+      started = true
+    }
+  }
+  if (quoted) return null
+  if (started) tokens.push(current)
+  return tokens
+}
+
+/** Expand `%~dp0` and `%VAR%` in a shim line without a shell. */
+function expandShimToken(token, shimDir, vars) {
+  const dirWithSep = shimDir.endsWith('\\') ? shimDir : `${shimDir}\\`
+  let value = token
+    .replace(/%~dp0[\\/]?/gi, dirWithSep)
+    .replace(/%dp0%[\\/]?/gi, dirWithSep)
+  const lookup = (name) => {
+    const key = name.trim().toUpperCase()
+    if (key === 'CD') return shimDir
+    return vars.get(key) ?? process.env[name.trim()] ?? process.env[key]
+  }
+  for (let pass = 0; pass < 5; pass += 1) {
+    const next = value.replace(/%([^%]+)%/g, (whole, name) => lookup(name) ?? whole)
+    if (next === value) break
+    value = next
+  }
+  return value
+}
+
+/**
+ * Parse an interpreter-only shim into a direct launch of that interpreter.
+ * Handing the shim to cmd.exe lets cmd re-parse argv, so `&`, `|`, `<`, `>`
+ * or `%` in a prompt can change the command or expand. The shim itself names
+ * the interpreter and its literal options, so those can be launched directly
+ * with Node's safe argument quoting; only an unparseable shim falls back to
+ * cmd.exe.
+ */
+function interpreterShimLaunch(bin, text, target) {
+  const shimDir = dirname(bin)
+  const lines = text.split(/\r?\n/)
+  const vars = new Map()
+  for (const raw of lines) {
+    const assignment = /^\s*@?\s*set\s+"?([^="]+)=(.*?)"?\s*$/i.exec(raw)
+    if (!assignment) continue
+    vars.set(assignment[1].trim().toUpperCase(), expandShimToken(assignment[2], shimDir, vars))
+  }
+  let command
+  for (const raw of lines) {
+    let line = raw.trim().replace(/^@/, '').trim()
+    if (!line || line.startsWith('::') || /^(?:rem|set|if|for|goto|echo|exit|endlocal|pause)\b/i.test(line)) continue
+    if (line.startsWith(':')) continue
+    line = line.replace(/^call\s+/i, '').replace(/^&\s*/, '')
+    line = line.replace(/\s+\d?>&\d+\s*$/, '').replace(/\s+\d?>\s*(?:nul|con)\s*$/i, '')
+    if (line) command = line
+  }
+  if (!command) return null
+  const tokens = tokenizeBatchLine(command)
+  if (!tokens || tokens.length === 0) return null
+  const expanded = tokens.map((token) => (token === '%*' ? token : expandShimToken(token, shimDir, vars)))
+  // A leftover %VAR% means the shim relied on a shell expansion this parse
+  // cannot reproduce; letting cmd.exe run it is safer than guessing.
+  if (expanded.some((token) => token !== '%*' && /%[^%]+%/.test(token))) return null
+  const argsAt = expanded.indexOf('%*')
+  if (argsAt !== -1 && argsAt !== expanded.length - 1) return null
+  const words = argsAt === -1 ? expanded : expanded.slice(0, argsAt)
+  const interpreter = words[0]
+  if (!interpreter) return null
+  const expected = (target.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/i, '')
+  const actual = (interpreter.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/i, '')
+  if (actual !== expected) return null
+  if ((interpreter.includes('\\') || interpreter.includes('/')) && !existsSync(interpreter)) return null
+  return { bin: interpreter, prefix: words.slice(1) }
+}
+
 /**
  * Node cannot spawn a `.cmd` or `.bat` without a shell, and a shell would put
  * the prompt on a command line where `&` and `|` mean something. The shim is a
@@ -2847,6 +3094,12 @@ function resolveWindowsShim(bin) {
     const quoted = match[1]
     const isAssignment = quoted.includes('=')
     const value = (isAssignment ? quoted.slice(quoted.indexOf('=') + 1) : quoted).trim()
+    // A shim may name the interpreter without a path (`"node.exe" -e ...`);
+    // PATH lookup finds it, exactly as the batch file would.
+    if (!/[\\/]/.test(value) && /^(?:node|python|python3|py)(?:\.exe)?$/i.test(value)) {
+      ;(isAssignment ? assigned : direct).push(findOnPath(value.replace(/\.exe$/i, '')) ?? value)
+      continue
+    }
     if (!/\.(exe|js|mjs|cjs)$/i.test(value)) continue
     const relative = value.replace(/%~dp0\\?/gi, '').replace(/%dp0%\\?/gi, '').replace(/%[^%]*%/g, '')
     if (!relative || relative.includes('%')) continue
@@ -2869,15 +3122,21 @@ function resolveWindowsShim(bin) {
   const target =
     pick(direct, /\.(js|mjs|cjs)$/i) ??
     pick(direct, /\.exe$/i) ??
+    pick(direct, /^(?:node|python|python3|py)(?:\.exe)?$/i) ??
     pick(assigned, /\.(js|mjs|cjs)$/i) ??
-    pick(assigned, /\.exe$/i)
+    pick(assigned, /\.exe$/i) ??
+    pick(assigned, /^(?:node|python|python3|py)(?:\.exe)?$/i)
   if (!target) return null
   // A batch shim can name only an interpreter and pass its script through its
   // own command line (`python -c`, `python -m`, `node -e`). Launching the bare
-  // interpreter would drop that code, so run the shim itself through cmd.exe.
-  const interpreter = /^(?:node|python|python3|py)\.exe$/i.test(target.split(/[\\/]/).pop() ?? '')
+  // interpreter would drop that code, so reproduce the shim's own command line;
+  // only a shim this parse cannot follow falls back to cmd.exe.
+  const interpreter = /^(?:node|python|python3|py)(?:\.exe)?$/i.test(target.split(/[\\/]/).pop() ?? '')
   if (interpreter) {
-    return { bin: process.env.ComSpec ?? 'cmd.exe', prefix: ['/d', '/s', '/c', bin] }
+    return interpreterShimLaunch(bin, text, target) ?? {
+      bin: process.env.ComSpec ?? 'cmd.exe',
+      prefix: ['/d', '/s', '/c', bin],
+    }
   }
   return /\.exe$/i.test(target) ? { bin: target, prefix: [] } : { bin: process.execPath, prefix: [target] }
 }
@@ -2900,6 +3159,9 @@ function resolveBin(candidates) {
 }
 
 function classifyFailure(message) {
+  // A rejected flag is a configuration mistake; repeating the same request
+  // cannot fix it, so it must not read as a transient provider failure.
+  if (/unrecognized (?:option|argument)|unknown (?:option|flag|argument)|invalid (?:value|option|argument|flag)|unexpected argument/i.test(message)) return 'configuration'
   if (/free usage limit|weekly limit|insufficient.quota|quota exhausted/i.test(message)) return 'quota'
   if (/not signed in|unauthenticated|unauthorized|HTTP 401/i.test(message)) return 'sign-in'
   if (/subscription|billing|payment|insufficient (credit|balance)|HTTP 402|HTTP 403/i.test(message)) return 'account-access'
@@ -2914,6 +3176,7 @@ const FAILURE_HINTS = {
   'account-access': 'Check model access and the provider plan for this account.',
   'rate-limit': 'Wait before trying again, or choose another model.',
   upstream: 'Check the provider or gateway connection before retrying.',
+  configuration: 'Fix the route arguments or configured binary for this provider; sending the same request again will not help.',
 }
 /** Shared last line of a turn that produced no answer, so every route reads alike. */
 const RETRY_ADVICE = 'Send the message again; if it keeps happening, check the CLI sign-in and provider access on the Harness host.'
@@ -3110,10 +3373,13 @@ class CliAdapter {
     }
     const reported = stderrDetail(provider, stderr)
     const detail = reported ? `The CLI reported: ${reported}` : ''
+    const hint = classifyFailure(reported) === 'configuration'
+      ? `Fix providers.${provider} arguments or its configured binary; sending the same request again will not help.`
+      : RETRY_ADVICE
     return [
       `llm-cli: "${route.displayName}" produced no reply (exit ${exit?.code ?? 'null'}), so there is no answer to show.`,
       detail,
-      RETRY_ADVICE,
+      hint,
     ].filter(Boolean).join(' ')
   }
 
@@ -3798,7 +4064,7 @@ class CliAdapter {
     let aborted = false
     const onAbort = () => {
       aborted = true
-      child.kill()
+      killProcessTree(child)
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
     // An abort that lands between the pre-spawn check and this listener is not
@@ -3809,21 +4075,21 @@ class CliAdapter {
       ? route.timeoutMs
       : this.config.timeoutMs
     let timedOut = false
-    const timer = timeoutMs ? setTimeout(() => { timedOut = true; child.kill() }, timeoutMs) : undefined
+    const timer = timeoutMs ? setTimeout(() => { timedOut = true; killProcessTree(child) }, timeoutMs) : undefined
     const firstResponseTimeoutMs = route.firstResponseTimeoutMs ?? 45000
     let firstResponseTimedOut = false
     // Every route can stall silently before its first parsed event, not only
     // Codex's app-server, so arm the no-response guard for all of them.
     let firstResponseTimer = Number.isFinite(firstResponseTimeoutMs)
       && firstResponseTimeoutMs > 0 && firstResponseTimeoutMs < timeoutMs
-      ? setTimeout(() => { firstResponseTimedOut = true; child.kill() }, firstResponseTimeoutMs)
+      ? setTimeout(() => { firstResponseTimedOut = true; killProcessTree(child) }, firstResponseTimeoutMs)
       : undefined
 
     const finishCleanup = () => {
       clearTimeout(timer)
       clearTimeout(firstResponseTimer)
       options.signal?.removeEventListener('abort', onAbort)
-      if (child.exitCode === null) child.kill()
+      if (child.exitCode === null) killProcessTree(child)
       removePromptDir()
     }
 
@@ -3841,7 +4107,7 @@ class CliAdapter {
     let cliError = ''
     const cliWarnings = []
     let retryAt
-    let stdout = ''
+    const stdoutWindow = createTurnStdoutWindow()
     let codexCompleted = false
     let codexTurnStarted = false
     let codexThreadId
@@ -3855,31 +4121,37 @@ class CliAdapter {
     const parseLine = route.parseLine
 
     try {
-      const closed = new Promise((resolve) => {
-        child.on('close', (code, signal) => resolve({ code, signal }))
-        child.on('error', (error) => resolve({ code: null, signal: null, error }))
-      })
+      const closed = waitForClose(child)
 
       const reader = createInterface({ input: child.stdout, crlfDelay: Infinity })
+      // If the process has exited but a grandchild still holds the pipe, end
+      // the reader after the close grace instead of waiting for EOF forever.
+      closed.then(() => {
+        try {
+          reader.close()
+        } catch {
+          /* already closed */
+        }
+      })
       const send = (packet) => child.stdin?.write(JSON.stringify(packet) + '\n')
       if (codexInput) send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'dsh_llm_cli', version: currentVersion() } } })
       if (acpPrompt) send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-llm-cli', version: currentVersion() } } })
       for await (const line of reader) {
         const trimmed = line.trim()
         if (trimmed.length === 0) continue
-        stdout += `${line}\n`
+        stdoutWindow.push(line)
         let codexParsed
         let codexWorkStarted = false
         if (codexInput) {
           let packet
           try { packet = JSON.parse(trimmed) } catch { continue }
-          if (packet?.error) { cliError = packet.error.message ?? 'Codex app-server request failed'; child.kill() }
+          if (packet?.error) { cliError = packet.error.message ?? 'Codex app-server request failed'; killProcessTree(child) }
           else if (packet?.id === 1) {
             send({ method: 'initialized' })
             send({ id: 2, method: 'thread/start', params: { model: options.model, cwd, sandbox: route.sandbox ?? 'read-only', approvalPolicy: 'never', ephemeral: true } })
           } else if (packet?.id === 2) {
             codexThreadId = packet.result?.thread?.id
-            if (!codexThreadId) { cliError = 'Codex returned no thread id'; child.kill() }
+            if (!codexThreadId) { cliError = 'Codex returned no thread id'; killProcessTree(child) }
             else send({ id: 3, method: 'turn/start', params: { threadId: codexThreadId, input: codexInput, ...selection } })
           } else if (packet?.id === 3) {
             codexTurnId = packet.result?.turn?.id
@@ -3890,12 +4162,12 @@ class CliAdapter {
           } else if (packet?.method === 'error' && packet.params?.willRetry === false
             && packet.params.threadId === codexThreadId && codexTurnStarted && packet.params.turnId === codexTurnId) {
             cliError = packet.params.error?.message ?? 'Codex reported a terminal turn error'
-            child.kill()
+            killProcessTree(child)
           } else if (packet?.method === 'turn/completed') {
             const turn = packet.params?.turn
             if (turn?.status === 'completed' && codexTurnStarted && turn.id === codexTurnId) codexCompleted = true
             else cliError = turn?.error?.message ?? 'Codex turn did not complete successfully'
-            child.kill()
+            killProcessTree(child)
           } else if (packet?.method && packet.id !== undefined) {
             send({ id: packet.id, error: { code: -32601, message: 'Client request not supported; approvals are disabled' } })
           }
@@ -3933,16 +4205,16 @@ class CliAdapter {
         if (acpPrompt) {
           let packet
           try { packet = JSON.parse(trimmed) } catch { /* parser below handles non-JSON */ }
-          if (packet?.error) { cliError = packet.error.message ?? 'Grok ACP request failed'; child.kill() }
+          if (packet?.error) { cliError = packet.error.message ?? 'Grok ACP request failed'; killProcessTree(child) }
           else if (packet?.id === 1 && packet.result) send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd, mcpServers: [] } })
           else if (packet?.id === 2 && packet.result) {
-            if (!packet.result.sessionId) { cliError = 'Grok ACP returned no session id'; child.kill() }
+            if (!packet.result.sessionId) { cliError = 'Grok ACP returned no session id'; killProcessTree(child) }
             else send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: packet.result.sessionId, prompt: acpPrompt } })
           } else if (packet?.id === 3 && packet.result) {
             acpStopReason = packet.result.stopReason
             if (acpStopReason === 'cancelled') cliError = 'Grok ACP turn was cancelled'
             else acpCompleted = true
-            child.kill()
+            killProcessTree(child)
           }
           else if (packet?.method && packet.id !== undefined) {
             send(packet.method === 'session/request_permission'
@@ -4037,7 +4309,10 @@ class CliAdapter {
 
       if (cliError || (text.length > 0 && exit?.code !== 0)) {
         const detail = cliError || stderrDetail(provider, stderr) || 'the CLI did not complete'
-        const hint = FAILURE_HINTS[classifyFailure(detail)]
+        const failure = classifyFailure(detail)
+        const hint = failure === 'configuration'
+          ? `Fix providers.${provider} arguments or its configured binary; sending the same request again will not help.`
+          : FAILURE_HINTS[failure]
         const message = `llm-cli: "${route.displayName}" failed (exit ${exit?.code ?? 'null'}): ${detail}`
         this.recordFailure(provider, options.model, turnStartedAt, message, retryAt)
         throw new Error([message, retryAt ? `Retry after ${new Date(retryAt).toISOString()}.` : hint].filter(Boolean).join(' '))
@@ -4058,7 +4333,7 @@ class CliAdapter {
         if (textIndex >= 0) yield { type: 'text-delta', index: textIndex, text: suffix }
       }
       if (text.length === 0 && exit?.code === 0 && route.plainTextFallback !== false) {
-        const answer = plainTextAnswer(stdout, stderr)
+        const answer = plainTextAnswer(stdoutWindow.value, stderr, exit?.code)
         if (answer.length > 0) text = answer
       }
 
@@ -4679,7 +4954,7 @@ class SignInManager {
     entry.cancelled = true
     this.pending.delete(provider)
     clearTimeout(entry.timer)
-    if (entry.child.exitCode === null) entry.child.kill()
+    if (entry.child.exitCode === null) killProcessTree(entry.child)
     return true
   }
 
@@ -4694,7 +4969,7 @@ class SignInManager {
     if (result === undefined) return { pending: true, url: entry.url, code: entry.code }
     this.pending.delete(provider)
     clearTimeout(entry.timer)
-    if (entry.child.exitCode === null) entry.child.kill()
+    if (entry.child.exitCode === null) killProcessTree(entry.child)
     const status = await this.status(provider)
     return { pending: false, signedIn: status.signedIn, output: result.text.trim().slice(0, 600), code: result.code }
   }
@@ -5100,7 +5375,7 @@ function runUpdateCommand(command) {
     let child
     try {
       const launch = resolveWindowsShim(findOnPath(command.bin) ?? command.bin) ?? { bin: command.bin, prefix: [] }
-      child = spawn(launch.bin, [...launch.prefix, ...command.args], {
+      child = spawnCommand({ bin: launch.bin, binArgs: launch.prefix }, command.args, {
         cwd: command.cwd,
         windowsHide: true,
         env: process.env,
@@ -5118,8 +5393,11 @@ function runUpdateCommand(command) {
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', collect)
     child.stderr?.on('data', collect)
-    const timer = setTimeout(() => child.kill(), UPDATE_TIMEOUT_MS)
+    const timer = setTimeout(() => killProcessTree(child), UPDATE_TIMEOUT_MS)
+    let settled = false
     const finish = (code, error) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       resolve({
         ok: code === 0 && !error,
@@ -5127,8 +5405,7 @@ function runUpdateCommand(command) {
         output: `${error ? `${error.message}\n` : ''}${output}`.trim().slice(-4000),
       })
     }
-    child.on('close', (code) => finish(code))
-    child.on('error', (error) => finish(null, error))
+    waitForClose(child).then((result) => finish(result.code, result.error))
   })
 }
 
@@ -6600,6 +6877,7 @@ export {
   buildTools,
   compareVersions,
   computePlans,
+  createTurnStdoutWindow,
   currentVersion,
   describeRoutes,
   detectInstall,
