@@ -8,7 +8,7 @@ and adds a dashboard for token usage, reported costs, and available quotas.
 [![Node.js 20.11+](https://img.shields.io/badge/Node.js-20.11%2B-brightgreen)](package.json)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Quick start](#quick-start) · [Model routes](#model-routes) · [Usage dashboard](#usage-dashboard) · [Configuration](#configuration) · [Access and updates](#access-and-updates) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Quick start](#quick-start) · [Model routes](#model-routes) · [Provider links and sign-out](#provider-links-and-sign-out) · [Usage dashboard](#usage-dashboard) · [Configuration](#configuration) · [Access and updates](#access-and-updates) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## Quick start
 
@@ -135,6 +135,31 @@ Set `subagents: false` to register neither the providers nor the tool. The
 optional `providers.<id>.subagentModel` key chooses the model a delegated child
 uses; otherwise the route's `defaultModel`, its first discovered model, or its
 live `listModels` result is used.
+
+## Provider links and sign-out
+
+Each CLI signs in and out with its own command; the plugin starts that command
+and reports the result. On top of the native login, a CLI's account surface
+lists provider links:
+
+- **Codex plan** and **Claude plan** are offered by default where the CLI
+  supports them. A CLI only shows links it can actually perform, so Codex and
+  Grok stay limited to their own native account.
+- **Hermes** adds **Nous Portal**; **OpenCode** adds **OpenCode Go / Go Plus**
+  as one account link (the plan is an account-side property).
+- **OpenCode**, **OMP**, and **Hermes** work with no provider link, using free
+  or configured models. Their status reads "No provider linked — free/configured
+  models", never "Signed out".
+- Live quota is shown per linked provider. A failed or unavailable quota read
+  leaves the link in place with a note instead of hiding it.
+
+**Sign out** removes only the credential for the link you choose. It never
+touches another link's credential, and it does not delete local sessions or
+configuration.
+
+> Provider links arrive in the stacked feature PRs that follow this
+> documentation base. Until those land, the dashboard keeps the single native
+> sign-in and sign-out action per CLI.
 
 ## Usage dashboard
 
