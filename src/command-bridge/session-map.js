@@ -86,12 +86,18 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
       if (!ref || typeof ref.dshSessionId !== 'string' || typeof ref.provider !== 'string') {
         throw new TypeError('session ref needs dshSessionId and provider')
       }
+      // Provider adapters each own a `createSessionMap` instance over the same
+      // file. Re-read it before mutating so this instance's stale snapshot
+      // cannot erase refs another provider wrote since it last loaded. Saving
+      // immediately after keeps the on-disk map the shared source of truth.
+      load()
       refs.set(keyOf(ref.dshSessionId, ref.provider), { ...ref, updatedAt: clock() })
       trim()
       save()
     },
 
     removeForSession(dshSessionId) {
+      load() // pick up refs other provider instances wrote before removing
       let changed = false
       for (const [key, ref] of refs) {
         if (ref.dshSessionId === dshSessionId) {
@@ -104,10 +110,12 @@ export function createSessionMap({ file = defaultSessionMapFile(), now = Date.no
 
     /** Remove one provider mapping without touching the session's other routes. */
     remove(dshSessionId, provider) {
+      load() // do not rewrite the shared file from a stale snapshot
       if (refs.delete(keyOf(dshSessionId, provider))) save()
     },
 
     resetWatermark(dshSessionId, provider) {
+      load() // the watermark lives in the shared file; read its current value
       const ref = refs.get(keyOf(dshSessionId, provider))
       if (!ref) return
       ref.replayThroughSeq = -1

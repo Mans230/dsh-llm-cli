@@ -145,6 +145,75 @@ try {
     assertEqual(reopened.get('dsh-1', 'omp'), undefined, 'removal persists')
     assertEqual(reopened.get('dsh-2', 'omp').cliSessionId, 'cli-other', 'unrelated mapping persists')
   }
+
+  // Three provider adapters each own an instance over the same file. All three
+  // were created before any write, so a blind whole-file save would erase the
+  // earlier providers; every set must merge into the current file instead.
+  {
+    const file = join(dir, 'cross-provider.json')
+    const omp = createSessionMap({ file, now: () => 100 })
+    const codex = createSessionMap({ file, now: () => 200 })
+    const cli = createSessionMap({ file, now: () => 300 }) // grok/opencode/hermes share cliSessions
+    omp.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'omp-1' }))
+    codex.set(ref({ dshSessionId: 'dsh-1', provider: 'codex', cliSessionId: 'codex-1' }))
+    cli.set(ref({ dshSessionId: 'dsh-1', provider: 'grok', cliSessionId: 'grok-1' }))
+
+    assertEqual(cli.get('dsh-1', 'omp').cliSessionId, 'omp-1', 'a later provider keeps the earlier omp ref')
+    assertEqual(cli.get('dsh-1', 'codex').cliSessionId, 'codex-1', 'a later provider keeps the earlier codex ref')
+    assertEqual(cli.get('dsh-1', 'grok').cliSessionId, 'grok-1', 'the writing provider keeps its own ref')
+
+    const stored = JSON.parse(readFileSync(file, 'utf8'))
+    assertEqual(stored.sessions.length, 3, 'all three provider refs persist for one session')
+    const reopened = createSessionMap({ file })
+    assertEqual(reopened.get('dsh-1', 'omp').cliSessionId, 'omp-1', 'omp persists across reload')
+    assertEqual(reopened.get('dsh-1', 'codex').cliSessionId, 'codex-1', 'codex persists across reload')
+    assertEqual(reopened.get('dsh-1', 'grok').cliSessionId, 'grok-1', 'grok persists across reload')
+  }
+
+  // A removal from one instance must not be undone by a sibling's stale write.
+  {
+    const file = join(dir, 'cross-removal.json')
+    const seed = createSessionMap({ file, now: () => 1 })
+    seed.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'omp-1' }))
+    seed.set(ref({ dshSessionId: 'dsh-1', provider: 'codex', cliSessionId: 'codex-1' }))
+    seed.set(ref({ dshSessionId: 'dsh-2', provider: 'omp', cliSessionId: 'keep-2' }))
+
+    const remover = createSessionMap({ file })
+    const stale = createSessionMap({ file }) // loaded before the removal
+    remover.removeForSession('dsh-1')
+    // Writing through the stale instance must re-read the file, not restore dsh-1.
+    stale.set(ref({ dshSessionId: 'dsh-2', provider: 'grok', cliSessionId: 'grok-2' }))
+
+    assertEqual(stale.get('dsh-1', 'omp'), undefined, 'a stale write does not resurrect the removed omp ref')
+    assertEqual(stale.get('dsh-1', 'codex'), undefined, 'a stale write does not resurrect the removed codex ref')
+    assertEqual(stale.get('dsh-2', 'omp').cliSessionId, 'keep-2', 'removal keeps unrelated DSH sessions')
+    assertEqual(stale.get('dsh-2', 'grok').cliSessionId, 'grok-2', 'the post-removal write is kept')
+
+    const reopened = createSessionMap({ file })
+    assertEqual(reopened.get('dsh-1', 'omp'), undefined, 'removal persists after reload')
+    assertEqual(reopened.get('dsh-2', 'omp').cliSessionId, 'keep-2', 'the surviving mapping persists after reload')
+  }
+
+  // A watermark reset from one instance must survive a sibling's later write.
+  {
+    const file = join(dir, 'cross-reset.json')
+    const seed = createSessionMap({ file, now: () => 10 })
+    seed.set(ref({ dshSessionId: 'dsh-1', provider: 'omp', cliSessionId: 'omp-1', replayThroughSeq: 9 }))
+    seed.set(ref({ dshSessionId: 'dsh-1', provider: 'codex', cliSessionId: 'codex-1' }))
+
+    const reseter = createSessionMap({ file })
+    const writer = createSessionMap({ file }) // loaded before the reset
+    reseter.resetWatermark('dsh-1', 'omp')
+    writer.set(ref({ dshSessionId: 'dsh-1', provider: 'grok', cliSessionId: 'grok-1' }))
+
+    assertEqual(writer.get('dsh-1', 'omp').replayThroughSeq, -1, 'a sibling write keeps the reset watermark')
+    assertEqual(writer.get('dsh-1', 'omp').cliSessionId, 'omp-1', 'reset keeps the omp CLI session id')
+    assertEqual(writer.get('dsh-1', 'codex').cliSessionId, 'codex-1', 'a sibling write keeps the codex ref')
+
+    const reopened = createSessionMap({ file })
+    assertEqual(reopened.get('dsh-1', 'omp').replayThroughSeq, -1, 'the reset watermark persists')
+    assertEqual(reopened.get('dsh-1', 'grok').cliSessionId, 'grok-1', 'the sibling write persists')
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }
