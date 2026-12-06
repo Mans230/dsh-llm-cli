@@ -443,6 +443,30 @@ async function until(predicate, label) {
   assertEqual(bridge.providerSlotCount, 0, 'no dead provider slot is created')
 }
 
+// Global disposal is bounded even when a spawn ignores its abort signal.
+{
+  const { terminals, spawns } = fakeTerminals({
+    spawn: () => new Promise(() => {}),
+  })
+  const { bridge, logs } = createBridge(terminals, { providerDrainTimeoutMs: 25 })
+  const agent = createAgent('alpha')
+  await bridge.attachAgent(agent)
+  const facade = bridge.terminalServiceFor('alpha')
+  const running = facade.spawn(agent, { type: 'bash', cwd: 'C:\\work' })
+  running.catch(() => {})
+  await until(() => spawns.length === 1, 'the ignoring spawn to start')
+
+  const started = Date.now()
+  await bridge.dispose()
+  const elapsed = Date.now() - started
+
+  assert(elapsed < 1_000, `disposal resolves within the drain bound (took ${elapsed}ms)`)
+  assert(
+    logs.some((line) => /disposal timed out.*in-flight operation/i.test(line)),
+    'disposal reports the unsettled work instead of claiming a clean drain',
+  )
+}
+
 // Replacement disposes the displaced adapter and its PTYs, not the new one.
 {
   const { terminals, kills } = fakeTerminals()

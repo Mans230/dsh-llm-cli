@@ -92,6 +92,32 @@ doesn't forward MCP connections directly.
   need, or set `providers.hermes.yolo: true` only for a host where you accept
   auto-approved commands.
 
+### Slash-command menus
+
+Each enabled route registers its CLI's slash-command menu on the agent that
+selects the route. Protocol and headless commands run today. Full-screen TUI
+commands require a Harness terminal screen API; the installed alpha.2–alpha.4
+packages expose sanitized viewport text only, so those commands stay
+catalog-only with an actionable error instead of disappearing from the menu.
+
+- An injected generic `commandPty` runner (without `tui: true`) is not a TUI
+  runner. Affected commands degrade per-command to catalog-only; the provider
+  and its other commands stay available.
+- Injected `commandPty`/`commandTerminalType` runners are caller-owned. A runner
+  that spawns a PTY must close it itself or use the bridge's
+  `ownTerminalSession`/`closeTerminalSession` ownership hooks. Opaque runners
+  that ignore teardown can leak a PTY at plugin disposal.
+- Bridge-created runners use a provider-bound terminal facade and close every
+  PTY they spawn during agent, provider, or plugin teardown.
+
+**OpenCode private server:** a managed host can start a lazy private
+`opencode serve` per profile/cwd, enabled by `opencodeServerAutoStart` (default
+`true`). Configured server handles are borrowed unless
+`opencodeServerOwned: true`; hosts and tests can inject an
+`opencodeServerManagerFactory`. No server starts during plugin apply. Without an
+injected handle the default manager starts one lazily on catalog load or command;
+set `opencodeServerAutoStart: false` to keep OpenCode catalog-only.
+
 ### Subagents
 
 Each enabled route also registers a Harness subagent provider under its route

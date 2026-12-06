@@ -184,8 +184,8 @@ function createUserQuestionConfirm(userQuestions) {
  * @param {number} [options.catalogTimeoutMs] bound on one catalog load; a load
  *   that takes longer is aborted and logged. `0` disables the bound.
  * @param {number} [options.ptyTimeoutMs] default timeout for `bridge.pty`.
- * @param {number} [options.providerDrainTimeoutMs] bound on waiting for one
- *   provider generation's spawns and commands during removal/replacement.
+ * @param {number} [options.providerDrainTimeoutMs] bound on waiting for spawns
+ *   and commands during provider removal/replacement and global disposal.
  * @returns {object} the bridge lifecycle handle.
  */
 export function createCommandBridge({
@@ -266,28 +266,60 @@ export function createCommandBridge({
     return promise
   }
 
+  /** Await work with the provider drain bound; resolve `false` on timeout. */
+  async function settleWithin(work, limit) {
+    if (work.length === 0) return true
+    if (!Number.isFinite(limit) || limit <= 0) {
+      await Promise.allSettled(work)
+      return true
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (completed) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(completed)
+      }
+      const timer = setTimeout(() => finish(false), limit)
+      void Promise.allSettled(work).then(() => finish(true))
+    })
+  }
+
   /** Await only the work tagged with one provider generation, with a bound. */
   async function settleProviderWork(tracking, slot) {
     const work = [...tracking.entries()]
       .filter(([, tagged]) => tagged === slot)
       .map(([promise]) => promise)
-    if (work.length === 0) return
-    const limit = providerDrainTimeoutMs
-    if (!Number.isFinite(limit) || limit <= 0) {
-      await Promise.allSettled(work)
-      return
+    const completed = await settleWithin(work, providerDrainTimeoutMs)
+    if (!completed) {
+      warn(
+        `command bridge: provider "${providerLabel(slot.id)}" drain timed out after `
+        + `${providerDrainTimeoutMs}ms; disposing its adapter with work still in flight`,
+      )
     }
-    await new Promise((resolve) => {
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve()
-      }
-      const timer = setTimeout(finish, limit)
-      void Promise.allSettled(work).then(finish)
-    })
+  }
+
+  /**
+   * Drain every tracked spawn and command after the bridge aborts. Unsettled
+   * work stays in the maps for reporting/late publication cleanup, but it must
+   * not block plugin teardown forever.
+   */
+  async function settleAllWork() {
+    const work = [...new Set([...spawns.keys(), ...commands.keys()])]
+    const completed = await settleWithin(work, providerDrainTimeoutMs)
+    if (completed) return
+    const remaining = work.filter((promise) => spawns.has(promise) || commands.has(promise))
+    const providers = [...new Set(remaining
+      .map((promise) => spawns.get(promise) ?? commands.get(promise))
+      .filter((slot) => slot !== undefined)
+      .map((slot) => providerLabel(slot.id)))]
+    warn(
+      `command bridge: disposal timed out after ${providerDrainTimeoutMs}ms waiting for `
+      + `${remaining.length} in-flight operation(s)`
+      + (providers.length === 0 ? '' : ` for ${providers.join(', ')}`)
+      + '; continuing teardown',
+    )
   }
 
   /**
@@ -459,12 +491,14 @@ export function createCommandBridge({
    * adapter itself. The generation is aborted, its in-flight spawns/commands
    * are awaited (bounded), and failed closes remain for a later retry.
    */
-  async function disposeProviderSlot(slot, reason) {
+  async function disposeProviderSlot(slot, reason, { drain = true } = {}) {
     if (slot === undefined) return
     slot.active = false
     slot.controller.abort(lifecycleError(`provider "${providerLabel(slot.id)}"`, 'disposed'))
-    await settleProviderWork(spawns, slot)
-    await settleProviderWork(commands, slot)
+    if (drain) {
+      await settleProviderWork(spawns, slot)
+      await settleProviderWork(commands, slot)
+    }
     const owned = [...terminalRecords.values()].filter((record) => record.slot === slot)
     const results = await Promise.allSettled(owned.map((record) =>
       closeTerminalSession(record.owner, record.id, reason)))
@@ -926,14 +960,14 @@ export function createCommandBridge({
       }
       await Promise.allSettled(live.map((agent) => detachAgent(agent, 'command bridge disposed')))
       await whenSettled()
-      await Promise.allSettled([...spawns.keys()])
-      await Promise.allSettled([...commands.keys()])
+      await settleAllWork()
 
       // Close any PTY that was published during teardown, then release the
-      // provider adapters themselves.
+      // provider adapters themselves. The top-level drain already bounded the
+      // spawns/commands; do not wait on them again per generation.
       const slots = [...providerSlots.values()]
       await Promise.allSettled(slots.map((slot) =>
-        disposeProviderSlot(slot, 'command bridge disposed')))
+        disposeProviderSlot(slot, 'command bridge disposed', { drain: false })))
       const leftovers = [...terminalRecords.values()]
       await Promise.allSettled(leftovers.map((record) =>
         closeTerminalSession(record.owner, record.id, 'command bridge disposed')))
