@@ -27,11 +27,10 @@ function fakeRpcChild() {
   child.stderr = new EventEmitter()
   child.stdout.setEncoding = () => {}
   child.stderr.setEncoding = () => {}
-  child.stdin = {
-    write(line) {
-      written.push(line)
-      return true
-    },
+  child.stdin = new EventEmitter()
+  child.stdin.write = (line) => {
+    written.push(line)
+    return true
   }
   child.pid = 4242
   child.exitCode = null
@@ -255,6 +254,29 @@ test('aborts a pending RPC and kills the process tree', async () => {
   await assert.rejects(pending, /stop now/)
   assert.deepEqual(killed, [child])
 })
+
+for (const stream of ['stdin', 'stdout', 'stderr']) {
+  test(`settles with a clear error when the ${stream} pipe errors`, async () => {
+    const { child } = fakeRpcChild()
+    const killed = []
+    const loader = createOmpCatalogLoader({
+      spawn: () => child,
+      killTree: (target) => killed.push(target),
+      timeoutMs: 1_000,
+    })
+
+    const pending = loader('omp')
+    const error = new Error('write EPIPE')
+    error.code = 'EPIPE'
+    child[stream].emit('error', error)
+
+    await assert.rejects(
+      pending,
+      new RegExp(`omp RPC ${stream} pipe error: write EPIPE`),
+    )
+    assert.deepEqual(killed, [child], 'the process tree is killed after a pipe error')
+  })
+}
 
 test('exports the ProviderBridge-facing loadCatalog', () => {
   assert.equal(typeof loadCatalog, 'function')

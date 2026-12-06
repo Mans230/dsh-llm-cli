@@ -411,6 +411,16 @@ export function createOmpCatalogLoader({
         child.stdout.setEncoding?.('utf8')
         child.stderr?.setEncoding?.('utf8')
 
+        // A child can exit between spawn and the request drain. Without these
+        // listeners an async EPIPE on any pipe would be an unhandled EventEmitter
+        // error and could take down the host.
+        const pipeError = (stream) => (error) => {
+          finish(new Error(`omp RPC ${stream} pipe error: ${errorText(error)}`))
+        }
+        child.stdin.on?.('error', pipeError('stdin'))
+        child.stdout.on?.('error', pipeError('stdout'))
+        child.stderr?.on?.('error', pipeError('stderr'))
+
         child.stdout.on('data', (chunk) => {
           buffer += String(chunk)
           let index
