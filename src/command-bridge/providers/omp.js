@@ -20,44 +20,20 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 export const OMP_PROVIDER = 'omp'
-export const OMP_CATALOG_ID = 'catalog'
-export const OMP_RUN_ID = 'run'
+const OMP_CATALOG_ID = 'catalog'
+const OMP_RUN_ID = 'run'
 export const DEFAULT_TIMEOUT_MS = 20_000
-export const DEFAULT_RUN_TIMEOUT_MS = 120_000
-export const DEFAULT_TURN_TIMEOUT_MS = 30_000
-export const DEFAULT_CATALOG_TTL_MS = 300_000
+const DEFAULT_RUN_TIMEOUT_MS = 120_000
+const DEFAULT_TURN_TIMEOUT_MS = 30_000
+const DEFAULT_CATALOG_TTL_MS = 300_000
 export const DEFAULT_MAX_OUTPUT = 12_000
-export const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
+const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
 
 /**
  * The authoritative builtin interactive set. Every other catalog builtin is
  * `protocol`: OMP runs it locally through `prompt` with `/command`.
  */
 const BUILTIN_INTERACTIVE_COMMANDS = new Set(['share', 'stats', 'trace'])
-
-/**
- * Commands the TUI advertises but the RPC catalog does not list. This list is
- * deliberately separate: it must never be applied to catalog builtins. OMP3's
- * dispatch can use it for catalog-absent names.
- */
-export const TUI_ONLY_COMMANDS = new Set([
-  'clear',
-  'exit',
-  'goal',
-  'help',
-  'login',
-  'logout',
-  'new',
-  'pause',
-  'plan',
-  'quit',
-  'resume',
-  'secrets',
-  'settings',
-  'setup',
-  'skill',
-  'vibe',
-])
 
 const SOURCE_MAP = {
   builtin: 'builtin',

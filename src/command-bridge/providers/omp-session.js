@@ -55,7 +55,7 @@ export function ompSessionDirectory(sessionRoot, dshSessionId) {
  * in `--session-dir` (probe §2.1). If the mapped id's file is gone the CLI
  * cannot resume it; the caller must clear the ref and start a new session.
  */
-export function hasOmpTranscript(sessionDir, cliSessionId) {
+function hasOmpTranscript(sessionDir, cliSessionId) {
   if (typeof cliSessionId !== 'string' || cliSessionId.length === 0) return false
   try {
     if (!existsSync(sessionDir)) return false
@@ -73,7 +73,7 @@ export function hasOmpTranscript(sessionDir, cliSessionId) {
  * A mapped id is only resumable when its transcript still exists. A deleted
  * transcript is an expired session, not a reason to fail the DSH conversation.
  */
-export function resumableRef(ref, sessionDir) {
+function resumableRef(ref, sessionDir) {
   return Boolean(
     ref
     && typeof ref.cliSessionId === 'string'

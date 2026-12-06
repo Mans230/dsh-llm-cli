@@ -26,7 +26,7 @@ import { join } from 'node:path'
 import { sanitizeCommandInput } from '../safety.js'
 import { createSessionMap } from '../session-map.js'
 
-export const GROK_PROVIDER = 'grok'
+const GROK_PROVIDER = 'grok'
 export const catalogScope = 'session'
 export const DEFAULT_TIMEOUT_MS = 30_000
 export const GROK_ACP_ARGS = ['agent', '--no-leader', 'stdio']
@@ -183,7 +183,7 @@ export function classifyExecution(entry) {
 }
 
 /** Alias kept for provider bridges that call the mapping `mapExecution`. */
-export const mapExecution = classifyExecution
+const mapExecution = classifyExecution
 
 function mapSource(entry) {
   const key = typeof entry?.source === 'string' ? entry.source.trim().toLowerCase() : ''
@@ -313,7 +313,7 @@ function normalizeCommand(entry, index, availabilityOverride) {
  * @param {number} [depth]
  * @returns {{ entries: unknown[], availabilityOverride: 'acp' | null, sessionId?: string } | null}
  */
-export function extractAvailableCommands(payload, depth = 0) {
+function extractAvailableCommands(payload, depth = 0) {
   if (depth > 5) return null
 
   if (typeof payload === 'string') {
@@ -437,7 +437,7 @@ export function advertisedCommands(commands) {
  * @param {object} [options]
  * @returns {{ provider: string, commands: Array<object>, fetchedAt: number, version?: string, sessionId?: string }}
  */
-export function parseAdvertisedCommands(payload, options = {}) {
+function parseAdvertisedCommands(payload, options = {}) {
   const catalog = parseCatalog(payload, options)
   const commands = advertisedCommands(catalog.commands)
   if (commands.length === 0) {
@@ -457,7 +457,7 @@ export function parseAdvertisedCommands(payload, options = {}) {
  * change the menu without restarting the bridge. A malformed or empty update
  * throws and leaves the previous set intact.
  */
-export class GrokCatalogState {
+class GrokCatalogState {
   #provider
   #now
   #version
@@ -714,10 +714,6 @@ export function resolveGrokBinary({
     if (isBareCommand(candidate) || exists(candidate)) return candidate
   }
   return candidates.find(isBareCommand) || candidates[candidates.length - 1] || 'grok'
-}
-
-export function defaultGrokBinary(options) {
-  return resolveGrokBinary(options)
 }
 
 /** Best-effort `grok --version`; the ACP frames do not carry it. */

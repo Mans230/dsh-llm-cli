@@ -218,7 +218,7 @@ function inferTuiSource(entry, name) {
  * @param {string} description
  * @returns {string | undefined}
  */
-export function deriveInputHint(description) {
+function deriveInputHint(description) {
   const text = typeof description === 'string' ? description : ''
   const match = text.match(/\[([^\]]+)\]/)
   if (!match || match[1].trim().length === 0) return undefined
