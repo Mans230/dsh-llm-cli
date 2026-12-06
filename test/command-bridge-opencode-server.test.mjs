@@ -159,6 +159,27 @@ for (const order of ['url-first', 'password-first']) {
   })
 }
 
+test('a chunk ending mid-port and mid-password parses only complete lines', async () => {
+  const { fetch } = fetchFor()
+  const chunks = [
+    'server listening on http://127.0.0.1:32',
+    '123\nserver password secret-server-pass',
+    'word-123\n',
+  ]
+  const { spawnProcess } = scriptedSpawn(async (child) => {
+    await writeChunks(child, chunks)
+  })
+  const manager = managerFor({ spawnProcess }, { fetch })
+  try {
+    const lease = await manager.acquire({ profileKey: 'split-tokens', cwd: CWD })
+    assert.equal(lease.baseUrl, 'http://127.0.0.1:32123', 'the full port is parsed, not a partial prefix')
+    assert.equal(lease.password, 'secret-server-password-123', 'the full password is parsed, not a partial prefix')
+    await lease.release()
+  } finally {
+    await manager.dispose()
+  }
+})
+
 test('an empty command list bootstraps a DSH-scoped session before readiness', async () => {
   const calls = []
   let gets = 0
@@ -214,6 +235,30 @@ test('same-key concurrent acquires single-flight and share one child', async () 
   }
 })
 
+test('same-key startup is manager-owned: one waiter aborting does not kill the shared child', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(async (child) => {
+    await delay(30)
+    await readyScript({ port: 32126 })(child)
+  })
+  const manager = managerFor({ spawnProcess }, { fetch })
+  const aborted = new AbortController()
+  try {
+    const first = manager.acquire({ profileKey: 'shared-abort', cwd: CWD, signal: aborted.signal })
+    const second = manager.acquire({ profileKey: 'shared-abort', cwd: CWD })
+    aborted.abort(new Error('caller A cancelled'))
+    await assert.rejects(first, /cancelled/i)
+    const lease = await second
+    assert.equal(spawns.length, 1, 'the shared startup continues for caller B')
+    assert.equal(spawns[0].child.killed, false, 'caller A cancellation does not kill the shared child')
+    assert.equal(lease.baseUrl, 'http://127.0.0.1:32126')
+    await lease.release()
+    assert.equal(spawns[0].child.killed, true)
+  } finally {
+    await manager.dispose()
+  }
+})
+
 test('different cwd or profile keys never share a server', async () => {
   let port = 32130
   const { fetch } = fetchFor()
@@ -245,6 +290,7 @@ test('a borrowed configured handle is reused and never closed', async () => {
   const handle = {
     baseUrl: 'http://127.0.0.1:32200',
     password: 'borrowed',
+    headers: { 'x-opencode-tenant': 'tenant-a' },
     async close() { closed += 1 },
   }
   let spawns = 0
@@ -262,6 +308,7 @@ test('a borrowed configured handle is reused and never closed', async () => {
     assert.equal(spawns, 0, 'a configured handle needs no managed child')
     assert.equal(left.owned, false)
     assert.equal(left.baseUrl, handle.baseUrl)
+    assert.deepEqual(left.headers, handle.headers, 'configured headers survive the lease')
     await Promise.all([left.release(), right.release()])
     await manager.dispose()
     assert.equal(closed, 0, 'borrowed handles stay caller-owned')
@@ -291,6 +338,70 @@ test('explicit ownership transfer closes the configured handle after the last le
     assert.equal(closed, 1, 'release is idempotent')
   } finally {
     await manager.dispose()
+  }
+})
+
+test('a failed close keeps the record and a later dispose retries it', async () => {
+  let closeCalls = 0
+  const handle = {
+    baseUrl: 'http://127.0.0.1:32202',
+    async close() {
+      closeCalls += 1
+      if (closeCalls === 1) throw new Error('close exploded')
+    },
+  }
+  const manager = managerFor({
+    spawnProcess: () => { throw new Error('must not spawn') },
+  })
+  try {
+    const lease = await manager.acquire({ server: handle, owned: true })
+    await assert.rejects(lease.release(), /close exploded/)
+    await manager.dispose()
+    assert.equal(closeCalls, 2, 'dispose retried the retained owned handle')
+  } finally {
+    await manager.dispose()
+  }
+})
+
+test('an owned handle with no close mechanism is reported, not silently closed', async () => {
+  const handle = { baseUrl: 'http://127.0.0.1:32203' }
+  const manager = managerFor({
+    spawnProcess: () => { throw new Error('must not spawn') },
+  })
+  try {
+    const lease = await manager.acquire({ server: handle, owned: true })
+    await assert.rejects(lease.release(), /no close, stop, release, or child/i)
+    await assert.rejects(manager.dispose(), /cleanup failure|no close/i)
+  } finally {
+    await manager.dispose().catch(() => {})
+  }
+})
+
+test('a failed process-tree kill is reported and retained for retry', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(readyScript({ port: 32204 }))
+  let failKill = true
+  const manager = managerFor(
+    { spawnProcess },
+    {
+      fetch,
+      extra: {
+        killTree: async (child) => {
+          if (failKill) throw new Error('kill exploded')
+          child.kill()
+        },
+      },
+    },
+  )
+  try {
+    const lease = await manager.acquire({ profileKey: 'kill-failure', cwd: CWD })
+    await assert.rejects(lease.release(), /process-tree kill failed/i)
+    assert.equal(spawns[0].child.killed, false)
+    failKill = false
+    await manager.dispose()
+    assert.equal(spawns[0].child.killed, true, 'dispose retried the retained server process')
+  } finally {
+    await manager.dispose().catch(() => {})
   }
 })
 
@@ -428,6 +539,55 @@ function memorySessions() {
   }
 }
 
+function registrableAgent(provider, id, cwd) {
+  const definitions = new Map()
+  const listeners = new Map()
+  return {
+    id,
+    session: { id, header: { cwd } },
+    model: { current() { return { provider, model: 'model-1' } } },
+    definitions,
+    ctx: {
+      commands: {
+        register(definition) {
+          if (definitions.has(definition.name)) throw new Error(`duplicate ${definition.name}`)
+          definitions.set(definition.name, definition)
+          return () => definitions.delete(definition.name)
+        },
+      },
+      on(name, callback) {
+        const set = listeners.get(name) ?? new Set()
+        set.add(callback)
+        listeners.set(name, set)
+        return () => set.delete(callback)
+      },
+      effect(execute) {
+        const disposer = execute()
+        return () => { if (typeof disposer === 'function') return disposer() }
+      },
+    },
+  }
+}
+
+function bridgeContext() {
+  const listeners = new Map()
+  return {
+    logger: { warn() {} },
+    get(name) {
+      if (name === 'agents') return { list() { return [] }, get() { return undefined } }
+      if (name === 'terminals') return { async kill() { return true } }
+      if (name === 'userQuestions') return { async ask() { return { answers: [] } } }
+      return undefined
+    },
+    on(name, callback) {
+      const set = listeners.get(name) ?? new Set()
+      set.add(callback)
+      listeners.set(name, set)
+      return () => set.delete(callback)
+    },
+  }
+}
+
 const AGENT = {
   id: 'agent-opencode',
   session: { id: 'dsh-opencode', header: { cwd: CWD } },
@@ -441,6 +601,164 @@ function liveCatalog() {
     version: '2.4.2',
   }
 }
+
+test('a hung startup settles into the shipped menu before the bridge catalog bound', async () => {
+  const { fetch } = fetchFor()
+  const { spawnProcess, spawns } = scriptedSpawn(async () => {})
+  const manager = managerFor(
+    { spawnProcess },
+    {
+      fetch,
+      extra: { startupTimeoutMs: 30 },
+    },
+  )
+  const host = createManagedOpencodeBridge({
+    manager,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => liveCatalog(),
+  })
+  const bridge = createCommandBridge({ ctx: bridgeContext(), logger: { warn() {} }, catalogTimeoutMs: 150 })
+  const agent = registrableAgent('opencode', 'dsh-hung-startup', CWD)
+  try {
+    bridge.registerProvider('opencode', host)
+    await bridge.attachAgent(agent)
+    await bridge.whenSettled()
+    assert(agent.definitions.size > 0, 'the shipped OpenCode menu registers instead of becoming empty')
+    assert.equal(agent.definitions.has('review'), true, 'a shipped builtin is visible')
+    assert.equal(spawns.length, 1)
+    assert.equal(spawns[0].child.killed, true, 'the hung startup child is cleaned up')
+  } finally {
+    await bridge.dispose()
+    spawns[0]?.child.finish(0)
+  }
+})
+
+test('one cancelled catalog waiter does not leave a catalog-only mark for the next', async () => {
+  let resolveStartup
+  const startup = new Promise((resolve) => { resolveStartup = resolve })
+  const lease = {
+    baseUrl: 'http://127.0.0.1:32205',
+    port: 32205,
+    password: PASSWORD,
+    owned: true,
+    async release() {},
+  }
+  const manager = {
+    acquire({ signal }) {
+      if (signal === undefined) return startup
+      if (signal.aborted) return Promise.reject(new Error('startup was cancelled'))
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          signal.removeEventListener('abort', onAbort)
+          reject(new Error('startup was cancelled'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        startup.then(
+          (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+          (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+        )
+      })
+    },
+    async dispose() {},
+  }
+  const catalogs = [{
+    provider: 'opencode',
+    commands: [
+      { name: 'editor', execution: 'interactive' },
+      { name: 'status', execution: 'protocol' },
+    ],
+    version: '2.4.2',
+  }]
+  const host = createManagedOpencodeBridge({
+    manager,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => catalogs[0],
+  })
+  const agent = registrableAgent('opencode', 'dsh-cancelled-waiter', CWD)
+  const controller = new AbortController()
+  try {
+    const first = host.loadCatalog('opencode', controller.signal, { agent, cwd: CWD })
+    const second = host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    controller.abort(new Error('caller cancelled'))
+    const fallback = await first
+    assert(fallback.commands.length > 0, 'the cancelled caller still receives the static menu')
+    resolveStartup(lease)
+    const live = await second
+    assert.equal(live.commands.some((command) => command.name === 'editor'), true)
+    const result = await host.runCommand({
+      provider: 'opencode',
+      command: { name: 'editor' },
+      agent,
+    })
+    assert.match(result.text, /Open in CLI/i, 'the next waiter is not stuck catalog-only')
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('configured handle headers reach the catalog loader', async () => {
+  const headers = { 'x-opencode-tenant': 'tenant-a', authorization: 'Bearer configured' }
+  const handle = { baseUrl: 'http://127.0.0.1:32206', headers }
+  const manager = managerFor({
+    spawnProcess: () => { throw new Error('must not spawn') },
+  })
+  let seenHeaders
+  const host = createManagedOpencodeBridge({
+    manager,
+    server: handle,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async (_provider, _signal, context) => {
+      seenHeaders = context.headers
+      return liveCatalog()
+    },
+  })
+  const agent = registrableAgent('opencode', 'dsh-headers', CWD)
+  try {
+    await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    assert.deepEqual(seenHeaders, headers, 'configured headers survive the host lease')
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('host refreshCatalog updates the live catalog through its held lease', async () => {
+  const lease = {
+    baseUrl: 'http://127.0.0.1:32207',
+    port: 32207,
+    password: PASSWORD,
+    owned: true,
+    async release() {},
+  }
+  const manager = {
+    async acquire() { return lease },
+    async dispose() {},
+  }
+  const host = createManagedOpencodeBridge({
+    manager,
+    sessions: memorySessions(),
+    cwd: CWD,
+    version: '2.4.2',
+    loadCatalog: async () => liveCatalog(),
+  })
+  const agent = registrableAgent('opencode', 'dsh-refresh', CWD)
+  try {
+    await host.loadCatalog('opencode', undefined, { agent, cwd: CWD })
+    const refreshed = host.refreshCatalog({
+      dshSessionId: agent.session.id,
+      update: { availableCommands: [{ name: 'fresh', description: 'fresh command' }] },
+    })
+    assert.equal(refreshed.commands.some((command) => command.name === 'fresh'), true)
+    assert.equal(refreshed.commands.some((command) => command.name === 'status'), false)
+  } finally {
+    await host.dispose()
+  }
+})
 
 test('catalog failure keeps the shipped menu and reports a sanitized catalog-only reason', async () => {
   const logs = []

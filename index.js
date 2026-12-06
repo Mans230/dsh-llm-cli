@@ -8167,6 +8167,11 @@ export function apply(ctx, config) {
             killTree: killProcessTree,
             route: opencodeRoute,
             env: process.env,
+            // Leave headroom under the command bridge's 10s catalog bound so a
+            // hung startup can still settle into the shipped menu before the
+            // host aborts the catalog load. Cleanup is bounded by the same
+            // deadline inside the manager.
+            startupTimeoutMs: 8000,
           }
           let manager
           try {

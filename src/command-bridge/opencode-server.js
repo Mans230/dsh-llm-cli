@@ -126,25 +126,63 @@ export function allocateLoopbackPort() {
 }
 
 function waitForChildExit(child, ms) {
-  if (!child || child.exitCode !== null) return Promise.resolve()
+  if (!child) return Promise.resolve(false)
+  if (child.exitCode !== null) return Promise.resolve(true)
   return new Promise((resolve) => {
     let settled = false
     let timer
-    const finish = () => {
+    const finish = (exited) => {
       if (settled) return
       settled = true
       if (timer !== undefined) clearTimeout(timer)
-      resolve()
+      resolve(exited)
     }
     try {
-      child.once?.('close', finish)
-      child.once?.('exit', finish)
+      child.once?.('close', () => finish(true))
+      child.once?.('exit', () => finish(true))
     } catch {
-      finish()
+      finish(child.exitCode !== null)
       return
     }
-    timer = setTimeout(finish, ms)
+    timer = setTimeout(() => finish(child.exitCode !== null), ms)
     timer.unref?.()
+  })
+}
+
+function closeFailure(record, detail) {
+  const label = record?.externalHandle !== undefined ? 'configured handle' : 'server process'
+  return serverFailure('could not close', `${label}: ${detail}`)
+}
+
+function raceWithin(promise, ms) {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    Promise.resolve(promise).catch(() => {
+      /* cleanup continues in the background; the startup deadline is primary */
+    })
+    return Promise.resolve(false)
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(false)
+    }, ms)
+    timer.unref?.()
+    Promise.resolve(promise).then(
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(true)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
   })
 }
 
@@ -195,6 +233,8 @@ export function createOpencodeServerManager({
   const inFlight = new Map()
   /** external handle -> borrowed/owned record. */
   const externalRecords = new Map()
+  /** key -> number of callers still waiting for that startup. */
+  const waiters = new Map()
   /** active startup controllers for disposal. */
   const startups = new Set()
   let disposed = false
@@ -209,6 +249,7 @@ export function createOpencodeServerManager({
       ...(record.token !== undefined ? { token: record.token } : {}),
       ...(record.version !== undefined ? { version: record.version } : {}),
       owned: record.owned,
+      ...(record.headers !== undefined ? { headers: record.headers } : {}),
       release() {
         if (releasePromise !== undefined) return releasePromise
         releasePromise = releaseRecord(record)
@@ -223,52 +264,78 @@ export function createOpencodeServerManager({
   }
 
   async function closeRecord(record) {
-    if (record.closed) return record.closePromise
-    record.closed = true
-    record.closePromise = (async () => {
-      if (!record.owned) return
+    if (record.closed) return
+    if (record.closePromise !== undefined) return record.closePromise
+    record.retiring = true
+    const attempt = (async () => {
+      if (!record.owned) {
+        if (record.externalHandle !== undefined) externalRecords.delete(record.externalHandle)
+        record.closed = true
+        return
+      }
       if (record.externalHandle !== undefined) {
         const handle = record.externalHandle
-        try {
-          if (typeof handle.close === 'function') await handle.close()
-          else if (typeof handle.stop === 'function') await handle.stop()
-          else if (typeof handle.release === 'function') await handle.release()
-          else if (handle.child) {
-            try {
-              await killTree(handle.child)
-            } catch {
-              /* reported below via the child exit wait */
-            }
-            await waitForChildExit(handle.child, CLOSE_GRACE_MS)
+        if (typeof handle.close === 'function') await handle.close()
+        else if (typeof handle.stop === 'function') await handle.stop()
+        else if (typeof handle.release === 'function') await handle.release()
+        else if (handle.child) {
+          let killError
+          try {
+            await killTree(handle.child)
+          } catch (error) {
+            killError = error
           }
-        } finally {
-          externalRecords.delete(handle)
+          const exited = await waitForChildExit(handle.child, CLOSE_GRACE_MS)
+          if (killError !== undefined || !exited) {
+            throw closeFailure(record, killError !== undefined
+              ? 'the process-tree kill failed'
+              : 'the child process did not exit')
+          }
+        } else {
+          throw closeFailure(record, 'it has no close, stop, release, or child')
         }
+        externalRecords.delete(handle)
+        record.closed = true
         return
       }
       const child = record.child
-      if (child === undefined || child === null) return
+      if (child === undefined || child === null) {
+        throw closeFailure(record, 'it has no child process')
+      }
+      let killError
       try {
         await killTree(child)
-      } catch {
-        /* the child may already be gone; wait below still bounds the close */
+      } catch (error) {
+        killError = error
       }
-      await waitForChildExit(child, CLOSE_GRACE_MS)
+      const exited = await waitForChildExit(child, CLOSE_GRACE_MS)
+      if (killError !== undefined) {
+        throw closeFailure(record, 'the process-tree kill failed')
+      }
+      if (!exited) {
+        throw closeFailure(record, 'the child process did not exit')
+      }
       try {
         child.stdout?.destroy?.()
         child.stderr?.destroy?.()
       } catch {
         /* already closed */
       }
+      if (record.key !== undefined && records.get(record.key) === record) records.delete(record.key)
+      record.closed = true
     })()
-    return record.closePromise
+    record.closePromise = attempt
+    attempt.catch(() => {
+      // Keep the record and allow a later retry instead of pretending success.
+      if (record.closePromise === attempt) record.closePromise = undefined
+    })
+    return attempt
   }
 
   async function releaseRecord(record) {
     if (record.leases > 0) record.leases -= 1
     if (record.leases > 0) return
     if (record.owned) {
-      if (record.key !== undefined && records.get(record.key) === record) records.delete(record.key)
       await closeRecord(record)
       return
     }
@@ -289,8 +356,11 @@ export function createOpencodeServerManager({
     const recordOwned = owned === true || server?.owned === true
     const existing = externalRecords.get(server)
     if (existing !== undefined && !existing.closed) {
-      if (recordOwned) existing.owned = true
-      return addLease(existing)
+      if (existing.retiring) await closeRecord(existing)
+      else {
+        if (recordOwned) existing.owned = true
+        return addLease(existing)
+      }
     }
     const record = {
       key: undefined,
@@ -300,6 +370,7 @@ export function createOpencodeServerManager({
       password: typeof server?.password === 'string' ? server.password : undefined,
       token: typeof server?.token === 'string' ? server.token : undefined,
       version: typeof server?.version === 'string' ? server.version : undefined,
+      headers: server?.headers && typeof server.headers === 'object' ? server.headers : undefined,
       owned: recordOwned,
       leases: 0,
       closed: false,
@@ -309,6 +380,13 @@ export function createOpencodeServerManager({
     return addLease(record)
   }
 
+  /**
+   * Bootstrap the project session when the catalog endpoint is empty. The
+   * created id is deliberately not written to any durable DSH map here: this
+   * manager only proves the server is ready at the requested cwd, and the
+   * provider creates/adopts its own scoped session from the command catalog.
+   * The bootstrap title records the requesting DSH session for traceability.
+   */
   async function bootstrapSession(baseUrl, password, cwd, dshSessionId, signal) {
     const response = await fetchImpl(new URL('/api/session', baseUrl), {
       method: 'POST',
@@ -411,7 +489,6 @@ export function createOpencodeServerManager({
   function awaitReady(child, { port, cwd, dshSessionId, controller, deadline, initialPassword, recordCancelled }) {
     return new Promise((resolve, reject) => {
       let settled = false
-      let captured = ''
       let url
       let password = typeof initialPassword === 'string' && initialPassword.length > 0
         ? initialPassword
@@ -419,6 +496,8 @@ export function createOpencodeServerManager({
       let verifying = false
       let conflict = false
       let deadlineTimer
+      let stdoutPending = ''
+      let stderrPending = ''
 
       const cleanup = () => {
         if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
@@ -462,11 +541,11 @@ export function createOpencodeServerManager({
         }
       }
 
-      const observe = (text) => {
-        captured = (captured + text).slice(-STARTUP_CAPTURE_LIMIT)
-        if (conflictEvidence(captured)) conflict = true
+      const parseLine = (line) => {
+        if (settled) return
+        if (conflictEvidence(line)) conflict = true
         if (url === undefined) {
-          const match = /server listening on ((?:https?:\/\/)[^\s]+)/i.exec(captured)
+          const match = /server listening on ((?:https?:\/\/)[^\s]+)/i.exec(line)
           if (match !== null) url = match[1].replace(/[),.;]+$/, '')
         }
         if (url !== undefined && !isLoopbackUrl(url)) {
@@ -474,14 +553,36 @@ export function createOpencodeServerManager({
           return
         }
         if (password === undefined) {
-          const match = /server password ([^\s]+)/i.exec(captured)
+          const match = /server password ([^\s]+)/i.exec(line)
           if (match !== null) password = match[1]
         }
-        void check()
       }
 
-      const onStdout = (chunk) => observe(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
-      const onStderr = (chunk) => observe(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+      const takeLines = (pending, text) => {
+        const combined = pending + text
+        const lines = combined.split(/\r?\n/)
+        const rest = lines.pop()
+        for (const line of lines) {
+          if (settled) break
+          parseLine(line)
+        }
+        return rest.length > STARTUP_CAPTURE_LIMIT ? rest.slice(-STARTUP_CAPTURE_LIMIT) : rest
+      }
+
+      const onStdout = (chunk) => {
+        if (settled) return
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+        if (conflictEvidence(text)) conflict = true
+        stdoutPending = takeLines(stdoutPending, text)
+        void check()
+      }
+      const onStderr = (chunk) => {
+        if (settled) return
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+        if (conflictEvidence(text)) conflict = true
+        stderrPending = takeLines(stderrPending, text)
+        void check()
+      }
       const onError = (error) => {
         if (conflictEvidence(errorText(error))) {
           const failure = serverFailure('could not bind its loopback port', 'the CLI reported an occupied port')
@@ -616,26 +717,24 @@ export function createOpencodeServerManager({
       return record
     } catch (error) {
       controller.children.delete(child)
+      const budget = Math.max(0, Math.min(CLOSE_GRACE_MS, deadline - Date.now()))
       try {
-        await killTree(child)
+        await raceWithin(killTree(child), budget)
       } catch {
-        /* waiting below still bounds cleanup */
+        /* the startup error is the primary failure; cleanup is deadline-bounded */
       }
-      await waitForChildExit(child, CLOSE_GRACE_MS)
+      await waitForChildExit(child, Math.max(0, Math.min(budget, deadline - Date.now())))
       throw error
     } finally {
       for (const remove of removeAbort) remove()
     }
   }
 
-  async function startWithRetries({ key, cwd, dshSessionId, signal }) {
+  async function startWithRetries({ key, cwd, dshSessionId }) {
     const deadline = Date.now() + startupTimeoutMs
     const controller = new AbortController()
     controller.children = new Set()
     startups.add(controller)
-    const onAbort = () => controller.abort(signal?.reason)
-    if (signal?.aborted) controller.abort(signal.reason)
-    else signal?.addEventListener('abort', onAbort, { once: true })
     let lastConflict
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -662,13 +761,56 @@ export function createOpencodeServerManager({
       throw lastConflict ?? serverFailure('could not bind a loopback port')
     } finally {
       startups.delete(controller)
-      signal?.removeEventListener('abort', onAbort)
     }
+  }
+
+  function waitForStartup(pending, signal) {
+    if (signal === undefined) return pending
+    if (signal.aborted) return Promise.reject(serverFailure('startup was cancelled'))
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const onAbort = () => finish(reject, serverFailure('startup was cancelled'))
+      const finish = (settle, value) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        settle(value)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        (record) => finish(resolve, record),
+        (error) => finish(reject, error),
+      )
+    })
+  }
+
+  function waiterCount(key) {
+    return waiters.get(key) ?? 0
+  }
+
+  function addWaiter(key) {
+    waiters.set(key, waiterCount(key) + 1)
+  }
+
+  function removeWaiter(key) {
+    const count = waiterCount(key)
+    if (count <= 1) waiters.delete(key)
+    else waiters.set(key, count - 1)
+  }
+
+  function closeUnclaimed(key, record) {
+    if (record === undefined || record.closed || record.retiring) return
+    if (waiterCount(key) > 0 || record.leases > 0) return
+    if (records.get(key) !== record) return
+    void closeRecord(record).catch(() => {
+      /* a close failure remains tracked for dispose/retry */
+    })
   }
 
   async function acquire({ profileKey, cwd, dshSessionId, signal, server, owned } = {}) {
     if (disposed) throw serverFailure('is shutting down')
     if (server !== undefined) return acquireExternal(server, { owned })
+    if (signal?.aborted) throw serverFailure('startup was cancelled')
 
     const key = JSON.stringify([
       String(profileKey ?? ''),
@@ -676,51 +818,81 @@ export function createOpencodeServerManager({
       normalizeCwd(cwd),
     ])
     const existing = records.get(key)
-    if (existing !== undefined && !existing.closed) return addLease(existing)
+    if (existing !== undefined && !existing.closed) {
+      if (!existing.retiring) return addLease(existing)
+      await closeRecord(existing)
+      records.delete(key)
+    }
 
+    addWaiter(key)
     let pending = inFlight.get(key)
     if (pending === undefined) {
-      pending = startWithRetries({ key, cwd: typeof cwd === 'string' ? cwd : undefined, dshSessionId, signal })
+      pending = startWithRetries({ key, cwd: typeof cwd === 'string' ? cwd : undefined, dshSessionId })
       inFlight.set(key, pending)
       void pending.then(
-        () => { if (inFlight.get(key) === pending) inFlight.delete(key) },
+        (record) => {
+          if (inFlight.get(key) === pending) inFlight.delete(key)
+          closeUnclaimed(key, record)
+        },
         () => { if (inFlight.get(key) === pending) inFlight.delete(key) },
       )
-    } else if (signal !== undefined) {
-      // A second waiter must not be left hanging if its own caller cancels.
-      pending = Promise.race([
-        pending,
-        new Promise((_, reject) => {
-          if (signal.aborted) reject(serverFailure('startup was cancelled'))
-          else signal.addEventListener('abort', () => reject(serverFailure('startup was cancelled')), { once: true })
-        }),
-      ])
     }
-    const record = await pending
-    return addLease(record)
+    try {
+      const record = await waitForStartup(pending, signal)
+      const lease = addLease(record)
+      removeWaiter(key)
+      closeUnclaimed(key, record)
+      return lease
+    } catch (error) {
+      removeWaiter(key)
+      closeUnclaimed(key, records.get(key))
+      throw error
+    }
   }
 
   function dispose() {
     if (disposalPromise !== undefined) return disposalPromise
-    disposalPromise = (async () => {
+    const run = (async () => {
       disposed = true
+      const failures = []
       const controllers = [...startups]
       for (const controller of controllers) {
         controller.abort(serverFailure('is shutting down'))
         for (const child of controller.children ?? []) {
           try {
             await killTree(child)
-          } catch {
-            /* the startup promise also awaits its own child close */
+          } catch (error) {
+            failures.push(error)
           }
         }
       }
       await Promise.allSettled([...inFlight.values()])
       const owned = [...records.values(), ...externalRecords.values()].filter((record) => record.owned)
-      await Promise.allSettled(owned.map((record) => closeRecord(record)))
+      const results = await Promise.allSettled(owned.map((record) => closeRecord(record)))
+      for (const result of results) {
+        if (result.status === 'rejected') failures.push(result.reason)
+      }
+      // Borrowed handles are caller-owned; forget them without closing.
+      for (const [handle, record] of externalRecords) {
+        if (!record.owned) externalRecords.delete(handle)
+      }
+      if (failures.length > 0) {
+        const error = new Error(
+          `OpenCode server disposal left ${failures.length} cleanup failure(s): `
+          + failures.map((failure) => errorText(failure)).join('; ').slice(0, 600),
+        )
+        error.errors = failures
+        throw error
+      }
       records.clear()
       externalRecords.clear()
     })()
+    const wrapped = run.catch((error) => {
+      // A failed cleanup keeps its records so a later dispose() can retry.
+      disposalPromise = undefined
+      throw error
+    })
+    disposalPromise = wrapped
     return disposalPromise
   }
 

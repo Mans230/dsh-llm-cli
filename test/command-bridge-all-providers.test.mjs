@@ -468,6 +468,7 @@ function routesConfig(providers, overrides = {}) {
   assert(factoryOptions !== undefined, 'the server manager factory seam is used')
   assertEqual(typeof factoryOptions.spawnProcess, 'function', 'the manager receives the route spawner')
   assertEqual(factoryOptions.route.bin, process.execPath, 'the manager receives the normalized route')
+  assertEqual(factoryOptions.startupTimeoutMs, 8000, 'startup leaves headroom under the catalog bound')
 
   const agents = {
     opencode: createAgent('opencode', 'agent-opencode-server-fail', 'dsh-opencode-server-fail'),

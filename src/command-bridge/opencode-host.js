@@ -66,6 +66,8 @@ function catalogOnlyError(reason) {
   return new Error(`OpenCode server unavailable; catalog-only: ${reason}`)
 }
 
+const REASON_RETRY_COOLDOWN_MS = 2_000
+
 /**
  * @param {object} options
  * @param {object} [options.manager] `createOpencodeServerManager(...)` result.
@@ -91,15 +93,20 @@ export function createManagedOpencodeBridge(options = {}) {
   } = options
 
   const version = providerOptions.version
-  const fallback = configuredCatalog ?? fallbackState(version).catalog
+  const fallbackProviderState = configuredCatalog === undefined ? fallbackState(version) : undefined
+  const fallback = configuredCatalog ?? fallbackProviderState.catalog
   const inner = createOpencodeBridge({ ...providerOptions, catalog: fallback })
 
   /** key -> {lease, reasons:Set<string>}. */
   const holds = new Map()
+  /** key -> latest successful live catalog state (supports refresh). */
+  const states = new Map()
   /** key -> latest successful live catalog. */
   const catalogs = new Map()
   /** key -> sanitized reason the server/catalog is unavailable. */
   const reasons = new Map()
+  /** key -> when that failure was recorded, for transient retry. */
+  const reasonAt = new Map()
   let disposalPromise
 
   function keyFor(input = {}) {
@@ -110,7 +117,48 @@ export function createManagedOpencodeBridge(options = {}) {
   }
 
   function stateFor(key) {
-    return catalogs.get(key) ?? fallback
+    return states.get(key)?.catalog ?? catalogs.get(key) ?? fallback
+  }
+
+  function stateFromCatalog(catalog) {
+    const commands = catalog?.commands
+    if (!Array.isArray(commands) || commands.length === 0) return undefined
+    const advertised = commands.filter((command) => command?.execution === 'protocol')
+    if (advertised.length === 0) return undefined
+    const tui = commands.filter((command) => command?.execution !== 'protocol')
+    try {
+      return createCatalogState({
+        provider: 'opencode',
+        sessionId: catalog.sessionId,
+        advertised,
+        tui,
+        version: catalog.version,
+      })
+    } catch {
+      return undefined
+    }
+  }
+
+  function recordReason(key, reason) {
+    reasons.set(key, reason)
+    reasonAt.set(key, Date.now())
+  }
+
+  function clearReason(key) {
+    reasons.delete(key)
+    reasonAt.delete(key)
+  }
+
+  function blockedReason(key) {
+    if (heldLease(key) !== undefined) return undefined
+    const reason = reasons.get(key)
+    if (reason === undefined) return undefined
+    const at = reasonAt.get(key) ?? 0
+    if (Date.now() - at < REASON_RETRY_COOLDOWN_MS) return reason
+    // A transient startup failure should get another lazy attempt rather than
+    // sticking the key as catalog-only for the life of the provider.
+    clearReason(key)
+    return undefined
   }
 
   function heldLease(key) {
@@ -166,6 +214,7 @@ export function createManagedOpencodeBridge(options = {}) {
       password: typeof handle?.password === 'string' ? handle.password : undefined,
       token: typeof handle?.token === 'string' ? handle.token : undefined,
       version: typeof handle?.version === 'string' ? handle.version : undefined,
+      ...(handle?.headers && typeof handle.headers === 'object' ? { headers: handle.headers } : {}),
       owned,
       release() {
         if (releasePromise !== undefined) return releasePromise
@@ -174,6 +223,7 @@ export function createManagedOpencodeBridge(options = {}) {
           if (typeof handle.close === 'function') await handle.close()
           else if (typeof handle.stop === 'function') await handle.stop()
           else if (typeof handle.release === 'function') await handle.release()
+          else throw new Error('owned OpenCode server handle has no close, stop, or release')
         })()
         return releasePromise
       },
@@ -238,6 +288,9 @@ export function createManagedOpencodeBridge(options = {}) {
       ...(typeof lease.version === 'string' && lease.version.length > 0
         ? { version: lease.version }
         : {}),
+      ...(lease.headers && typeof lease.headers === 'object'
+        ? { headers: lease.headers }
+        : {}),
       ...extra,
     }
   }
@@ -253,14 +306,28 @@ export function createManagedOpencodeBridge(options = {}) {
       const found = await leaseFor({ ...context, signal })
       lease = found.lease
       const catalog = await inner.loadCatalog(provider, signal, withServer(context, lease))
+      const state = stateFromCatalog(catalog)
+      if (state !== undefined) states.set(key, state)
+      else states.delete(key)
       catalogs.set(key, catalog)
-      reasons.delete(key)
+      clearReason(key)
       hold(key, lease, 'catalog')
       return catalog
     } catch (error) {
-      if (lease !== undefined) await discardLease(key, lease)
+      if (lease !== undefined) {
+        try {
+          await discardLease(key, lease)
+        } catch {
+          /* the manager retains failed cleanup for dispose/retry */
+        }
+      }
+      if (signal?.aborted === true) {
+        // A caller cancellation is not a server failure for the next waiter.
+        return stateFor(key)
+      }
       const reason = sanitizeReason(error, [lease?.password])
-      reasons.set(key, reason)
+      recordReason(key, reason)
+      states.delete(key)
       catalogs.set(key, fallback)
       logger?.warn?.(`llm-cli: OpenCode server unavailable; catalog-only: ${reason}`)
       return fallback
@@ -272,15 +339,15 @@ export function createManagedOpencodeBridge(options = {}) {
     if (input.server !== undefined) {
       return inner.ensureSession({ ...input, catalog: stateFor(key) })
     }
-    if (heldLease(key) === undefined && reasons.has(key)) {
-      throw catalogOnlyError(reasons.get(key))
-    }
+    const blocked = blockedReason(key)
+    if (blocked !== undefined) throw catalogOnlyError(blocked)
     let found
     try {
       found = await leaseFor(input)
     } catch (error) {
+      if (input.signal?.aborted === true) throw error
       const reason = reasons.get(key) ?? sanitizeReason(error)
-      reasons.set(key, reason)
+      recordReason(key, reason)
       throw catalogOnlyError(reason)
     }
     try {
@@ -302,15 +369,15 @@ export function createManagedOpencodeBridge(options = {}) {
     if (input.server !== undefined) {
       return inner.runCommand({ ...input, catalog: stateFor(key) })
     }
-    if (heldLease(key) === undefined && reasons.has(key)) {
-      throw catalogOnlyError(reasons.get(key))
-    }
+    const blocked = blockedReason(key)
+    if (blocked !== undefined) throw catalogOnlyError(blocked)
     let found
     try {
       found = await leaseFor(input)
     } catch (error) {
+      if (input.signal?.aborted === true) throw error
       const reason = reasons.get(key) ?? sanitizeReason(error)
-      reasons.set(key, reason)
+      recordReason(key, reason)
       throw catalogOnlyError(reason)
     }
     if (found.acquired) hold(key, found.lease, 'command')
@@ -331,16 +398,60 @@ export function createManagedOpencodeBridge(options = {}) {
     return inner.preflightCommand({ ...input, catalog: stateFor(key) })
   }
 
+  function refreshCatalog({ dshSessionId, update } = {}) {
+    const id = typeof dshSessionId === 'string' ? dshSessionId : ''
+    let key
+    for (const candidate of new Set([...states.keys(), ...catalogs.keys()])) {
+      try {
+        if (JSON.parse(candidate)[0] === id) {
+          key = candidate
+          break
+        }
+      } catch {
+        /* ignore malformed non-host keys */
+      }
+    }
+    const state = key === undefined ? undefined : states.get(key)
+    if (state === undefined || typeof state.refreshFromUpdate !== 'function') {
+      return inner.refreshCatalog({ dshSessionId, update })
+    }
+    const refreshed = state.refreshFromUpdate(update)
+    catalogs.set(key, state.catalog ?? refreshed)
+    clearReason(key)
+    return state.catalog ?? refreshed
+  }
+
   function dispose() {
     if (disposalPromise !== undefined) return disposalPromise
-    disposalPromise = (async () => {
+    const run = (async () => {
       const entries = [...holds.values()]
       holds.clear()
-      await Promise.allSettled(entries.map((entry) => entry.lease.release()))
+      const failures = []
+      const results = await Promise.allSettled(entries.map((entry) => entry.lease.release()))
+      for (const result of results) {
+        if (result.status === 'rejected') failures.push(result.reason)
+      }
       if (manager !== undefined && typeof manager.dispose === 'function') {
-        await manager.dispose()
+        try {
+          await manager.dispose()
+        } catch (error) {
+          failures.push(error)
+        }
+      }
+      if (failures.length > 0) {
+        const error = new Error(
+          `OpenCode managed host disposal left ${failures.length} cleanup failure(s): `
+          + failures.map((failure) => sanitizeReason(failure)).join('; '),
+        )
+        error.errors = failures
+        throw error
       }
     })()
+    const wrapped = run.catch((error) => {
+      disposalPromise = undefined
+      throw error
+    })
+    disposalPromise = wrapped
     return disposalPromise
   }
 
@@ -352,7 +463,7 @@ export function createManagedOpencodeBridge(options = {}) {
     ensureSession,
     runCommand,
     preflightCommand,
-    refreshCatalog: inner.refreshCatalog,
+    refreshCatalog,
     dispose,
   }
 }
