@@ -125,6 +125,14 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
   const map = createSessionMap({ file, ...(now ? { now } : {}) })
 
   return {
+    /**
+     * The C3 store itself. The command bridge injects it into `createOmpBridge`
+     * so a turn's newly captured CLI id is visible to the next command without
+     * waiting for a file re-read. Exposed read/write; callers still go through
+     * this module for plan/commit semantics.
+     */
+    map,
+
     get(dshSessionId) {
       return map.get(dshSessionId, OMP_PROVIDER)
     },

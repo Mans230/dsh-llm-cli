@@ -10,6 +10,7 @@
  */
 
 import { confirmDestructive, sanitizeCommandInput } from './safety.js'
+import { withSessionLock } from './session-lock.js'
 
 /** Maximum number of characters returned in a command result. */
 const MAX_TEXT = 12000
@@ -71,6 +72,26 @@ function resultText(result) {
   if (typeof result === 'string') return result
   if (result !== null && typeof result === 'object' && typeof result.text === 'string') {
     return result.text
+  }
+  return ''
+}
+
+/**
+ * The DSH session id a command writes for. This mirrors `dshSessionIdOf` in
+ * `providers/omp.js` (agent session id first, then the agent id) so the command
+ * takes the same `withSessionLock` slot as the OMP turn adapter, which locks on
+ * the DSH `options.sessionId`. Keep the candidate order in sync.
+ */
+function dshSessionIdOf(agent) {
+  const candidates = [
+    agent?.session?.id,
+    agent?.session?.header?.id,
+    agent?.session?.sessionId,
+    agent?.sessionId,
+    agent?.id,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
   }
   return ''
 }
@@ -140,13 +161,21 @@ export function createCommandHandler({ providers, sessions, confirm = async () =
         }
 
         // A destructive command is approved before the session is touched.
+        // Confirmation may wait on a human, so it stays outside the write
+        // lock; only the CLI writer below can interleave with a turn.
         if (!(await confirmDestructive(confirm, nameOf(command)))) {
           return errorResult('Command cancelled.')
         }
 
-        await bridge.ensureSession({ provider, agent, signal })
-        const result = await bridge.runCommand({ provider, command, rawInput, agent, signal })
-        return mapRunResult(result, command)
+        // One writer per DSH session. The OMP turn adapter holds the same
+        // `withSessionLock` slot for the whole turn, so a command and a turn
+        // never append to one CLI transcript at the same time.
+        const sessionId = dshSessionIdOf(agent)
+        return await withSessionLock(sessionId, async () => {
+          await bridge.ensureSession({ provider, agent, signal })
+          const result = await bridge.runCommand({ provider, command, rawInput, agent, signal })
+          return mapRunResult(result, command)
+        })
       } catch (cause) {
         // The handler is the boundary: provider, PTY, and confirmation errors
         // all become an error result instead of escaping into the host.

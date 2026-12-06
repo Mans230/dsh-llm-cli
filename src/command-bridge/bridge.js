@@ -26,6 +26,12 @@ import { registerForAgent } from './register.js'
 /** Provider catalogs are cached for the same five minutes as the model list. */
 const CATALOG_TTL_MS = 5 * 60 * 1000
 const DEFAULT_PTY_TIMEOUT_MS = 120 * 1000
+/**
+ * A catalog load must never hold up agent creation indefinitely. The load is
+ * fire-and-forget from `agent/created`, and this bounds how long it may linger
+ * before the attempt is abandoned and reported.
+ */
+const DEFAULT_CATALOG_TIMEOUT_MS = 10 * 1000
 const CONFIRM_APPROVE = 'Run'
 const CONFIRM_REJECT = 'Cancel'
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g
@@ -144,6 +150,8 @@ function createUserQuestionConfirm(userQuestions) {
  * @param {(agent: object, message: string, signal?: AbortSignal) => Promise<boolean>} [options.confirm]
  *   explicit confirmation seam, used instead of `userQuestions`.
  * @param {object} [options.catalogCache] injectable C2 cache.
+ * @param {number} [options.catalogTimeoutMs] bound on one catalog load; a load
+ *   that takes longer is aborted and logged. `0` disables the bound.
  * @param {number} [options.ptyTimeoutMs] default timeout for `bridge.pty`.
  * @returns {object} the bridge lifecycle handle.
  */
@@ -153,6 +161,7 @@ export function createCommandBridge({
   providers = {},
   confirm,
   catalogCache,
+  catalogTimeoutMs = DEFAULT_CATALOG_TIMEOUT_MS,
   ptyTimeoutMs = DEFAULT_PTY_TIMEOUT_MS,
 } = {}) {
   if (ctx === null || typeof ctx !== 'object') {
@@ -191,6 +200,40 @@ export function createCommandBridge({
       () => pending.delete(promise),
     )
     return promise
+  }
+
+  /**
+   * Race one catalog read against the dispatch bound. The controller is
+   * aborted on timeout so the provider stops spawning or reading; the caller's
+   * generation check still decides whether the failure is reported.
+   */
+  function boundedCatalogLoad(load, controller, provider) {
+    const limit = catalogTimeoutMs
+    if (!Number.isFinite(limit) || limit <= 0) return load
+    return new Promise((resolve, reject) => {
+      let timer
+      const fail = (error) => {
+        if (timer !== undefined) clearTimeout(timer)
+        reject(error)
+      }
+      timer = setTimeout(() => {
+        const error = new Error(
+          `loading the ${providerLabel(provider)} catalog exceeded ${limit}ms`,
+        )
+        error.name = 'TimeoutError'
+        controller.abort(error)
+        fail(error)
+      }, limit)
+      // Deliberately ref'd: the bound is what settles a load that would
+      // otherwise leave the caller waiting forever.
+      load.then(
+        (value) => {
+          if (timer !== undefined) clearTimeout(timer)
+          resolve(value)
+        },
+        (error) => fail(error),
+      )
+    })
   }
 
   /** Resolve a provider bridge that can answer the whole command contract. */
@@ -321,10 +364,14 @@ export function createCommandBridge({
     try {
       const context = { agent: state.agent, sessionId: state.agent.id, cwd: cwdOf(state.agent) }
       const key = catalogCacheKey(bridge, provider, context)
-      const catalog = await cache.get(
-        key,
-        (_key, signal) => bridge.loadCatalog(provider, signal, context),
-        controller.signal,
+      const catalog = await boundedCatalogLoad(
+        cache.get(
+          key,
+          (_key, signal) => bridge.loadCatalog(provider, signal, context),
+          controller.signal,
+        ),
+        controller,
+        provider,
       )
       if (disposed || state.disposed || state.generation !== generation) return
       const dispose = registerForAgent(state.agent, {
@@ -413,7 +460,12 @@ export function createCommandBridge({
     }
   }
 
-  const onCreated = (payload) => attachAgent(payload?.agent)
+  // DSH dispatches `agent/created` serially. A slow catalog must not hold up
+  // agent creation, so the attach runs detached; when the catalog (or the
+  // bounded timeout) settles, registration publishes through `commands/change`.
+  const onCreated = (payload) => {
+    void attachAgent(payload?.agent)
+  }
   const onDisposed = (payload) => detachAgent(payload?.agent, 'agent disposed')
 
   const offCreated = ctx.on('agent/created', onCreated)
@@ -422,6 +474,9 @@ export function createCommandBridge({
   async function dispose() {
     if (disposed) return
     disposed = true
+    // Clear the side table up front: even a caller that fails or hangs while
+    // detaching must not leave a disposed bridge reachable for this context.
+    if (commandBridges.get(ctx) === handle) commandBridges.delete(ctx)
     offCreated?.()
     offDisposed?.()
     const live = [...states.keys()]
@@ -441,9 +496,12 @@ export function createCommandBridge({
     }
   }
 
-  return {
+  const handle = {
     providers,
     pty,
+    // Shared C2 cache; the host passes it to a provider bridge so a catalog
+    // loaded for the menu is the same one a command validates against.
+    catalogCache: cache,
     services: { agents, terminals, sessions, userQuestions },
     attachAgent,
     detachAgent,
@@ -453,4 +511,5 @@ export function createCommandBridge({
     dispose,
     get disposed() { return disposed },
   }
+  return handle
 }

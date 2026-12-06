@@ -40,6 +40,7 @@ import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 import { acquireSessionLock } from './src/command-bridge/session-lock.js'
 import { createOmpSessions, defaultOmpSessionRoot } from './src/command-bridge/providers/omp-session.js'
+import { createOmpBridge, createOmpCatalogLoader } from './src/command-bridge/providers/omp.js'
 import { defaultSessionMapFile } from './src/command-bridge/session-map.js'
 import { createCommandBridge, setCommandBridge } from './src/command-bridge/bridge.js'
 
@@ -7812,17 +7813,57 @@ export function apply(ctx, config) {
   // The slash-command bridge is deliberately last: a missing host service
   // disables only the bridge and must never take the routes down with it.
   if (normalized.commandBridge) {
+    let commandBridge
     try {
-      const commandBridge = createCommandBridge({ ctx, logger: ctx.logger })
+      commandBridge = createCommandBridge({ ctx, logger: ctx.logger })
+
+      const ompRoute = normalized.providers.omp
+      if (ompRoute) {
+        // The provider bridge and the menu share the route's binary, shim
+        // prefix, and cwd. The same spawn path keeps a Windows `.cmd` shim
+        // launchable from both sides.
+        const ompSpawn = (_bin, args, options) => spawnCommand(ompRoute, args, options)
+        const loadCatalog = createOmpCatalogLoader({
+          bin: ompRoute.bin,
+          spawn: ompSpawn,
+          cwd: normalized.cwd,
+        })
+        // Lazy on purpose: this is the same C3 map instance the OMP turn
+        // adapter writes, but touching it would read the host's session file
+        // on a mount that never selects OMP.
+        const ompSessionMap = {
+          get: (dshSessionId, provider) => adapter.ompSessions.map.get(dshSessionId, provider),
+          set: (ref) => adapter.ompSessions.map.set(ref),
+          remove: (dshSessionId, provider) => adapter.ompSessions.map.remove(dshSessionId, provider),
+          resetWatermark: (dshSessionId, provider) => adapter.ompSessions.map.resetWatermark(dshSessionId, provider),
+          load: () => adapter.ompSessions.map.load(),
+        }
+        commandBridge.registerProvider('omp', createOmpBridge({
+          loadCatalog,
+          spawn: ompSpawn,
+          catalogCache: commandBridge.catalogCache,
+          sessionMap: ompSessionMap,
+          sessionDir: normalized.sessionDir,
+          bin: ompRoute.bin,
+        }))
+      }
+
       setCommandBridge(ctx, commandBridge)
-      ctx.effect?.(() => () => {
-        setCommandBridge(ctx, undefined)
-        return commandBridge.dispose()
-      })
+      if (typeof ctx.effect !== 'function') {
+        throw new Error('command bridge: the plugin context does not expose effect()')
+      }
+      // A bridge without this effect could never be torn down. If registering
+      // the effect throws, the catch disposes the bridge and clears its map
+      // entry instead of leaking listeners and registrations.
+      ctx.effect(() => () => commandBridge.dispose())
       ctx.logger?.info?.(
         `llm-cli: command bridge ready (${Object.keys(commandBridge.providers).length} provider bridges)`,
       )
     } catch (error) {
+      if (commandBridge !== undefined) {
+        void commandBridge.dispose().catch(() => {})
+      }
+      setCommandBridge(ctx, undefined)
       ctx.logger?.warn?.(
         `llm-cli: command bridge disabled: ${String(error?.message ?? error)}`,
       )
