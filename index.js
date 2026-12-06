@@ -4140,7 +4140,11 @@ class CliAdapter {
         ? await this.loadOmpModelInfo().then(() => Object.keys(this.ompModelInfo?.byModel ?? {}).length > 0)
         : undefined
       const linkStatuses = this.signIn && specs.length > 0
-        ? await this.signIn.statuses(id).catch(() => [])
+        ? typeof this.signIn.statuses === 'function'
+          ? await this.signIn.statuses(id).catch(() => [])
+          : await Promise.all(specs.map((spec) =>
+              this.signIn.status(id, spec.id).catch(() => ({ signedIn: null, error: '' })),
+            ))
         : []
       const signedIn = route.signedInFromCatalog
         ? catalogSignedIn
