@@ -1715,6 +1715,27 @@ export function createHermesBridge(options = {}) {
     }))
   }
 
+  /**
+   * Catalog/capability preflight for the handler. Resolves the command from the
+   * configured catalog and checks only the runner capability: no headless
+   * spawn, session creation, or mapping write.
+   */
+  async function preflightCommand(input = {}) {
+    normalizeProvider(input.provider)
+    const state = configuredState(input)
+    if (typeof state.assertRunnable !== 'function') {
+      throw new TypeError('Hermes command bridge: the catalog state must expose assertRunnable()')
+    }
+    const invocation = parseInvocation(input.command, input.rawInput)
+    if (invocation.name === '') {
+      throw new Error('Hermes command bridge: a command name is required')
+    }
+    const entry = state.assertRunnable(invocation.name)
+    // `driver` is the routing authority: `history` is protocol-classified but
+    // PTY-driven, so an `execution` check would miss it.
+    if (entry.driver === 'pty') assertPtyRunner(entry)
+  }
+
   async function runHeadlessCommand({ entry, rawInput, agent, signal, ref }) {
     const args = buildHermesHeadlessArgs({
       name: entry.name,
@@ -1780,15 +1801,27 @@ export function createHermesBridge(options = {}) {
     return result
   }
 
-  async function runPtyCommand({ entry, rawInput, agent, signal, ref }) {
+  /**
+   * Catalog/capability gate shared by preflight and direct dispatch. It never
+   * spawns, writes, or creates a session: it only proves this command can be
+   * typed into a TUI-aware runner.
+   */
+  function assertPtyRunner(entry) {
     if (!isTuiAwarePty(pty)) {
       throw new Error(
-        `Hermes command "/${entry.name}" needs a TUI-aware PTY runner (pty.tui === true)`,
+        `Hermes command "/${entry.name}" needs a TUI-aware PTY runner (pty.tui === true) `
+        + 'that launches `hermes --tui --resume <id>`; refusing to type the command into a shell',
       )
     }
     if (terminalType === undefined) {
-      throw new Error('Hermes PTY bridge: options.terminalType is required')
+      throw new Error(
+        'Hermes PTY bridge: options.terminalType is required; it is never guessed from the platform',
+      )
     }
+  }
+
+  async function runPtyCommand({ entry, rawInput, agent, signal, ref }) {
+    assertPtyRunner(entry)
     const text = buildQuery(entry.name, rawInput)
     const outcome = await pty.run(agent, {
       type: terminalType,
@@ -1830,20 +1863,7 @@ export function createHermesBridge(options = {}) {
 
     // Pickers and editors cannot be relayed. Do not open a session or spawn.
     if (entry.driver === 'interactive') return interactiveResult(entry.name, '', maxOutput)
-    if (entry.driver === 'pty') {
-      if (!isTuiAwarePty(pty)) {
-        throw new Error(
-          `Hermes command "/${entry.name}" needs a TUI-aware PTY runner `
-          + '(pty.tui === true) that launches `hermes --tui --resume <id>`; '
-          + 'refusing to type the command into a shell',
-        )
-      }
-      if (terminalType === undefined) {
-        throw new Error(
-          'Hermes PTY bridge: options.terminalType is required; it is never guessed from the platform',
-        )
-      }
-    }
+    if (entry.driver === 'pty') assertPtyRunner(entry)
 
     const dshSessionId = resolveDshSessionId(input)
     return serialize(dshSessionId, async () => {
@@ -1885,6 +1905,7 @@ export function createHermesBridge(options = {}) {
     loadCatalog: options.loadCatalog ?? loadCatalog,
     runCommand,
     ensureSession,
+    preflightCommand,
     refreshCatalog(update) {
       if (typeof baseState.refreshFromUpdate !== 'function') {
         throw new Error('Hermes command bridge: the injected catalog state cannot refresh')
