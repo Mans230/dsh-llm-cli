@@ -8,6 +8,10 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Fixed
 
+- List Hermes models from its own picker catalog (`cache/model_catalog.json`)
+  for the configured provider, so the picker offers every curated model instead
+  of only the configured default; the CLI listing remains the fallback when no
+  catalog exists.
 - Attribute provider failures instead of blaming the harness: Hermes errors now
   name the pinned `model.provider` and give the `hermes auth add <provider>`
   command when its stored sign-in expired; an OpenCode "Workspace access denied"

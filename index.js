@@ -2771,6 +2771,61 @@ function readHermesConfig(route) {
   return null
 }
 
+/** Hermes' own curated model catalog, written by its interactive picker. */
+function readHermesModelCatalog(route) {
+  const config = readHermesConfig(route)
+  const roots = []
+  // An explicitly configured file owns its sibling cache; otherwise search the
+  // standard Hermes homes.
+  if (typeof route.configPath === 'string' && route.configPath.length > 0) {
+    roots.push(dirname(route.configPath))
+  } else {
+    if (config?.path) roots.push(dirname(config.path))
+    if (typeof process.env.HERMES_HOME === 'string' && process.env.HERMES_HOME.length > 0) roots.push(process.env.HERMES_HOME)
+    if (process.env.LOCALAPPDATA) roots.push(join(process.env.LOCALAPPDATA, 'hermes'))
+    roots.push(profilePath('.hermes'))
+  }
+  for (const root of roots) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(root, 'cache', 'model_catalog.json'), 'utf8'))
+      const providers = parsed?.providers
+      if (providers && typeof providers === 'object') return { providers, config }
+    } catch {
+      /* no catalog here */
+    }
+  }
+  return { providers: null, config }
+}
+
+/**
+ * Every model Hermes' own picker offers for the configured provider. The
+ * catalog ids are the CLI's `-m` ids; a bare configured default is mapped to
+ * its provider-qualified entry so the selected model stays in the list.
+ */
+function readHermesModelList(route) {
+  const { providers, config } = readHermesModelCatalog(route)
+  const configured = config?.modelProvider || route.provider
+  const source = providers && (configured ? providers[configured] : undefined)
+  const groups = source ? [source] : Object.values(providers ?? {})
+  const ids = []
+  for (const group of groups) {
+    for (const model of Array.isArray(group?.models) ? group.models : []) {
+      if (typeof model?.id === 'string' && model.id.length > 0 && !ids.includes(model.id)) ids.push(model.id)
+    }
+  }
+  const fallback = config?.modelDefault ?? route.defaultModel
+  if (fallback) {
+    const qualified = ids.find((id) => id === fallback || id.endsWith(`/${fallback}`))
+    if (qualified && !ids.includes(fallback)) {
+      // Keep the exact configured id selectable even when the catalog qualifies it.
+      ids.unshift(fallback)
+    } else if (!qualified && !ids.includes(fallback)) {
+      ids.unshift(fallback)
+    }
+  }
+  return ids
+}
+
 /**
  * `hermes config get model.default --json` prints the configured default as a
  * JSON string. Older releases may print the raw YAML scalar instead, so both
@@ -3692,17 +3747,11 @@ class CliAdapter {
     const route = this.config.providers[provider]
     if (!route) return []
     if (provider === 'hermes' && modelEntries(route.models).length === 0) {
-      // The profile config already names the default model and its provider.
-      // Read it directly: `hermes config get` costs several seconds per picker
-      // refresh, while the file is local and authoritative. The CLI probe below
-      // remains the fallback when the file is absent or unparsable.
+      // The provider's own picker catalog is the richest non-interactive
+      // source; it is read by `readModels` below without spawning the CLI.
       const config = readHermesConfig(route)
       if (config?.modelProvider && !route.provider) route.provider = config.modelProvider
-      const [id] = config?.modelDefault ? parseHermesModelList(JSON.stringify(config.modelDefault)) : []
-      if (id) {
-        if (!route.defaultModel) route.defaultModel = id
-        return [{ provider, id, name: id }]
-      }
+      if (config?.modelDefault && !route.defaultModel) route.defaultModel = config.modelDefault
     }
     if (provider === 'omp') {
       await this.loadOmpModelInfo()
@@ -3742,6 +3791,19 @@ class CliAdapter {
         ids = await route.readModels()
       } catch (error) {
         this.ctx.logger?.warn?.(`llm-cli: could not read the model list for route "${provider}"`)
+      }
+      // A disk catalog that has no answer for this profile leaves the CLI's
+      // own listing as the fallback, exactly as before.
+      if (ids.length === 0 && Array.isArray(route.listArgs)) {
+        try {
+          const { code, stdout } = await runCapture(route, route.listArgs, {
+            cwd: this.config.cwd,
+            timeoutMs: 30000,
+          })
+          if (code === 0) ids = route.parseList ? route.parseList(stdout) : []
+        } catch {
+          /* the disk reader already had its chance */
+        }
       }
     } else {
       try {
@@ -6874,6 +6936,12 @@ function normalizeConfig(raw) {
       // `hermes chat --image` takes one path; a larger configured limit would
       // accept images that are never sent.
       merged.imageLimit = 1
+      // Hermes keeps its picker catalog on disk; read it instead of assuming
+      // the configured default is the only model.
+      const hermesConfig = readHermesConfig(merged)
+      if (!merged.provider && hermesConfig?.modelProvider) merged.provider = hermesConfig.modelProvider
+      if (!merged.defaultModel && hermesConfig?.modelDefault) merged.defaultModel = hermesConfig.modelDefault
+      if (typeof override?.readModels !== 'function') merged.readModels = () => readHermesModelList(merged)
     }
     providers[id] = merged
   }
