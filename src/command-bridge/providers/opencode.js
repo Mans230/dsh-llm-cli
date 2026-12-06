@@ -1376,20 +1376,19 @@ function messageTime(message) {
 }
 
 /**
- * Assistant messages that belong to this dispatch, newest first.
+ * Messages that belong to this dispatch, newest first.
  *
  * A small skew allowance keeps a just-created message from being dropped, but
  * an old message is never accepted as this command's output. If every timed
- * assistant message predates the dispatch, the output is unknown. Without
- * timestamps the probe's newest-first ordering is the only evidence available.
+ * message predates the dispatch, the output is unknown. Without timestamps the
+ * probe's newest-first ordering is the only evidence available.
  */
-function freshAssistantEntries(payload, dispatchAt) {
-  const assistants = extractMessageList(payload)
-    .filter((message) => String(messageRole(message) ?? '').toLowerCase() === 'assistant')
-  if (assistants.length === 0) return []
+function freshEntries(payload, dispatchAt, predicate) {
+  const candidates = extractMessageList(payload).filter(predicate)
+  if (candidates.length === 0) return []
 
   const timed = []
-  for (const message of assistants) {
+  for (const message of candidates) {
     const time = messageTime(message)
     if (time !== undefined) timed.push({ message, time })
   }
@@ -1399,7 +1398,24 @@ function freshAssistantEntries(payload, dispatchAt) {
       .filter((entry) => entry.time >= dispatchAt - 2_000)
       .sort((left, right) => right.time - left.time)
   }
-  return assistants.map((message) => ({ message }))
+  return candidates.map((message) => ({ message }))
+}
+
+function freshAssistantEntries(payload, dispatchAt) {
+  return freshEntries(
+    payload,
+    dispatchAt,
+    (message) => String(messageRole(message) ?? '').toLowerCase() === 'assistant',
+  )
+}
+
+/** Fresh non-user messages, including `type: 'compaction'` status messages. */
+function freshNonUserEntries(payload, dispatchAt) {
+  return freshEntries(
+    payload,
+    dispatchAt,
+    (message) => String(messageRole(message) ?? '').toLowerCase() !== 'user',
+  )
 }
 
 /** Newest assistant text created at or after the dispatch timestamp. */
@@ -1416,9 +1432,11 @@ function newestAssistantText(payload, dispatchAt) {
  *
  * The `/compact` endpoint accepts the request before it knows whether the
  * summarization worked. A 200 response can still carry an explicit provider
- * failure (body state/text or a fresh assistant message/part). Only narrow,
- * explicit signals are treated as failures so ordinary prose and stale output
- * are never reported as a failed compaction.
+ * failure. OpenCode v2.4.2 reports it as a fresh message
+ * `{ type: 'compaction', status: 'failed', error: { message } }`, so failures
+ * are classified on every fresh non-user message, not only assistant replies.
+ * Only narrow, explicit signals qualify so ordinary prose, unrelated tool
+ * errors and stale output are never reported as a failed compaction.
  * ------------------------------------------------------------------------- */
 
 const COMPACT_FAILURE_STATES = new Set([
@@ -1459,10 +1477,35 @@ function compactFailureText(value) {
   return undefined
 }
 
+function messageTypeKey(message) {
+  const type = firstString(message?.type, message?.info?.type, message?.message?.type)
+  return type === undefined ? undefined : type.toLowerCase()
+}
+
+/** The v2.4.2 failure/status carrier (`{ type: 'compaction', ... }`). */
+function isCompactionMessage(message) {
+  return messageTypeKey(message) === 'compaction'
+}
+
 /**
- * Read a single compact-shaped node for an explicit failure.
+ * A narrow `error` field check: only a non-empty string or a non-empty object
+ * is a failure. Empty strings, `0`, `false`, `true`, and `{}` are ignored.
+ */
+function compactErrorDetail(error) {
+  if (typeof error === 'string') {
+    const text = error.trim()
+    return text.length > 0 ? text : undefined
+  }
+  if (!error || typeof error !== 'object') return undefined
+  if (Array.isArray(error)) return error.length > 0 ? COMPACT_FAILURE_FALLBACK : undefined
+  if (Object.keys(error).length === 0) return undefined
+  return firstString(error.message, error.text, error.detail, error.reason) ?? COMPACT_FAILURE_FALLBACK
+}
+
+/**
+ * Read a single compaction-shaped node for an explicit failure.
  *
- * Narrow by design: only an `error` field, `success === false`, a failure
+ * Narrow by design: only a non-empty `error`, `success === false`, a failure
  * `status`/`state`, or failure-prefixed CLI text qualify.
  */
 function compactNodeFailure(value) {
@@ -1470,19 +1513,10 @@ function compactNodeFailure(value) {
   if (textFailure !== undefined) return textFailure
   if (!value || typeof value !== 'object') return undefined
 
-  const error = value.error
-  if (error !== undefined && error !== null && error !== false) {
-    const detail = firstString(
-      typeof error === 'string' ? error : undefined,
-      error?.message,
-      error?.text,
-      error?.detail,
-      value.errorText,
-      value.message,
-      value.reason,
-      value.detail,
-    )
-    return detail ?? COMPACT_FAILURE_FALLBACK
+  const errorDetail = compactErrorDetail(value.error)
+  if (errorDetail !== undefined) {
+    return firstString(errorDetail, value.errorText, value.message, value.reason, value.detail)
+      ?? COMPACT_FAILURE_FALLBACK
   }
 
   if (value.success === false) {
@@ -1509,7 +1543,7 @@ function compactNodeFailure(value) {
   return undefined
 }
 
-/** Depth-bounded walk over a compact response/message shape. */
+/** Depth-bounded full walk, for the response body or a compaction message. */
 function findCompactFailure(value, depth = 0, seen = new Set()) {
   if (value === null || value === undefined || depth > 6) return undefined
   if (typeof value !== 'object') return compactFailureText(value)
@@ -1542,6 +1576,78 @@ function findCompactFailure(value, depth = 0, seen = new Set()) {
     if (failure !== undefined) return failure
   }
   return undefined
+}
+
+/** Text-only failure check for an assistant message (no tool-state fields). */
+function compactNodeTextFailure(value) {
+  if (typeof value === 'string') return compactFailureText(value)
+  if (!value || typeof value !== 'object') return undefined
+  const prefixed = firstString(
+    value.text,
+    value.message,
+    typeof value.content === 'string' ? value.content : undefined,
+    value.content?.text,
+    value.summary?.text,
+    typeof value.summary === 'string' ? value.summary : undefined,
+    value.reason,
+    value.detail,
+  )
+  if (prefixed !== undefined) {
+    const text = prefixed.trim()
+    if (COMPACT_FAILURE_TEXT.test(text)) return text
+  }
+  return undefined
+}
+
+function findCompactTextFailure(value, depth = 0, seen = new Set()) {
+  if (value === null || value === undefined || depth > 6) return undefined
+  if (typeof value !== 'object') return compactFailureText(value)
+  if (seen.has(value)) return undefined
+  seen.add(value)
+
+  const direct = compactNodeTextFailure(value)
+  if (direct !== undefined) return direct
+
+  const candidates = [value.part, value.parts, value.content, value.message, value.summary]
+  if (Array.isArray(value)) candidates.push(...value)
+
+  for (const candidate of candidates) {
+    const failure = findCompactTextFailure(candidate, depth + 1, seen)
+    if (failure !== undefined) return failure
+  }
+  return undefined
+}
+
+/**
+ * Classify one fresh message.
+ *
+ * Only a compaction-typed message may fail on nested `status`/`state`/`error`
+ * fields. An assistant message is limited to message-level failure fields
+ * (`error`/`status`/`state`/`success`, including `info.*`) and
+ * failure-prefixed text, so an unrelated failed tool part cannot turn a
+ * successful compaction into an error.
+ */
+function compactMessageFailure(message) {
+  if (isCompactionMessage(message)) return findCompactFailure(message)
+
+  for (const node of [message, message?.info, message?.message]) {
+    if (!node || typeof node !== 'object') continue
+    const direct = compactNodeFailure(node)
+    if (direct !== undefined) return direct
+  }
+  return findCompactTextFailure(message)
+}
+
+/** A compaction message may carry the summary of a successful compaction. */
+function compactionMessageText(message) {
+  return firstString(
+    typeof message?.summary === 'string' ? message.summary : undefined,
+    message?.summary?.text,
+    message?.text,
+    typeof message?.content === 'string' ? message.content : undefined,
+    message?.content?.text,
+    typeof message?.message === 'string' ? message.message : undefined,
+  )
 }
 
 /** Explicit success text carried by the compact response body itself. */
@@ -1673,15 +1779,25 @@ async function runHttpCompact({ server, ref, signal, timeoutMs, now }) {
   }
 
   if (messages !== undefined) {
-    for (const entry of freshAssistantEntries(messages, dispatchAt)) {
-      const failure = findCompactFailure(entry.message)
+    for (const entry of freshNonUserEntries(messages, dispatchAt)) {
+      const failure = compactMessageFailure(entry.message)
       if (failure !== undefined) {
         throw new Error(boundCommandText(scrubSecret(failure, server)))
       }
     }
   }
 
-  const text = messages === undefined ? undefined : newestAssistantText(messages, dispatchAt)
+  let text = messages === undefined ? undefined : newestAssistantText(messages, dispatchAt)
+  if (text === undefined && messages !== undefined) {
+    for (const entry of freshNonUserEntries(messages, dispatchAt)) {
+      if (!isCompactionMessage(entry.message)) continue
+      const summary = compactionMessageText(entry.message)
+      if (summary !== undefined) {
+        text = summary
+        break
+      }
+    }
+  }
   const successText = text ?? compactBodySuccessText(response.payload)
   return { text: boundCommandText(successText ?? 'Compact completed.'), status: 'completed' }
 }

@@ -567,6 +567,178 @@ test('compact does not treat a stale failure message as this dispatch', async (t
   assert.equal(result.text, 'Compact completed.')
 })
 
+test('compact rejects the live v2.4.2 compaction failure message shape', async (t) => {
+  const wrappers = [
+    ['array', (messages) => messages],
+    ['data envelope', (messages) => ({ data: messages })],
+  ]
+  for (const [label, wrap] of wrappers) {
+    const server = await startFakeServer(({ req, res, url }) => {
+      if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+      if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+      if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+        return json(res, 200, wrap([
+          { id: 'msg_idle', type: 'idle', time: { created: Date.now() + 20 }, outcome: 'succeeded' },
+          {
+            id: 'msg_compaction',
+            type: 'compaction',
+            time: { created: Date.now() },
+            status: 'failed',
+            error: {
+              type: 'compaction.unavailable',
+              message: 'Nothing to compact yet',
+            },
+          },
+        ]))
+      }
+      return json(res, 404, { error: 'not found' })
+    })
+    t.after(() => server.close())
+
+    const bridge = createOpencodeBridge({
+      sessions: createMemorySessions([sessionRef()]),
+      server: serverHandle(server),
+      catalog: await makeCatalog(),
+    })
+
+    await assert.rejects(
+      () => bridge.runCommand({
+        provider: 'opencode',
+        command: { name: 'compact' },
+        rawInput: '',
+        agent: agentFor(),
+        signal: new AbortController().signal,
+      }),
+      (error) => {
+        assert.equal(error.message, 'Nothing to compact yet', `${label} shape`)
+        return true
+      },
+      `${label} shape`,
+    )
+  }
+})
+
+test('compact reads a message-level info.error failure', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [
+        {
+          info: {
+            role: 'assistant',
+            error: { message: 'Compaction failed: info error' },
+          },
+          parts: [],
+          time: { created: Date.now() },
+        },
+      ])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: 'opencode',
+      command: { name: 'compact' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
+    }),
+    (error) => {
+      assert.equal(error.message, 'Compaction failed: info error')
+      return true
+    },
+  )
+})
+
+test('compact success with an unrelated failed tool part stays success', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'text', text: 'Compaction completed successfully' },
+            {
+              type: 'tool',
+              tool: 'bash',
+              state: { status: 'error', error: 'command failed' },
+            },
+          ],
+          time: { created: Date.now() },
+        },
+      ])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  const result = await bridge.runCommand({
+    provider: 'opencode',
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'Compaction completed successfully')
+})
+
+test('compact ignores empty error values', async (t) => {
+  for (const emptyError of ['', {}, 0]) {
+    const server = await startFakeServer(({ req, res, url }) => {
+      if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+      if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+      if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+        return json(res, 200, [
+          {
+            role: 'assistant',
+            error: emptyError,
+            content: { type: 'text', text: 'Compaction completed successfully' },
+            time: { created: Date.now() },
+          },
+        ])
+      }
+      return json(res, 404, { error: 'not found' })
+    })
+    t.after(() => server.close())
+
+    const bridge = createOpencodeBridge({
+      sessions: createMemorySessions([sessionRef()]),
+      server: serverHandle(server),
+      catalog: await makeCatalog(),
+    })
+
+    const result = await bridge.runCommand({
+      provider: 'opencode',
+      command: { name: 'compact' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
+    })
+
+    assert.equal(result.status, 'completed')
+    assert.equal(result.text, 'Compaction completed successfully')
+  }
+})
+
 test('compact fails clearly when the dedicated route is absent', async (t) => {
   const server = await startFakeServer(({ res }) => json(res, 404, { error: 'not found' }))
   t.after(() => server.close())
