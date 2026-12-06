@@ -191,8 +191,17 @@ export function createCommandHandler({ providers, sessions, confirm = async () =
         // never append to one CLI transcript at the same time.
         const sessionId = dshSessionIdOf(agent)
         return await withSessionLock(sessionId, async () => {
+          const commandInput = { provider, command, rawInput, agent, signal }
+          // A provider may validate catalog eligibility and runner capability
+          // before the shared CLI session is created or refreshed. Running it
+          // here (after approval, inside the write lock) keeps a refused TUI
+          // command free of session/bootstrap side effects, consistently across
+          // providers. Providers without preflight keep the original order.
+          if (typeof bridge.preflightCommand === 'function') {
+            await bridge.preflightCommand(commandInput)
+          }
           await bridge.ensureSession({ provider, agent, signal })
-          const result = await bridge.runCommand({ provider, command, rawInput, agent, signal })
+          const result = await bridge.runCommand(commandInput)
           return mapRunResult(result, command)
         })
       } catch (cause) {

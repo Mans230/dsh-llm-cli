@@ -13,6 +13,7 @@ import {
   createOpencodeBridge,
   loadCatalog,
 } from '../src/command-bridge/providers/opencode.js'
+import { createCommandHandler } from '../src/command-bridge/handler.js'
 
 const CWD = process.cwd()
 const SESSION = 'ses_test000000000000000'
@@ -90,14 +91,17 @@ async function startFakeServer(handler, { password = PASSWORD } = {}) {
 
 function createMemorySessions(initial = []) {
   const store = new Map()
+  const writes = []
   const key = (dshSessionId, provider) => `${dshSessionId}\u0000${provider}`
   const sessions = {
+    writes,
     get(dshSessionId, provider) {
       const found = store.get(key(dshSessionId, provider))
       return found === undefined ? undefined : { ...found }
     },
     set(ref) {
       store.set(key(ref.dshSessionId, ref.provider), { ...ref })
+      writes.push({ ...ref })
     },
     removeForSession() {},
     resetWatermark() {},
@@ -106,6 +110,8 @@ function createMemorySessions(initial = []) {
     },
   }
   for (const ref of initial) sessions.set(ref)
+  // Seeding is not an operation; only report later writes.
+  writes.length = 0
   return sessions
 }
 
@@ -602,22 +608,205 @@ test('a PTY command without a TUI-aware runner fails instead of typing into a sh
   )
 })
 
-test('a generic PTY runner is rejected at construction', () => {
-  assert.throws(
-    () => createOpencodeBridge({
-      sessions: createMemorySessions(),
-      pty: { async run() {} },
-      terminalType: 'shell',
+test('a generic PTY runner is accepted at construction and refused per command', async () => {
+  const sessions = createMemorySessions([sessionRef()])
+  const pty = {
+    calls: 0,
+    async run() {
+      pty.calls += 1
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  // No terminal type is supplied: construction must still succeed so the
+  // catalog/menu can be registered while a TUI command is refused at dispatch.
+  const bridge = createOpencodeBridge({ sessions, pty, catalog: await makeCatalog() })
+  assert.equal(typeof bridge.preflightCommand, 'function')
+
+  await assert.rejects(
+    () => bridge.preflightCommand({
+      provider: 'opencode',
+      command: { name: 'help' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
     }),
-    /TUI-aware|pty\.tui/i,
+    /TUI-aware PTY runner/i,
+    'preflight refuses the affected command with an actionable error',
   )
-  assert.throws(
-    () => createOpencodeBridge({
-      sessions: createMemorySessions(),
-      pty: { tui: true, async run() {} },
+  assert.equal(pty.calls, 0, 'the generic runner is never invoked')
+  assert.equal(sessions.writes.length, 0, 'preflight writes no session mapping')
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: 'opencode',
+      command: { name: 'help' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
+    }),
+    /TUI-aware PTY runner/i,
+    'direct dispatch refuses the same command',
+  )
+  assert.equal(pty.calls, 0, 'direct refusal never invokes the runner')
+  assert.equal(sessions.writes.length, 0, 'direct refusal writes no session mapping')
+
+  // A TUI-aware runner without a terminal type is also constructible; the
+  // missing terminal type is a per-command error.
+  const noType = createOpencodeBridge({
+    sessions: createMemorySessions(),
+    pty: { tui: true, async run() {} },
+    catalog: await makeCatalog(),
+  })
+  await assert.rejects(
+    () => noType.preflightCommand({
+      provider: 'opencode',
+      command: { name: 'help' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
     }),
     /terminalType/i,
+    'the missing terminal type is refused before a session exists',
   )
+
+  // Blocked commands keep their own "Open in CLI" policy and do not require the
+  // TUI runner at preflight time.
+  await bridge.preflightCommand({
+    provider: 'opencode',
+    command: { name: 'clear' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+  const blocked = await bridge.runCommand({
+    provider: 'opencode',
+    command: { name: 'clear' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+  assert.equal(blocked.needsInput, true, 'a blocked command still asks for the user')
+  assert.match(blocked.text, /Open in CLI/i, 'a blocked command still points at the CLI')
+  assert.equal(pty.calls, 0, 'a blocked command never uses the runner')
+})
+
+test('the handler refuses a TUI command before ensureSession writes', async () => {
+  const sessions = createMemorySessions([sessionRef()])
+  const pty = {
+    calls: 0,
+    async run() {
+      pty.calls += 1
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  const bridge = createOpencodeBridge({ sessions, pty, catalog: await makeCatalog() })
+  const calls = { ensure: 0, run: 0 }
+  const provider = {
+    ...bridge,
+    async ensureSession(input) {
+      calls.ensure += 1
+      return bridge.ensureSession(input)
+    },
+    async runCommand(input) {
+      calls.run += 1
+      return bridge.runCommand(input)
+    },
+  }
+  const handler = createCommandHandler({ providers: { opencode: provider }, confirm: async () => true })
+
+  const result = await handler.run({
+    provider: 'opencode',
+    command: { name: 'help' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /TUI-aware PTY runner/i)
+  assert.equal(calls.ensure, 0, 'ensureSession is not called before preflight refuses')
+  assert.equal(calls.run, 0, 'runCommand is not called before preflight refuses')
+  assert.equal(sessions.writes.length, 0, 'the refusal writes no session mapping')
+  assert.equal(pty.calls, 0, 'the generic runner is never invoked')
+
+  // The same bridge still serves an unaffected interactive command.
+  const editor = await handler.run({
+    provider: 'opencode',
+    command: { name: 'editor' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+  assert.equal(editor.kind, 'success')
+  assert.match(editor.text, /Open in CLI/i)
+})
+
+test('server-configured OpenCode refuses a TUI command before creating a session', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'GET' && url.pathname === '/api/command') {
+      return json(res, 200, {
+        data: [
+          { name: 'init', description: 'guided AGENTS.md setup' },
+          { name: 'help', description: 'show help' },
+        ],
+      })
+    }
+    return json(res, 500, { error: 'unexpected request' })
+  })
+  t.after(() => server.close())
+
+  const sessions = createMemorySessions()
+  const pty = {
+    calls: 0,
+    async run() {
+      pty.calls += 1
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  const bridge = createOpencodeBridge({
+    sessions,
+    server: serverHandle(server),
+    pty,
+  })
+
+  // This is what the host menu load does on agent attach. It must populate the
+  // in-memory catalog used by preflight without creating a session.
+  const handle = serverHandle(server)
+  await bridge.loadCatalog('opencode', undefined, {
+    agent: agentFor(),
+    sessionId: DSH,
+    cwd: CWD,
+    server: handle,
+    baseUrl: handle.baseUrl,
+    password: handle.password,
+  })
+  assert.equal(
+    server.requests.filter((request) => request.method === 'POST').length,
+    0,
+    'the menu load itself creates no session',
+  )
+
+  const handler = createCommandHandler({
+    providers: { opencode: bridge },
+    confirm: async () => true,
+  })
+  const result = await handler.run({
+    provider: 'opencode',
+    command: { name: 'status' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /TUI-aware PTY runner/i)
+  assert.equal(
+    server.requests.filter((request) => request.method === 'POST').length,
+    0,
+    'preflight refuses before the server session-creation POST',
+  )
+  assert.equal(sessions.writes.length, 0, 'preflight refuses before any session-map write')
+  assert.equal(pty.calls, 0, 'the generic runner is never invoked')
 })
 
 test('PTY output is scrubbed of the server password', async (t) => {

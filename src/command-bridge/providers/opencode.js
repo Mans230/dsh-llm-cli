@@ -1592,6 +1592,28 @@ function buildLaunchCommand(ref) {
   return `opencode --session ${shellQuote(ref.cliSessionId)}`
 }
 
+/**
+ * Catalog/capability gate shared by preflight and direct dispatch. It never
+ * spawns, writes, or creates a session: it only proves this command can be
+ * typed into a TUI-aware runner. Blocked commands are handled separately as an
+ * "Open in CLI" result, so they do not need the runner.
+ */
+function assertPtyCommandReady(command, { pty, terminalType }) {
+  if (BLOCKED_PTY_COMMANDS.has(command.name)) return
+  if (!isTuiAwarePty(pty)) {
+    throw new Error(
+      `OpenCode command "/${command.name}" needs a TUI-aware PTY runner `
+      + '(pty.tui === true) that launches `opencode --session <id>`; '
+      + 'refusing to type the command into a shell',
+    )
+  }
+  if (terminalType === undefined) {
+    throw new Error(
+      'OpenCode PTY bridge: options.terminalType is required for the injected TUI-aware runner',
+    )
+  }
+}
+
 async function runPtyCommand({
   options, ref, command, args, agent, signal, ptyTimeoutMs, server,
 }) {
@@ -1604,19 +1626,11 @@ async function runPtyCommand({
       status: 'completed',
     }
   }
-  if (!isTuiAwarePty(options.pty)) {
-    throw new Error(
-      `OpenCode command "/${command.name}" needs a TUI-aware PTY runner `
-      + '(pty.tui === true) that launches `opencode --session <id>`; '
-      + 'refusing to type the command into a shell',
-    )
-  }
+  assertPtyCommandReady(command, {
+    pty: options.pty,
+    terminalType: firstString(options.terminalType),
+  })
   const terminalType = firstString(options.terminalType)
-  if (terminalType === undefined) {
-    throw new Error(
-      'OpenCode PTY bridge: options.terminalType is required for the injected TUI-aware runner',
-    )
-  }
 
   const text = args.length > 0 ? `/${command.name} ${args}` : `/${command.name}`
   const outcome = await options.pty.run(agent, {
@@ -1701,16 +1715,8 @@ export function createOpencodeBridge(options = {}) {
       + 'persist; pass options.sessions. Set allowMemorySessions: true only in tests.',
     )
   }
-  if (options.pty !== undefined && !isTuiAwarePty(options.pty)) {
-    throw new TypeError(
-      'OpenCode bridge: options.pty must be a TUI-aware runner (pty.tui === true) that '
-      + 'launches `opencode --session <id>`; the generic C4 runner cannot type into the TUI',
-    )
-  }
-  if (options.pty !== undefined && firstString(options.terminalType) === undefined) {
-    throw new TypeError(
-      'OpenCode bridge: options.terminalType is required when a TUI-aware PTY runner is injected',
-    )
+  if (options.pty !== undefined && (options.pty === null || typeof options.pty.run !== 'function')) {
+    throw new TypeError('OpenCode bridge: options.pty must provide run(agent, spec)')
   }
   const locks = new Map()
   const catalogCache = new Map()
@@ -1985,6 +1991,12 @@ export function createOpencodeBridge(options = {}) {
           )
         }
         if (entry.execution === 'interactive') return interactiveResult(entry.name)
+        if (entry.execution === 'pty') {
+          assertPtyCommandReady(entry, {
+            pty: input.pty ?? options.pty,
+            terminalType: firstString(options.terminalType),
+          })
+        }
       }
 
       const ref = await ensureSessionInternal({ ...input, provider: selected, dshSessionId })
@@ -2044,15 +2056,73 @@ export function createOpencodeBridge(options = {}) {
     }))
   }
 
+  /**
+   * Load a catalog for the host and remember it under the DSH session id. The
+   * menu load is the first place a server-configured bridge learns the
+   * allowlist; caching it in memory lets a later preflight refuse a TUI command
+   * before `ensureSession` creates a server session, without spawning anything.
+   */
+  async function loadCatalogIntoCache(selectedProvider, signal, context) {
+    const catalog = await catalogLoader(selectedProvider, signal, context)
+    const cacheKey = firstString(
+      context?.dshSessionId,
+      dshSessionIdFromAgent(context?.agent),
+      context?.sessionId,
+    )
+    if (cacheKey !== undefined) {
+      try {
+        catalogCache.set(cacheKey, catalogStateFrom(catalog, now))
+      } catch {
+        // The host's catalog loader owns menu validation; a shape this bridge
+        // cannot classify must not turn a successful menu load into an error.
+      }
+    }
+    return catalog
+  }
+
+  /**
+   * Catalog/capability preflight for the handler. Only checks data already
+   * available to the bridge: no server resolution, session creation, spawn, or
+   * mapping write. A per-call catalog (or the configured one) is the
+   * allowlist; otherwise the catalog loaded for the menu is consulted by DSH
+   * session id. Without either, dispatch keeps its own fail-closed check.
+   */
+  async function preflightCommand(input = {}) {
+    const selected = normalizeProvider(input.provider)
+    const invocation = parseCommandInvocation(input.command)
+    const name = stripProviderPrefix(invocation.name, selected)
+    if (name === '') {
+      throw new Error('OpenCode command bridge: the command has no usable name')
+    }
+    let state = configuredState(input)
+    if (state === undefined) {
+      state = catalogCache.get(resolveDshSessionId(input))
+    }
+    if (state === undefined) return
+    const entry = state.resolve(name)
+    if (!entry) {
+      throw new Error(
+        `OpenCode command "${name}" is not advertised for this session; refusing to send it`,
+      )
+    }
+    if (entry.execution === 'pty') {
+      assertPtyCommandReady(entry, {
+        pty: input.pty ?? options.pty,
+        terminalType: firstString(options.terminalType),
+      })
+    }
+  }
+
   return {
     provider,
     catalogScope,
     catalogKey,
     loadCatalog(selectedProvider, signal, context) {
-      return catalogLoader(selectedProvider, signal, context)
+      return loadCatalogIntoCache(selectedProvider, signal, context)
     },
     ensureSession,
     runCommand,
+    preflightCommand,
     refreshCatalog,
   }
 }

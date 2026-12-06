@@ -22,6 +22,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
+import { createCommandHandler } from '../src/command-bridge/handler.js'
 import {
   HERMES_PROVIDER,
   DEFAULT_REGISTRY_FILE,
@@ -375,6 +376,74 @@ async function testPtyAndInteractivePaths() {
   assertEqual(interactive.needsInput, true, 'interactive commands ask for user input')
   assertEqual(ptyCalls.length, 1, 'interactive commands do not open a PTY')
   assertEqual(headless.calls.length, 0, 'interactive commands do not run headless')
+}
+
+async function testPreflightRefusesBeforeSessionWrites() {
+  const sessions = memorySessions([seededSession({ cliSessionId: 'local-pty' })])
+  const generic = {
+    async run() {
+      throw new Error('a generic one-send runner must never be used')
+    },
+  }
+  const headless = fakeHeadless(() => ({
+    code: 0,
+    stdout: jsonl([resultFrame({ session_id: 'local-pty', text: 'Status OK' })]),
+    stderr: '',
+  }))
+  const bridge = createHermesBridge({ sessions, headless, pty: generic, terminalType: 'bash' })
+
+  // `history` is protocol-classified but PTY-driven: routing must follow
+  // `driver`, so a generic runner is refused for it.
+  const error = await rejects(bridge.preflightCommand({
+    command: { name: 'history' },
+    rawInput: '',
+    agent: AGENT,
+  }))
+  assertMatch(error.message, /TUI-aware PTY runner/, 'preflight names the missing TUI runner')
+  assertEqual(sessions.writes.length, 0, 'preflight writes no session mapping')
+  assertEqual(headless.calls.length, 0, 'preflight starts no headless bootstrap')
+
+  // Unaffected driver classes still pass preflight: a headless command and an
+  // interactive picker do not need a TUI runner.
+  await bridge.preflightCommand({ command: { name: 'status' }, agent: AGENT })
+  await bridge.preflightCommand({ command: { name: 'prompt' }, agent: AGENT })
+
+  // The handler runs preflight before ensureSession, so the same refusal leaves
+  // the shared session untouched.
+  const calls = { ensure: 0, run: 0 }
+  const provider = {
+    ...bridge,
+    async ensureSession(input) {
+      calls.ensure += 1
+      return bridge.ensureSession(input)
+    },
+    async runCommand(input) {
+      calls.run += 1
+      return bridge.runCommand(input)
+    },
+  }
+  const handler = createCommandHandler({ providers: { hermes: provider }, confirm: async () => true })
+  const result = await handler.run({
+    provider: 'hermes',
+    command: { name: 'history' },
+    rawInput: '',
+    agent: AGENT,
+    signal: new AbortController().signal,
+  })
+  assertEqual(result.kind, 'error', 'the handler maps the refusal to an error result')
+  assertMatch(result.text, /TUI-aware PTY runner/, 'the handler preserves the actionable reason')
+  assertEqual(calls.ensure, 0, 'ensureSession is not called before preflight refuses')
+  assertEqual(calls.run, 0, 'runCommand is not called before preflight refuses')
+  assertEqual(sessions.writes.length, 0, 'the handler refusal writes no session mapping')
+
+  // Unaffected driver classes still dispatch with the generic runner
+  // configured: a headless command runs, an interactive command opens the CLI.
+  const status = await bridge.runCommand({ command: { name: 'status' }, agent: AGENT })
+  assertEqual(status.text, 'Status OK', 'the headless command still runs')
+  assertEqual(headless.calls.length, 1, 'the headless transport ran once')
+  const prompt = await bridge.runCommand({ command: { name: 'prompt' }, agent: AGENT })
+  assertMatch(prompt.text, /Open in CLI/i, 'the interactive command still opens the CLI')
+  assertEqual(headless.calls.length, 1, 'the interactive command never runs headless')
 }
 
 async function testGenericPtyRunnerIsRejectedBeforeSession() {
@@ -741,6 +810,7 @@ const tests = [
   ['approve and deny are locally reachable', testApprovalsAreReachable],
   ['PTY and interactive driver paths', testPtyAndInteractivePaths],
   ['generic PTY runner is rejected before a session', testGenericPtyRunnerIsRejectedBeforeSession],
+  ['preflight refuses before any session write', testPreflightRefusesBeforeSessionWrites],
   ['missing configured provider fails clearly', testMissingProviderFailsClearly],
   ['two commands for one session serialize', testCommandsForOneSessionSerialize],
   ['ensureSession is lazy, then the command captures the id', testEnsureSessionIsLazyThenCaptures],

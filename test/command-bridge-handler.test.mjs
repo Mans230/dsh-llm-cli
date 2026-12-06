@@ -19,9 +19,11 @@ function fakeProvider(options = {}) {
     result = { text: 'ok', status: 'completed' },
     ensureError,
     runError,
+    preflight,
+    preflightError,
   } = options
   const calls = []
-  return {
+  const provider = {
     calls,
     async loadCatalog() {
       throw new Error('loadCatalog is not part of the handler contract')
@@ -43,6 +45,14 @@ function fakeProvider(options = {}) {
       return result
     },
   }
+  if (preflight !== undefined || preflightError !== undefined) {
+    provider.preflightCommand = async (input) => {
+      calls.push({ op: 'preflightCommand', input })
+      if (preflightError !== undefined) throw preflightError
+      if (preflight !== undefined) await preflight(input)
+    }
+  }
+  return provider
 }
 
 // Success path: sanitize, ensure the session, run the command, return its text.
@@ -314,6 +324,90 @@ function fakeProvider(options = {}) {
     result.text.endsWith('This command needs input. Open the CLI to continue.'),
     'the needs-input notice is never truncated away',
   )
+}
+
+// A provider preflight runs after approval and before the session is touched.
+{
+  const provider = fakeProvider({
+    result: { text: 'help output' },
+    preflight(input) {
+      assertEqual(input.rawInput, '--all', 'preflight sees the sanitized input')
+      assertEqual(input.command.name, 'clear', 'preflight sees the command descriptor')
+    },
+  })
+  let approved = 0
+  const handler = createCommandHandler({
+    providers: { omp: provider },
+    confirm: async () => {
+      approved += 1
+      return true
+    },
+  })
+
+  const result = await handler.run({
+    provider: 'omp',
+    command: command('clear'),
+    rawInput: '  --all  ',
+    agent,
+    signal,
+  })
+
+  assertEqual(result, { kind: 'success', text: 'help output' }, 'preflight does not change the result')
+  assertEqual(approved, 1, 'approval happens before preflight')
+  assertEqual(
+    provider.calls.map((call) => call.op),
+    ['preflightCommand', 'ensureSession', 'runCommand'],
+    'preflight runs before ensureSession and runCommand',
+  )
+  assertEqual(
+    provider.calls[0].input.rawInput,
+    provider.calls[2].input.rawInput,
+    'preflight and runCommand share the sanitized input',
+  )
+}
+
+// A preflight refusal is side-effect free: no session is ensured or written.
+{
+  const provider = fakeProvider({
+    preflightError: new Error('needs a TUI-aware PTY runner'),
+  })
+  const handler = createCommandHandler({ providers: { omp: provider }, confirm: async () => true })
+
+  const result = await handler.run({
+    provider: 'omp',
+    command: command('help'),
+    rawInput: '',
+    agent,
+    signal,
+  })
+
+  assertEqual(result.kind, 'error', 'preflight refusal is an error result')
+  assert(result.text.includes('TUI-aware PTY runner'), 'the actionable reason is preserved')
+  assertEqual(
+    provider.calls.map((call) => call.op),
+    ['preflightCommand'],
+    'refusal never ensures a session or runs the command',
+  )
+}
+
+// A refused destructive command never reaches preflight either.
+{
+  const provider = fakeProvider({ preflight() {} })
+  const handler = createCommandHandler({
+    providers: { omp: provider },
+    confirm: async () => false,
+  })
+
+  const result = await handler.run({
+    provider: 'omp',
+    command: command('clear'),
+    rawInput: '',
+    agent,
+    signal,
+  })
+
+  assertEqual(result, { kind: 'error', text: 'Command cancelled.' }, 'refusal is unchanged')
+  assertEqual(provider.calls.length, 0, 'preflight is not called without approval')
 }
 
 console.log('command-bridge handler PASS')

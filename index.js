@@ -7702,6 +7702,17 @@ function catalogOnlyOpencode(bridge) {
   }
   return {
     ...bridge,
+    ...(typeof bridge.preflightCommand === 'function'
+      ? {
+          async preflightCommand(input) {
+            try {
+              return await bridge.preflightCommand(input)
+            } catch (error) {
+              throw clarify(error)
+            }
+          },
+        }
+      : {}),
     async ensureSession(input) {
       try {
         return await bridge.ensureSession(input)

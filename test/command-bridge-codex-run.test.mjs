@@ -10,6 +10,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
+import { createCommandHandler } from '../src/command-bridge/handler.js'
 import {
   CODEX_PROVIDER,
   DEFAULT_FIXTURE_PATH,
@@ -601,9 +602,86 @@ async function testConfiguredLoadCatalogIsUsed() {
   assertMatch(result.text, /Codex account usage/, 'the loaded catalog gated the command')
 }
 
+async function testPreflightRefusesBeforeSessionWrites() {
+  const sessions = memorySessions()
+  const ensureThread = fakeEnsureThread({ threadId: 'must-not-be-created', cwd: 'C:\\work\\codex' })
+  const pty = fakePty({ tui: false, result: { text: 'must not run' } })
+  const bridge = createCodexBridge({
+    terminalType: 'xterm-256color',
+    catalog: catalogState(),
+    sessions,
+    pty,
+    ensureThread,
+    bin: 'codex',
+  })
+
+  const error = await rejects(bridge.preflightCommand({
+    provider: CODEX_PROVIDER,
+    command: { name: 'status' },
+    rawInput: '',
+    agent: AGENT,
+  }))
+  assertMatch(error.message, /TUI-aware PTY runner/, 'preflight names the missing TUI runner')
+  assertEqual(pty.calls.length, 0, 'preflight never invokes the generic runner')
+  assertEqual(ensureThread.calls.length, 0, 'preflight creates no thread')
+  assertEqual(sessions.writes.length, 0, 'preflight writes no session mapping')
+
+  // Unaffected classes pass preflight: an interactive picker and a named
+  // protocol rename do not need the TUI runner.
+  await bridge.preflightCommand({ provider: CODEX_PROVIDER, command: { name: 'model' }, agent: AGENT })
+  await bridge.preflightCommand({
+    provider: CODEX_PROVIDER,
+    command: { name: 'rename' },
+    rawInput: 'renamed',
+    agent: AGENT,
+  })
+
+  // The handler runs preflight before ensureSession/runCommand.
+  const calls = { ensure: 0, run: 0 }
+  const provider = {
+    ...bridge,
+    async ensureSession(input) {
+      calls.ensure += 1
+      return bridge.ensureSession(input)
+    },
+    async runCommand(input) {
+      calls.run += 1
+      return bridge.runCommand(input)
+    },
+  }
+  const handler = createCommandHandler({ providers: { codex: provider }, confirm: async () => true })
+  const result = await handler.run({
+    provider: 'codex',
+    command: { name: 'status' },
+    rawInput: '',
+    agent: AGENT,
+    signal: new AbortController().signal,
+  })
+  assertEqual(result.kind, 'error', 'the handler maps the refusal to an error result')
+  assertMatch(result.text, /TUI-aware PTY runner/, 'the handler preserves the actionable reason')
+  assertEqual(calls.ensure, 0, 'ensureSession is not called before preflight refuses')
+  assertEqual(calls.run, 0, 'runCommand is not called before preflight refuses')
+  assertEqual(pty.calls.length, 0, 'the handler refusal never invokes the runner')
+  assertEqual(ensureThread.calls.length, 0, 'the handler refusal creates no thread')
+  assertEqual(sessions.writes.length, 0, 'the handler refusal writes no session mapping')
+
+  // An unaffected interactive command still dispatches through the handler
+  // with the same generic runner configured.
+  const interactive = await handler.run({
+    provider: 'codex',
+    command: { name: 'model' },
+    rawInput: '',
+    agent: AGENT,
+    signal: new AbortController().signal,
+  })
+  assertEqual(interactive.kind, 'success', 'an interactive command still succeeds')
+  assertMatch(interactive.text, /Open in CLI/i, 'the interactive result still points at the CLI')
+}
+
 const tests = [
   ['PTY command resumes the native cwd and captures output', testPtyCommandResumesNativeCwd],
   ['generic one-send runner is rejected before a session', testGenericOneSendRejectedBeforeSession],
+  ['preflight refuses before any session write', testPreflightRefusesBeforeSessionWrites],
   ['rename uses thread/name/set and verifies the name', testRenameUsesProtocolAndVerifiesName],
   ['bare rename asks for input without a protocol call', testRenameWithoutNameAsksForInput],
   ['usage is read-only, thread-free, and never resets', testUsageIsReadOnlyWithoutAThread],

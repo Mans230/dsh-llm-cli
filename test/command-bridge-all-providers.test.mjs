@@ -12,7 +12,7 @@
  * processes are fake `.cmd`/shell shims in the shim-spawn section, so no real
  * CLI is launched. Disposal must remove every registration.
  */
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -368,6 +368,85 @@ function routesConfig(providers, overrides = {}) {
   assertEqual(bridge.disposed, true, 'disposal disposes the bridge')
   assertEqual(Object.keys(bridge.providers).length, 0, 'disposal removes every registration')
   assertEqual(commandBridgeFor(ctx), undefined, 'disposal clears the context map entry')
+}
+
+// --- 1b. A generic PTY keeps all three menus; only TUI commands refuse -----
+{
+  const genericCalls = []
+  const sessionMapFile = join(root, `sessions-generic-${Math.random().toString(16).slice(2)}.json`)
+  const ctx = createContext()
+  apply(ctx, routesConfig(
+    { opencode: true, hermes: true, codex: true },
+    {
+      sessionMapFile,
+      commandPty: {
+        async run() {
+          genericCalls.push(1)
+          return { text: 'must not run', needsInput: false, status: 'completed' }
+        },
+      },
+      commandTerminalType: 'bash',
+    },
+  ))
+  const bridge = commandBridgeFor(ctx)
+  assert(bridge !== undefined, 'the bridge installs with a generic PTY runner')
+
+  // The regression this pins: OpenCode used to throw at construction when the
+  // injected runner was not TUI-aware, so `registerSafely` dropped its menu.
+  for (const id of ['opencode', 'hermes', 'codex']) {
+    assert(bridge.providers[id] !== undefined, `${id} still registers with a generic PTY runner`)
+    assertEqual(typeof bridge.providers[id].preflightCommand, 'function', `${id} exposes preflightCommand`)
+  }
+
+  const agents = {
+    opencode: createAgent('opencode', 'agent-opencode-generic', 'dsh-opencode-generic'),
+    hermes: createAgent('hermes', 'agent-hermes-generic', 'dsh-hermes-generic'),
+    codex: createAgent('codex', 'agent-codex-generic', 'dsh-codex-generic'),
+  }
+  for (const agent of Object.values(agents)) {
+    await ctx.emit('agent/created', { agent })
+  }
+  await bridge.whenSettled()
+  for (const [id, agent] of Object.entries(agents)) {
+    assert(agent.definitions.size > 0, `the ${id} menu is registered with a generic PTY runner`)
+  }
+
+  // Only the affected commands refuse, and each refusal names the missing
+  // capability. `history` proves Hermes follows `driver`, not `execution`.
+  const opencodeRun = await invoke(agents.opencode.definitions, 'status', agents.opencode)
+  assertEqual(opencodeRun.kind, 'error', 'the OpenCode TUI command returns an error result')
+  assertMatch(opencodeRun.text, /TUI-aware PTY runner/, 'OpenCode names the missing TUI runner')
+  assertMatch(
+    opencodeRun.text,
+    /OpenCode server\/PTY not configured:/,
+    'the catalog-only OpenCode wrapper keeps its actionable prefix',
+  )
+
+  const hermesRun = await invoke(agents.hermes.definitions, 'history', agents.hermes)
+  assertEqual(hermesRun.kind, 'error', 'the Hermes PTY command returns an error result')
+  assertMatch(hermesRun.text, /TUI-aware PTY runner/, 'Hermes names the missing TUI runner')
+
+  const codexRun = await invoke(agents.codex.definitions, 'agents', agents.codex)
+  assertEqual(codexRun.kind, 'error', 'the Codex PTY command returns an error result')
+  assertMatch(codexRun.text, /TUI-aware PTY runner/, 'Codex names the missing TUI runner')
+
+  assertEqual(genericCalls.length, 0, 'the generic runner is never called')
+  assertEqual(existsSync(sessionMapFile), false, 'refusals write no session mapping')
+
+  // An unaffected interactive command still dispatches through the same
+  // provider and handler, with the same generic runner configured.
+  const hermesPrompt = await invoke(agents.hermes.definitions, 'prompt', agents.hermes)
+  assertEqual(hermesPrompt.kind, 'success', 'the Hermes interactive command still succeeds')
+  assertMatch(hermesPrompt.text, /Open in CLI/i, 'the Hermes interactive result points at the CLI')
+
+  const codexModel = await invoke(agents.codex.definitions, 'permissions', agents.codex)
+  assertEqual(codexModel.kind, 'success', 'the Codex interactive command still succeeds')
+  assertMatch(codexModel.text, /Open in CLI/i, 'the Codex interactive result points at the CLI')
+
+  assertEqual(genericCalls.length, 0, 'interactive commands do not start the generic runner')
+  assertEqual(existsSync(sessionMapFile), false, 'interactive commands write no session mapping')
+
+  await ctx.dispose()
 }
 
 // --- 2. A fake catalog/command dispatches through each provider -------------

@@ -1702,6 +1702,26 @@ export function createCodexBridge(options = {}) {
     }
   }
 
+  /**
+   * Catalog/capability gate shared by preflight and direct dispatch. It never
+   * spawns, creates a thread, or writes a mapping: it only proves this command
+   * can be typed into a TUI-aware runner.
+   */
+  function assertPtyRunner(entry, runner, activeTerminalType) {
+    if (!isTuiAwarePty(runner)) {
+      throw new Error(
+        `Codex command "/${entry.name}" needs a TUI-aware PTY runner (pty.tui === true) that `
+        + 'launches `codex resume <id> -C <cwd>`; refusing to type the command into a generic '
+        + 'one-send runner',
+      )
+    }
+    if (activeTerminalType === undefined) {
+      throw new Error(
+        'Codex PTY bridge: options.terminalType is required; it is never guessed from the platform',
+      )
+    }
+  }
+
   async function runPtyCommand({
     runner = pty,
     entry,
@@ -1711,17 +1731,7 @@ export function createCodexBridge(options = {}) {
     ref,
     terminalType: activeTerminalType,
   }) {
-    if (!isTuiAwarePty(runner)) {
-      throw new Error(
-        `Codex command "/${entry.name}" needs a TUI-aware PTY runner (pty.tui === true) that `
-        + 'launches `codex resume <id> -C <cwd>`',
-      )
-    }
-    if (activeTerminalType === undefined) {
-      throw new Error(
-        'Codex PTY bridge: options.terminalType is required; it is never guessed from the platform',
-      )
-    }
+    assertPtyRunner(entry, runner, activeTerminalType)
 
     const launch = buildCodexLaunchCommand(ref, bin)
     const outcome = await runner.run(agent, {
@@ -1839,18 +1849,7 @@ export function createCodexBridge(options = {}) {
     const activePty = input.pty ?? pty
     const activeTerminalType = firstString(input.terminalType) ?? terminalType
     if (entry.execution === 'pty') {
-      if (!isTuiAwarePty(activePty)) {
-        throw new Error(
-          `Codex command "/${canonical}" needs a TUI-aware PTY runner (pty.tui === true) that `
-          + 'launches `codex resume <id> -C <cwd>`; refusing to type the command into a generic '
-          + 'one-send runner',
-        )
-      }
-      if (activeTerminalType === undefined) {
-        throw new Error(
-          'Codex PTY bridge: options.terminalType is required; it is never guessed from the platform',
-        )
-      }
+      assertPtyRunner(entry, activePty, activeTerminalType)
     }
 
     const dshSessionId = resolveDshSessionId(input)
@@ -1898,6 +1897,46 @@ export function createCodexBridge(options = {}) {
     })
   }
 
+  /**
+   * Catalog/capability preflight for the handler. Uses only the configured
+   * catalog snapshot: it never loads a catalog (which can probe the binary),
+   * creates a thread, spawns a process, or writes a mapping. When no snapshot
+   * is configured the command cannot be classified until dispatch, which keeps
+   * its own fail-closed checks.
+   */
+  async function preflightCommand(input = {}) {
+    normalizeProvider(input.provider)
+    throwIfAborted(input.signal)
+    const invocation = parseInvocation(input.command, input.rawInput)
+    if (invocation.name === '') {
+      throw new Error('Codex command bridge: a command name is required')
+    }
+    const state = configuredState(input)
+    if (state === undefined || typeof state.assertExecutable !== 'function') return
+    const entry = state.assertExecutable(invocation.name)
+    const canonical = entry.name
+    if (entry.execution === 'interactive') return
+    if (entry.execution === 'protocol' && entry.name !== 'rename' && entry.name !== 'usage') {
+      throw new Error(
+        `Codex command "/${canonical}" has no verified protocol path in this build; open Codex to run it.`,
+      )
+    }
+    if (
+      entry.execution === 'protocol'
+      && entry.name === 'rename'
+      && singleLine(invocation.rawInput) === ''
+    ) {
+      return
+    }
+    if (entry.execution === 'pty') {
+      assertPtyRunner(
+        entry,
+        input.pty ?? pty,
+        firstString(input.terminalType) ?? terminalType,
+      )
+    }
+  }
+
   return {
     provider,
     catalogScope,
@@ -1905,6 +1944,7 @@ export function createCodexBridge(options = {}) {
     loadCatalog: loadCatalogFn,
     runCommand,
     ensureSession,
+    preflightCommand,
     protocolClient: protocol,
   }
 }
