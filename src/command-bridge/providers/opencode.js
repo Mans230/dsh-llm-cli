@@ -1375,11 +1375,18 @@ function messageTime(message) {
   return undefined
 }
 
-/** Newest assistant text created at or after the dispatch timestamp. */
-function newestAssistantText(payload, dispatchAt) {
+/**
+ * Assistant messages that belong to this dispatch, newest first.
+ *
+ * A small skew allowance keeps a just-created message from being dropped, but
+ * an old message is never accepted as this command's output. If every timed
+ * assistant message predates the dispatch, the output is unknown. Without
+ * timestamps the probe's newest-first ordering is the only evidence available.
+ */
+function freshAssistantEntries(payload, dispatchAt) {
   const assistants = extractMessageList(payload)
     .filter((message) => String(messageRole(message) ?? '').toLowerCase() === 'assistant')
-  if (assistants.length === 0) return undefined
+  if (assistants.length === 0) return []
 
   const timed = []
   for (const message of assistants) {
@@ -1387,26 +1394,173 @@ function newestAssistantText(payload, dispatchAt) {
     if (time !== undefined) timed.push({ message, time })
   }
 
-  let pool
   if (timed.length > 0) {
-    // A small skew allowance keeps a just-created message from being dropped,
-    // but an old message is never accepted as this command's output. If every
-    // timed assistant message predates the dispatch, the output is unknown.
-    pool = timed
+    return timed
       .filter((entry) => entry.time >= dispatchAt - 2_000)
       .sort((left, right) => right.time - left.time)
-    if (pool.length === 0) return undefined
-  } else {
-    // The probe's endpoint returned newest first; without timestamps that is
-    // the only ordering evidence available.
-    pool = assistants.map((message) => ({ message }))
   }
+  return assistants.map((message) => ({ message }))
+}
 
-  for (const entry of pool) {
+/** Newest assistant text created at or after the dispatch timestamp. */
+function newestAssistantText(payload, dispatchAt) {
+  for (const entry of freshAssistantEntries(payload, dispatchAt)) {
     const text = messageText(entry.message)
     if (text !== undefined && text.trim().length > 0) return text
   }
   return undefined
+}
+
+/* ------------------------------------------------------------------------- *
+ * Compact result classification
+ *
+ * The `/compact` endpoint accepts the request before it knows whether the
+ * summarization worked. A 200 response can still carry an explicit provider
+ * failure (body state/text or a fresh assistant message/part). Only narrow,
+ * explicit signals are treated as failures so ordinary prose and stale output
+ * are never reported as a failed compaction.
+ * ------------------------------------------------------------------------- */
+
+const COMPACT_FAILURE_STATES = new Set([
+  'error',
+  'failed',
+  'failure',
+  'errored',
+  'aborted',
+  'cancelled',
+  'canceled',
+  'timeout',
+  'timed_out',
+])
+
+const COMPACT_SUCCESS_STATES = new Set([
+  'completed',
+  'complete',
+  'success',
+  'succeeded',
+  'ok',
+  'done',
+])
+
+const COMPACT_FAILURE_TEXT = /^(?:compaction|compact)\s+(?:failed|failure|error)\b|^failed to compact\b|^error\s+(?:while\s+)?compacting\b|^error:\s*compact(?:ion)?\b/i
+
+const COMPACT_FAILURE_FALLBACK = 'Compaction failed.'
+
+function compactState(value) {
+  const state = firstString(value?.status, typeof value?.state === 'string' ? value.state : undefined)
+  return state === undefined ? undefined : state.toLowerCase().replace(/[\s-]+/g, '_')
+}
+
+function compactFailureText(value) {
+  if (typeof value === 'string') {
+    const text = value.trim()
+    return COMPACT_FAILURE_TEXT.test(text) ? text : undefined
+  }
+  return undefined
+}
+
+/**
+ * Read a single compact-shaped node for an explicit failure.
+ *
+ * Narrow by design: only an `error` field, `success === false`, a failure
+ * `status`/`state`, or failure-prefixed CLI text qualify.
+ */
+function compactNodeFailure(value) {
+  const textFailure = compactFailureText(value)
+  if (textFailure !== undefined) return textFailure
+  if (!value || typeof value !== 'object') return undefined
+
+  const error = value.error
+  if (error !== undefined && error !== null && error !== false) {
+    const detail = firstString(
+      typeof error === 'string' ? error : undefined,
+      error?.message,
+      error?.text,
+      error?.detail,
+      value.errorText,
+      value.message,
+      value.reason,
+      value.detail,
+    )
+    return detail ?? COMPACT_FAILURE_FALLBACK
+  }
+
+  if (value.success === false) {
+    return firstString(value.message, value.reason, value.detail) ?? COMPACT_FAILURE_FALLBACK
+  }
+
+  const state = compactState(value)
+  if (state !== undefined && COMPACT_FAILURE_STATES.has(state)) {
+    return firstString(value.message, value.reason, value.detail, value.text) ?? COMPACT_FAILURE_FALLBACK
+  }
+
+  const prefixed = firstString(
+    value.text,
+    value.message,
+    typeof value.content === 'string' ? value.content : undefined,
+    value.content?.text,
+    value.reason,
+    value.detail,
+  )
+  if (prefixed !== undefined) {
+    const text = prefixed.trim()
+    if (COMPACT_FAILURE_TEXT.test(text)) return text
+  }
+  return undefined
+}
+
+/** Depth-bounded walk over a compact response/message shape. */
+function findCompactFailure(value, depth = 0, seen = new Set()) {
+  if (value === null || value === undefined || depth > 6) return undefined
+  if (typeof value !== 'object') return compactFailureText(value)
+  if (seen.has(value)) return undefined
+  seen.add(value)
+
+  // A user echo is never the compaction result.
+  const role = firstString(value.role, value.info?.role, value.message?.role)
+  if (role !== undefined && role.toLowerCase() === 'user') return undefined
+
+  const direct = compactNodeFailure(value)
+  if (direct !== undefined) return direct
+
+  const candidates = [
+    value.data,
+    value.result,
+    value.compaction,
+    value.summary,
+    value.message,
+    value.part,
+    value.parts,
+    value.content,
+    value.status,
+    value.state,
+  ]
+  if (Array.isArray(value)) candidates.push(...value)
+
+  for (const candidate of candidates) {
+    const failure = findCompactFailure(candidate, depth + 1, seen)
+    if (failure !== undefined) return failure
+  }
+  return undefined
+}
+
+/** Explicit success text carried by the compact response body itself. */
+function compactBodySuccessText(payload) {
+  if (!payload || typeof payload !== 'object') return undefined
+  const state = compactState(payload)
+  const successful = payload.success === true || (state !== undefined && COMPACT_SUCCESS_STATES.has(state))
+  if (!successful) return undefined
+  return firstString(
+    payload.text,
+    payload.message,
+    payload.result?.text,
+    payload.result?.message,
+    payload.data?.text,
+    payload.data?.message,
+    payload.compaction?.summary,
+    payload.summary?.text,
+    typeof payload.summary === 'string' ? payload.summary : undefined,
+  )
 }
 
 async function waitForIdle(server, sessionId, signal, timeoutMs) {
@@ -1494,6 +1648,13 @@ async function runHttpCompact({ server, ref, signal, timeoutMs, now }) {
   }
   assertOk(server, 'POST', path, response)
 
+  // A 200 response may already state that compaction failed. Surface that text
+  // as the command error instead of reporting an unconditional completion.
+  const bodyFailure = findCompactFailure(response.payload)
+  if (bodyFailure !== undefined) {
+    throw new Error(boundCommandText(scrubSecret(bodyFailure, server)))
+  }
+
   // The probe listed this route but did not dispatch-verify its termination.
   // Wait and fetch are best-effort only when the route is absent (404/405); a
   // 401/403/500 or timeout is a real failure.
@@ -1503,14 +1664,26 @@ async function runHttpCompact({ server, ref, signal, timeoutMs, now }) {
     if (error.routeMissing !== true) throw error
   }
 
-  let text
+  let messages
   try {
-    const payload = await fetchMessages(server, ref.cliSessionId, signal, timeoutMs)
-    text = newestAssistantText(payload, dispatchAt)
+    messages = await fetchMessages(server, ref.cliSessionId, signal, timeoutMs)
   } catch (error) {
     if (error.routeMissing !== true) throw error
+    messages = undefined
   }
-  return { text: boundCommandText(text ?? 'Compact completed.'), status: 'completed' }
+
+  if (messages !== undefined) {
+    for (const entry of freshAssistantEntries(messages, dispatchAt)) {
+      const failure = findCompactFailure(entry.message)
+      if (failure !== undefined) {
+        throw new Error(boundCommandText(scrubSecret(failure, server)))
+      }
+    }
+  }
+
+  const text = messages === undefined ? undefined : newestAssistantText(messages, dispatchAt)
+  const successText = text ?? compactBodySuccessText(response.payload)
+  return { text: boundCommandText(successText ?? 'Compact completed.'), status: 'completed' }
 }
 
 function acpResultText(result) {

@@ -377,6 +377,196 @@ test('compact with only an old message reports completion, not stale text', asyn
   assert.equal(result.text, 'Compact completed.')
 })
 
+test('compact reports a successful fresh assistant part verbatim', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [
+        {
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'Compaction completed successfully' }],
+          time: { created: Date.now() },
+        },
+      ])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  const result = await bridge.runCommand({
+    provider: 'opencode',
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'Compaction completed successfully')
+})
+
+test('compact throws an explicit failure from a fresh assistant part', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [
+        {
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'Compaction failed: context could not be summarized' }],
+          time: { created: Date.now() },
+        },
+      ])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: 'opencode',
+      command: { name: 'compact' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
+    }),
+    (error) => {
+      assert.equal(error.message, 'Compaction failed: context could not be summarized')
+      return true
+    },
+  )
+
+  // The handler boundary turns the thrown provider error into an error result,
+  // never a completed compaction.
+  const handler = createCommandHandler({ providers: { opencode: bridge }, confirm: async () => true })
+  const handled = await handler.run({
+    provider: 'opencode',
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+  assert.equal(handled.kind, 'error')
+  assert.match(handled.text, /Compaction failed: context could not be summarized/)
+})
+
+test('compact reads an explicit failure from the response body before fetching messages', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) {
+      return json(res, 200, {
+        status: 'error',
+        message: 'Compaction failed: context could not be summarized',
+      })
+    }
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: 'opencode',
+      command: { name: 'compact' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
+    }),
+    (error) => {
+      assert.equal(error.message, 'Compaction failed: context could not be summarized')
+      return true
+    },
+  )
+
+  // The body was authoritative: no wait/message request was needed.
+  assert.deepEqual(commandsFrom(server.requests), [`POST /api/session/${SESSION}/compact`])
+})
+
+test('compact with an empty response and no messages reports completion', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  const result = await bridge.runCommand({
+    provider: 'opencode',
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'Compact completed.')
+})
+
+test('compact does not treat a stale failure message as this dispatch', async (t) => {
+  const server = await startFakeServer(({ req, res, url }) => {
+    if (req.method === 'POST' && url.pathname === `/api/session/${SESSION}/compact`) return empty(res)
+    if (req.method === 'POST' && url.pathname === `/api/experimental/session/${SESSION}/wait`) return empty(res)
+    if (req.method === 'GET' && url.pathname === `/api/session/${SESSION}/message`) {
+      return json(res, 200, [
+        {
+          role: 'assistant',
+          content: { type: 'text', text: 'Compaction failed: old unrelated attempt' },
+          time: { created: Date.now() - 60_000 },
+        },
+      ])
+    }
+    return json(res, 404, { error: 'not found' })
+  })
+  t.after(() => server.close())
+
+  const bridge = createOpencodeBridge({
+    sessions: createMemorySessions([sessionRef()]),
+    server: serverHandle(server),
+    catalog: await makeCatalog(),
+  })
+
+  const result = await bridge.runCommand({
+    provider: 'opencode',
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: agentFor(),
+    signal: new AbortController().signal,
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'Compact completed.')
+})
+
 test('compact fails clearly when the dedicated route is absent', async (t) => {
   const server = await startFakeServer(({ res }) => json(res, 404, { error: 'not found' }))
   t.after(() => server.close())
