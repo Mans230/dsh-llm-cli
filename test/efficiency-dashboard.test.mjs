@@ -3,7 +3,7 @@
  * instead of an inline 766 KB script, concurrent CLI probes, and one refresh
  * interval for the rendered copy and the no-JS fallback.
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mount } from './_harness.mjs'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
@@ -182,8 +182,19 @@ setTimeout(() => {
 `,
   'utf8',
 )
-const fakeShim = join(probeRoot, 'fake-cli.cmd')
-writeFileSync(fakeShim, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`, 'utf8')
+// POSIX cannot execute a batch shim; run the script directly there.
+const stubFor = (name, script) => {
+  if (process.platform !== 'win32') {
+    const file = join(probeRoot, `${name}.js`)
+    writeFileSync(file, `#!/usr/bin/env node\n${readFileSync(script, 'utf8')}`, 'utf8')
+    chmodSync(file, 0o755)
+    return file
+  }
+  const shim = join(probeRoot, `${name}.cmd`)
+  writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`, 'utf8')
+  return shim
+}
+const fakeShim = stubFor('fake-cli', fakeScript)
 
 const probeMount = mount({
   cwd: probeRoot,
@@ -221,8 +232,7 @@ setTimeout(() => {
 `,
   'utf8',
 )
-const failingShim = join(probeRoot, 'failing-cli.cmd')
-writeFileSync(failingShim, `@echo off\r\n"${process.execPath}" "${failingScript}" %*\r\n`, 'utf8')
+const failingShim = stubFor('failing-cli', failingScript)
 const failingMount = mount({
   cwd: probeRoot,
   ompUsageDir: join(probeRoot, 'empty-omp'),
