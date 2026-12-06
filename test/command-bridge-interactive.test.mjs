@@ -50,12 +50,18 @@ const CLI_HINT = /Open the CLI/
   assertEqual(interactiveResult('login', null).kind, 'error', 'a null viewport is an error result')
 }
 
-// --- the viewport is bounded to 6000 characters ------------------------------
+// --- the viewport is bounded to 6000 characters, keeping the tail ------------
 {
-  const result = interactiveResult({ name: 'editor' }, 'x'.repeat(10_000))
-  const body = result.text.split('\n')[1]
+  const top = 'TOP OF SCROLLBACK — drop me\n'
+  const bottom = 'Select a model\n❯ gpt-6.1'
+  const viewport = top + 'x'.repeat(10_000) + '\n' + bottom
+  const result = interactiveResult({ name: 'editor' }, viewport)
+  const body = result.text.slice('editor needs input:\n'.length, -'\nOpen the CLI to answer.'.length)
+
   assertEqual(body.length, 6000, 'the viewport is capped at 6000 characters')
-  assertEqual(body, 'x'.repeat(6000), 'the first 6000 characters are kept')
+  assertEqual(body, viewport.slice(-6000), 'the newest 6000 characters are kept')
+  assert(body.endsWith(bottom), 'the actionable bottom of the screen survives')
+  assert(!body.includes('TOP OF SCROLLBACK'), 'the oldest lines are dropped')
   assert(!result.text.includes('x'.repeat(6001)), 'nothing beyond the cap leaks through')
 }
 

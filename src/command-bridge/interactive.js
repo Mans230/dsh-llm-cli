@@ -48,7 +48,9 @@ function sanitizeViewport(viewport) {
   if (cleaned.trim() === '') return ''
 
   // Bound after sanitizing so removed escapes do not count against the limit.
-  return cleaned.slice(0, MAX_VIEWPORT)
+  // Keep the tail: pickers and confirmations put the actionable prompt at the
+  // bottom of the visible screen, so the newest lines matter most.
+  return cleaned.length > MAX_VIEWPORT ? cleaned.slice(-MAX_VIEWPORT) : cleaned
 }
 
 /**
