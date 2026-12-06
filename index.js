@@ -463,6 +463,70 @@ function grokSessionUsage(block) {
 }
 
 /**
+ * A Map with both a file-count and a retained-source-byte budget. Parse caches
+ * used to evict only when their entry count reached a maximum, so a handful of
+ * large session histories could still hold hundreds of megabytes. Eviction is
+ * least-recently-read, so an active session is not dropped just because it was
+ * first seen early.
+ */
+function cacheByteBudget() {
+  const raw = Number(process.env.DSH_LLM_CLI_USAGE_CACHE_MAX_BYTES)
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 64 * 1024 * 1024
+}
+const USAGE_CACHE_MAX_BYTES = cacheByteBudget()
+
+class BoundedUsageCache {
+  constructor(maxCount, maxBytes = USAGE_CACHE_MAX_BYTES) {
+    this.entries = new Map()
+    this.maxCount = maxCount
+    this.maxBytes = maxBytes
+    this.bytes = 0
+  }
+
+  get size() {
+    return this.entries.size
+  }
+
+  get(key) {
+    const entry = this.entries.get(key)
+    if (entry === undefined) return undefined
+    // Recency refresh: eviction is least-recently-read, not least-recently-set.
+    this.entries.delete(key)
+    this.entries.set(key, entry)
+    return entry
+  }
+
+  set(key, entry) {
+    const bytes = Number.isFinite(entry?.bytes) ? entry.bytes : 0
+    const previous = this.entries.get(key)
+    if (previous) {
+      this.entries.delete(key)
+      this.bytes -= Number.isFinite(previous.bytes) ? previous.bytes : 0
+    }
+    while (this.entries.size > 0 && (this.entries.size >= this.maxCount || this.bytes + bytes > this.maxBytes)) {
+      const oldest = this.entries.keys().next().value
+      const removed = this.entries.get(oldest)
+      this.entries.delete(oldest)
+      this.bytes -= Number.isFinite(removed?.bytes) ? removed.bytes : 0
+    }
+    // A single entry larger than the whole budget is read but never retained.
+    if (this.entries.size >= this.maxCount || this.bytes + bytes > this.maxBytes) return false
+    this.entries.set(key, entry)
+    this.bytes += bytes
+    return true
+  }
+
+  clear() {
+    this.entries.clear()
+    this.bytes = 0
+  }
+
+  stats() {
+    return { count: this.entries.size, bytes: this.bytes, maxCount: this.maxCount, maxBytes: this.maxBytes }
+  }
+}
+
+/**
  * The Grok Build CLI persists real token and cost accounting per session at
  * `<grokHome>/sessions/<encoded-cwd>/<sessionId>/usage.json`. Reading those
  * files is the one place a Grok *usage* total exists (the CLI exports no
@@ -470,8 +534,8 @@ function grokSessionUsage(block) {
  * `costUsdTicks` is cost in units of 1e-10 USD.
  */
 const GROK_SESSION_CACHE_MAX = 4000
-/** file path -> { key: content digest, value: parsed JSON | null } */
-const grokSessionCache = new Map()
+/** file path -> { key: content digest, value: parsed JSON | null, bytes } */
+const grokSessionCache = new BoundedUsageCache(GROK_SESSION_CACHE_MAX)
 
 /**
  * Parse one Grok `usage.json` file. Reuse the parsed value when bytes match:
@@ -484,6 +548,7 @@ function readGrokSessionFile(file) {
   } catch {
     return null
   }
+  usageParseReads += 1
   const key = createHash('sha256').update(text).digest('hex')
   const cached = grokSessionCache.get(file)
   if (cached && cached.key === key) return cached.value
@@ -493,11 +558,7 @@ function readGrokSessionFile(file) {
   } catch {
     value = null
   }
-  if (grokSessionCache.size >= GROK_SESSION_CACHE_MAX) {
-    const oldest = grokSessionCache.keys().next().value
-    if (oldest !== undefined) grokSessionCache.delete(oldest)
-  }
-  grokSessionCache.set(file, { key, value })
+  grokSessionCache.set(file, { key, value, bytes: Buffer.byteLength(text) })
   return value
 }
 
@@ -658,19 +719,41 @@ function windowCliUsage(full, sinceMs, what = 'cli', windowDays = 0) {
   if (!full || !(sinceMs > 0)) return full
   if (full.timelineAttribution === 'per-session') {
     const timeline = full.timeline.filter(event => event.at >= sinceMs)
-    const { totals, models, daily } = summarizeCodexEvents(timeline)
     const bySession = new Map()
+    const sessionOrder = []
     for (const event of timeline) {
-      const events = bySession.get(event.sessionId) ?? []
+      let events = bySession.get(event.sessionId)
+      if (!events) {
+        events = []
+        bySession.set(event.sessionId, events)
+        sessionOrder.push(event.sessionId)
+      }
       events.push(event)
-      bySession.set(event.sessionId, events)
     }
+    // Fold once per session id in timeline order, so model rows keep the same
+    // first-seen order as a single fold over the filtered events.
+    const scopedById = new Map()
+    for (const id of sessionOrder) {
+      const cached = sessionAggregateOf(full, id)
+      scopedById.set(id, cached && cached.firstAt >= sinceMs
+        ? cached.summary
+        : cachedEventSummary(bySession.get(id)))
+    }
+    const merged = blankEventSummary()
+    for (const id of sessionOrder) mergeEventSummary(merged, scopedById.get(id))
     const sessions = full.sessions.flatMap(session => {
       const events = bySession.get(session.id)
       if (!events?.length) return []
-      const scoped = summarizeCodexEvents(events)
-      return [{ ...session, ...scoped.totals, models: scoped.models }]
+      const scoped = scopedById.get(session.id)
+      return [{
+        ...session,
+        ...scoped.totals,
+        models: scoped.models.map(row => ({ ...row })).sort((a, b) => b.totalTokens - a.totalTokens),
+      }]
     })
+    const totals = merged.totals
+    const models = sortedModels(merged.byModel)
+    const daily = sortedDaily(merged.byDay)
     return {
       ...full, ...totals, models, daily, timeline, sessions,
       mix: tokenMix(totals, { cacheInInput: true }),
@@ -735,8 +818,18 @@ function windowCliUsage(full, sinceMs, what = 'cli', windowDays = 0) {
   }
 }
 
-/** One attribution source for CLI totals, per-model rows and session details. */
-function summarizeCodexEvents(events) {
+/** Count folds so the efficiency suite can prove a warm read does no folding. */
+let summarizeCodexEventsCalls = 0
+/** Count successful source reads so force refresh can be proven cache-only. */
+let usageParseReads = 0
+
+/**
+ * Fold events once into insertion-ordered maps. Kept separate from the public
+ * summary so a cached per-session aggregate can later be merged in event order:
+ * the model and day row order then matches a single fold over the whole
+ * timeline, which keeps the final sort stable for equal token totals.
+ */
+function foldCodexEvents(events) {
   const totals = blankUsage()
   const byModel = new Map()
   const byDay = new Map()
@@ -751,7 +844,69 @@ function summarizeCodexEvents(events) {
     addUsage(day, event)
     byDay.set(date, day)
   }
-  return { totals, models: [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens), daily: [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date)) }
+  return { totals, byModel, byDay }
+}
+
+const sortedModels = (byModel) => [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens)
+const sortedDaily = (byDay) => [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date))
+
+/** One attribution source for CLI totals, per-model rows and session details. */
+function summarizeCodexEvents(events) {
+  summarizeCodexEventsCalls += 1
+  const { totals, byModel, byDay } = foldCodexEvents(events)
+  return { totals, models: sortedModels(byModel), daily: sortedDaily(byDay) }
+}
+
+/**
+ * A per-file aggregate that can be merged into another aggregate without
+ * revisiting its events. Rows stay in first-seen order for a stable merge.
+ */
+function cachedEventSummary(events) {
+  const { totals, byModel, byDay } = foldCodexEvents(events)
+  return { totals, models: [...byModel.values()], daily: [...byDay.values()] }
+}
+
+function blankEventSummary() {
+  return { totals: blankUsage(), byModel: new Map(), byDay: new Map() }
+}
+
+/** Add one cached per-file aggregate into a mutable merge accumulator. */
+function mergeEventSummary(target, summary) {
+  if (!summary) return target
+  addUsage(target.totals, summary.totals)
+  for (const row of summary.models) {
+    const model = target.byModel.get(row.id) ?? { id: row.id, ...blankUsage() }
+    addUsage(model, row)
+    target.byModel.set(row.id, model)
+  }
+  for (const row of summary.daily) {
+    const day = target.byDay.get(row.date) ?? { date: row.date, ...blankUsage() }
+    addUsage(day, row)
+    target.byDay.set(row.date, day)
+  }
+  return target
+}
+
+/**
+ * Session-level aggregates ride beside a full usage view without entering its
+ * JSON shape. A trailing window whose cutoff is older than a session's first
+ * event can then reuse the session's cached summary instead of folding every
+ * retained event again.
+ */
+const USAGE_SESSION_AGGREGATES = Symbol('usageSessionAggregates')
+
+function attachSessionAggregates(usage, sessions, ambiguous) {
+  Object.defineProperty(usage, USAGE_SESSION_AGGREGATES, {
+    value: { sessions, ambiguous },
+    enumerable: false,
+  })
+  return usage
+}
+
+function sessionAggregateOf(full, id) {
+  const meta = full?.[USAGE_SESSION_AGGREGATES]
+  if (!meta || meta.ambiguous.has(id)) return undefined
+  return meta.sessions.get(id)
 }
 
 function codexTimelinePrecision(events) {
@@ -811,7 +966,8 @@ const EFFORT_NAMES = {
 const HERMES_REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const effortName = (id) => Object.hasOwn(EFFORT_NAMES, id) ? EFFORT_NAMES[id] : id
 
-/** Collect `.jsonl` files under `dir` (bounded depth) for the Codex reader. */function collectJsonlFiles(dir, depth = 6) {
+/** Collect `.jsonl` files under `dir` (bounded depth) for the Codex reader. */
+function collectJsonlFiles(dir, depth = 10) {
   const out = []
   if (depth < 0) return out
   let entries
@@ -852,31 +1008,66 @@ function normalizeCodexLimit(limit, atMs) {
 }
 
 const ROLLOUT_CACHE_MAX = 2000
-/** file path -> { key: `<mtimeMs>:<size>`, value: parsed rollout } */
-const rolloutCache = new Map()
+/** file path -> { key: `<mtimeNs>:<size>`, value: parsed rollout, bytes, digest } */
+const rolloutCache = new BoundedUsageCache(ROLLOUT_CACHE_MAX)
+
+/** Recently written files may still change inside one filesystem timestamp tick. */
+const CACHE_VERIFY_RECENT_MS = 5000
+
+/** Parse-cache key: nanosecond mtime plus size, with a recency flag. */
+function usageSourceStat(file) {
+  const stat = statSync(file, { bigint: true })
+  return {
+    key: `${stat.mtimeNs}:${stat.size}`,
+    recent: Date.now() - Number(stat.mtimeNs / 1000000n) <= CACHE_VERIFY_RECENT_MS,
+  }
+}
+
+function usageSourceKey(file) {
+  return usageSourceStat(file).key
+}
 
 /**
  * Parsing a rollout is pure work over an immutable file, so the result is
- * cached against its size and mtime. The dashboard walks the same history on
- * every refresh, and re-parsing it made the cost of a page load grow with the
- * account's lifetime usage.
+ * cached against its nanosecond mtime and size. The dashboard walks the same
+ * history on every refresh, and re-parsing it made the cost of a page load grow
+ * with the account's lifetime usage.
+ *
+ * Archived files are stat-only. A recently written file is additionally
+ * content-checked on a cache hit: Windows can give two same-size writes inside
+ * one timestamp tick the identical mtimeNs, so the digest is the only honest
+ * way to tell them apart without re-parsing every historical rollout.
  */
 function parseRollout(file) {
-  let key
+  let info = null
   try {
-    const stat = statSync(file)
-    key = `${stat.mtimeMs}:${stat.size}`
+    info = usageSourceStat(file)
   } catch {
-    key = null
+    info = null
   }
+  const key = info?.key ?? null
   const cached = key ? rolloutCache.get(file) : undefined
-  if (cached && cached.key === key) return cached.value
-
   let text
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch {
-    return null
+  let digest
+  if (cached && cached.key === key) {
+    if (!info.recent) return cached.value
+    try {
+      text = readFileSync(file, 'utf8')
+    } catch {
+      return cached.value
+    }
+    usageParseReads += 1
+    digest = createHash('sha256').update(text).digest('hex')
+    if (cached.digest === digest) return cached.value
+  }
+  if (text === undefined) {
+    try {
+      text = readFileSync(file, 'utf8')
+    } catch {
+      return null
+    }
+    usageParseReads += 1
+    if (info?.recent) digest = createHash('sha256').update(text).digest('hex')
   }
   const value = { sessionId: '', model: '', endedAt: 0, sessionTotals: null, rate: null, rateAt: 0, contextWindow: undefined, timeline: [] }
   let previous = blankUsage()
@@ -933,11 +1124,17 @@ function parseRollout(file) {
     }
   }
   if (key) {
-    if (rolloutCache.size >= ROLLOUT_CACHE_MAX) {
-      const oldest = rolloutCache.keys().next().value
-      if (oldest !== undefined) rolloutCache.delete(oldest)
+    value.timelineSummary = cachedEventSummary(value.timeline)
+    if (value.sessionTotals) {
+      // An incomplete timestamp history affects only this rollout. Never replace
+      // another session's exact event history with its last-activity aggregate.
+      const exact = USAGE_FIELDS.every(field => (value.timelineSummary.totals[field] ?? 0) === (value.sessionTotals[field] ?? 0))
+      value.timelinePrecision = exact ? 'event' : 'session'
+      value.sessionSummary = exact
+        ? value.timelineSummary
+        : cachedEventSummary([{ at: value.endedAt, model: value.model || 'codex', ...value.sessionTotals }])
     }
-    rolloutCache.set(file, { key, value })
+    rolloutCache.set(file, { key, value, bytes: Buffer.byteLength(text), digest })
   }
   return value
 }
@@ -977,6 +1174,11 @@ function readCodexCliUsage(dir) {
   const limitsObservedAt = { primary: null, secondary: null }
   let lastContextWindow
   const timeline = []
+  const merged = blankEventSummary()
+  const sessionAggregates = new Map()
+  const ambiguousSessions = new Set()
+  let timelineEvents = 0
+  let approximateEvents = 0
 
   for (const file of files) {
     const parsed = parseRollout(file)
@@ -996,28 +1198,37 @@ function readCodexCliUsage(dir) {
     }
     if (!sessionTotals) continue
     const id = sessionId || basename(file)
-    const recorded = summarizeCodexEvents(parsed.timeline)
-    // An incomplete timestamp history affects only this rollout. Never replace
-    // another session's exact event history with its last-activity aggregate.
-    const exact = USAGE_FIELDS.every(key => (recorded.totals[key] ?? 0) === (sessionTotals[key] ?? 0))
-    const events = (exact ? parsed.timeline : [{ at: endedAt, model: model || 'codex', ...sessionTotals }])
-      .map(event => ({ ...event, sessionId: id, precision: exact ? 'event' : 'session' }))
-    for (const event of events) timeline.push(event)
-    const scoped = summarizeCodexEvents(events)
+    const exact = parsed.timelinePrecision === 'event'
+    const events = exact ? parsed.timeline : [{ at: endedAt, model: model || 'codex', ...sessionTotals }]
+    let firstAt = Infinity
+    for (const event of events) {
+      timeline.push({ ...event, sessionId: id, precision: exact ? 'event' : 'session' })
+      timelineEvents += 1
+      if (!exact) approximateEvents += 1
+      if (event.at < firstAt) firstAt = event.at
+    }
+    mergeEventSummary(merged, parsed.sessionSummary)
+    if (sessionAggregates.has(id)) ambiguousSessions.add(id)
+    sessionAggregates.set(id, {
+      summary: parsed.sessionSummary,
+      firstAt: firstAt === Infinity ? 0 : firstAt,
+    })
     sessions.push({
       id, endedAt,
       // The final active model is metadata, not the owner of the session total.
       model: model || 'codex',
-      models: scoped.models,
-      ...scoped.totals,
+      models: parsed.sessionSummary.models.map(row => ({ ...row })).sort((a, b) => b.totalTokens - a.totalTokens),
+      ...parsed.sessionSummary.totals,
       timelinePrecision: exact ? 'event' : 'session',
     })
   }
 
   sessions.sort((left, right) => right.endedAt - left.endedAt)
-  const { totals, models, daily } = summarizeCodexEvents(timeline)
+  const totals = merged.totals
+  const models = sortedModels(merged.byModel)
+  const daily = sortedDaily(merged.byDay)
   const mix = tokenMix(totals, { cacheInInput: true })
-  return {
+  const result = {
     ...empty,
     available: sessions.length > 0,
     ...totals,
@@ -1029,7 +1240,7 @@ function readCodexCliUsage(dir) {
     daily,
     timeline: timeline.sort((a, b) => a.at - b.at),
     timelineAttribution: 'per-session',
-    timelinePrecision: codexTimelinePrecision(timeline),
+    timelinePrecision: approximateEvents === 0 ? 'event' : approximateEvents === timelineEvents ? 'session' : 'mixed',
     limits,
     limitsObservedAt,
     limitsStale: Object.fromEntries(['primary', 'secondary'].map((key) => [key,
@@ -1040,6 +1251,7 @@ function readCodexCliUsage(dir) {
     note: sessions.length === 0 ? 'no codex turns recorded yet' : '',
     capabilities: { ...empty.capabilities, cost: false },
   }
+  return attachSessionAggregates(result, sessionAggregates, ambiguousSessions)
 }
 
 /**
@@ -1049,8 +1261,8 @@ function readCodexCliUsage(dir) {
  * exact events instead of guessing from a cumulative counter.
  */
 const OMP_SESSION_CACHE_MAX = 2000
-/** file path -> { key: `<mtimeMs>:<size>`, value: parsed session | null } */
-const ompSessionCache = new Map()
+/** file path -> { key: `<mtimeNs>:<size>`, value: parsed session | null, bytes, digest } */
+const ompSessionCache = new BoundedUsageCache(OMP_SESSION_CACHE_MAX)
 
 /**
  * omp's `input`, `cacheRead` and `cacheWrite` are disjoint. The dashboard's
@@ -1131,21 +1343,35 @@ function findOmpParentRequestIds(file, parentSession) {
 }
 
 function parseOmpSession(file) {
-  let key
+  let info = null
   try {
-    const stat = statSync(file)
-    key = `${stat.mtimeMs}:${stat.size}`
+    info = usageSourceStat(file)
   } catch {
     return null
   }
+  const key = info.key
   const cached = ompSessionCache.get(file)
-  if (cached && cached.key === key) return cached.value
-
   let text
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch {
-    return null
+  let digest
+  if (cached && cached.key === key) {
+    if (!info.recent) return cached.value
+    try {
+      text = readFileSync(file, 'utf8')
+    } catch {
+      return cached.value
+    }
+    usageParseReads += 1
+    digest = createHash('sha256').update(text).digest('hex')
+    if (cached.digest === digest) return cached.value
+  }
+  if (text === undefined) {
+    try {
+      text = readFileSync(file, 'utf8')
+    } catch {
+      return null
+    }
+    usageParseReads += 1
+    if (info.recent) digest = createHash('sha256').update(text).digest('hex')
   }
   const value = { id: '', parentSession: '', startedAt: 0, endedAt: 0, model: '', events: [] }
   const entries = []
@@ -1247,11 +1473,8 @@ function parseOmpSession(file) {
   }
   if (value.id.length === 0) value.id = basename(file).replace(/\.jsonl$/i, '')
   if (value.endedAt === 0) value.endedAt = value.startedAt
-  if (ompSessionCache.size >= OMP_SESSION_CACHE_MAX) {
-    const oldest = ompSessionCache.keys().next().value
-    if (oldest !== undefined) ompSessionCache.delete(oldest)
-  }
-  ompSessionCache.set(file, { key, value })
+  value.summary = cachedEventSummary(value.events)
+  ompSessionCache.set(file, { key, value, bytes: Buffer.byteLength(text), digest })
   return value
 }
 
@@ -1276,26 +1499,40 @@ function readOmpCliUsage(dir) {
 
   const sessions = []
   const timeline = []
+  const merged = blankEventSummary()
+  const sessionAggregates = new Map()
+  const ambiguousSessions = new Set()
   for (const file of files) {
     const parsed = parseOmpSession(file)
     if (!parsed || parsed.events.length === 0) continue
-    const scoped = summarizeCodexEvents(parsed.events)
+    mergeEventSummary(merged, parsed.summary)
+    let firstAt = Infinity
+    for (const event of parsed.events) {
+      timeline.push({ ...event, sessionId: parsed.id })
+      if (event.at < firstAt) firstAt = event.at
+    }
+    if (sessionAggregates.has(parsed.id)) ambiguousSessions.add(parsed.id)
+    sessionAggregates.set(parsed.id, {
+      summary: parsed.summary,
+      firstAt: firstAt === Infinity ? 0 : firstAt,
+    })
     sessions.push({
       id: parsed.id,
       parentSession: parsed.parentSession,
       endedAt: parsed.endedAt,
       model: parsed.model || 'omp',
-      models: scoped.models,
-      ...scoped.totals,
+      models: parsed.summary.models.map(row => ({ ...row })).sort((a, b) => b.totalTokens - a.totalTokens),
+      ...parsed.summary.totals,
       timelinePrecision: 'event',
     })
-    for (const event of parsed.events) timeline.push({ ...event, sessionId: parsed.id })
   }
   sessions.sort((left, right) => right.endedAt - left.endedAt)
-  const { totals, models, daily } = summarizeCodexEvents(timeline)
+  const totals = merged.totals
+  const models = sortedModels(merged.byModel)
+  const daily = sortedDaily(merged.byDay)
   const mix = tokenMix(totals, { cacheInInput: true })
   const available = sessions.length > 0
-  return {
+  const result = {
     ...empty,
     available,
     ...totals,
@@ -1311,6 +1548,7 @@ function readOmpCliUsage(dir) {
     note: available ? '' : 'no omp turns recorded yet',
     capabilities: { ...empty.capabilities, cost: available, rateLimits: available },
   }
+  return attachSessionAggregates(result, sessionAggregates, ambiguousSessions)
 }
 
 /**
@@ -2617,7 +2855,9 @@ class CliAdapter {
     this.listCache = new Map()
     this.limitsCache = undefined
     this.routeFactsCache = undefined
+    this.routeFactsPending = undefined
     this.cliUsageCache = new Map()
+    this.cliUsagePending = new Map()
   }
 
   /** Record a failed turn so the dashboard shows it beside the successful ones. */
@@ -2964,6 +3204,19 @@ class CliAdapter {
     if (this.routeFactsCache && now - this.routeFactsCache.at < ROUTE_FACTS_TTL_MS) {
       return this.routeFactsCache.entries
     }
+    // Two dashboard requests can miss the same TTL. Share one probe instead of
+    // spawning every sign-in and model probe twice.
+    if (this.routeFactsPending) return this.routeFactsPending
+    const pending = this.readRouteFacts()
+    this.routeFactsPending = pending
+    try {
+      return await pending
+    } finally {
+      if (this.routeFactsPending === pending) this.routeFactsPending = undefined
+    }
+  }
+
+  async readRouteFacts() {
     const usage = new Map(this.ledger?.summary().providers.map((row) => [row.key, row]) ?? [])
     await this.loadOpencodeModelInfo()
     // Sign-in probes spawn a CLI each, and model listing may too. They are
@@ -3014,12 +3267,21 @@ class CliAdapter {
    * trailing window (7 by convention on the dashboard); 0 means lifetime.
    * Results are cached per window because they touch disk or spawn a process.
    */
-  invalidateCaches() {
-    rolloutCache.clear()
-    grokSessionCache.clear()
-    codexCatalogCache.clear()
+  invalidateCaches({ parse = false } = {}) {
+    // A manual force refresh invalidates derived answers, not the parse work.
+    // Stat and content keys already notice a changed source file; re-reading an
+    // unchanged multi-second history just to rebuild the same aggregates is
+    // waste. Tests and diagnostics can still drop the parse caches explicitly.
+    if (parse) {
+      rolloutCache.clear()
+      grokSessionCache.clear()
+      codexCatalogCache.clear()
+      ompSessionCache.clear()
+    }
     this.cliUsageCache.clear()
+    this.cliUsagePending.clear()
     this.routeFactsCache = undefined
+    this.routeFactsPending = undefined
     this.codexLimitsCache = undefined
     this.limitsCache = undefined
     this.listCache.clear()
@@ -3027,7 +3289,6 @@ class CliAdapter {
     this.opencodeModelInfoPending = undefined
     this.ompModelInfo = undefined
     this.ompModelInfoPending = undefined
-    ompSessionCache.clear()
   }
 
   async cliUsage(days = 0, { force = false } = {}) {
@@ -3036,6 +3297,21 @@ class CliAdapter {
     const now = Date.now()
     const cached = this.cliUsageCache.get(windowDays)
     if (cached && now - cached.at < CLI_USAGE_TTL_MS) return cached.value
+    const pending = this.cliUsagePending.get(windowDays)
+    if (pending) return pending
+    // The dashboard and the JSON endpoint can expire the same window together.
+    // One shared read means one disk walk and one set of CLI spawns.
+    const run = this.readCliUsage(windowDays)
+    this.cliUsagePending.set(windowDays, run)
+    try {
+      return await run
+    } finally {
+      if (this.cliUsagePending.get(windowDays) === run) this.cliUsagePending.delete(windowDays)
+    }
+  }
+
+  async readCliUsage(windowDays) {
+    const now = Date.now()
     // `opencode stats --days N` covers N calendar days including today, not a
     // trailing N*24h range. One extra day makes short ranges fully covered.
     const statsDays = windowDays > 0 ? Math.ceil(windowDays) + 1 : 0
@@ -6212,6 +6488,17 @@ export function apply(ctx, config) {
   )
 }
 
+/** Parse-cache counters used by the efficiency suite to prove bounded work. */
+function usageCacheStats() {
+  return {
+    summarizeCalls: summarizeCodexEventsCalls,
+    sourceReads: usageParseReads,
+    grok: grokSessionCache.stats(),
+    codex: rolloutCache.stats(),
+    omp: ompSessionCache.stats(),
+  }
+}
+
 export {
   buildTools,
   compareVersions,
@@ -6229,12 +6516,15 @@ export {
   readHermesQuotas,
   parseHermesInsights,
   resolveWindowsShim,
+  summarizeCodexEvents,
   updateCommand,
   UpdateManager,
   readCodexModelList,
   renderUsageHtml,
   SignInManager,
   toOpencodeCliUsage,
+  usageCacheStats,
+  usageSourceKey,
   UsageLedger,
   windowCliUsage,
   windowGrokUsage,
