@@ -13,6 +13,26 @@ to open OMP, Hermes, OpenCode, Codex, or Grok to use their commands.
 The bridge is per selected CLI. It is not a cross-CLI MCP and does not merge
 all CLIs into one menu.
 
+## OMP probe result
+
+The OMP probe (`bc0e777`) established:
+
+- RPC returns the 50 builtin commands plus user-sourced commands; aliases and
+  input hints are real.
+- A headless-created session is shared exactly by the TUI and by
+  `--mode rpc --resume`; all writers append to one JSONL.
+- RPC `prompt` with `/command` runs builtin handlers, emits `command_output`,
+  and settles on the `prompt` response with `agentInvoked: false`. It never
+  emits `prompt_result`; waiting for that hangs.
+- `/security status` is RPC-capable. PTY is for catalog-absent TUI commands
+  and interactive UI only.
+- `/help` is not in the catalog. Unknown slash commands sent through RPC
+  become model turns; catalog gating is mandatory, and `/help` is host-rendered
+  or PTY-driven.
+- `/session info` over RPC is reduced; use `get_session_stats` for counts.
+- The turn adapter must replace `--no-session` with `--session-dir` plus the
+  id from the first `session` event.
+
 ## Decisions
 
 These were settled after the design review and the user's choice of Model A.
