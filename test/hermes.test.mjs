@@ -156,11 +156,12 @@ const args = adapter.config.providers.hermes.buildArgs('anthropic/claude-sonnet-
   yolo: true,
   source: 'tool',
 })
-for (const expected of ['chat', '--query-file', '/tmp/prompt.txt', '--format', 'stream-json', '--oneshot', '--source', 'tool', '-m', 'anthropic/claude-sonnet-4.6', '--provider', 'anthropic', '--reasoning', 'high', '--yolo', '--image', '/tmp/image.png']) {
+for (const expected of ['chat', '--query-file', '/tmp/prompt.txt', '--format', 'stream-json', '--oneshot', '--source', 'tool', '-m', 'anthropic/claude-sonnet-4.6', '--provider', 'anthropic', '--reasoning', 'high', '--yolo']) {
   assert(args.includes(expected), `the Hermes launch includes ${expected}`)
 }
-const budgeted = adapter.config.providers.hermes.buildArgs('m', 'prompt', '/tmp/prompt.txt', { timeoutMs: 100000, maxTurns: 12 })
-assertEqual(budgeted[budgeted.indexOf('--run-budget') + 1], '90', 'the run budget is 90% of the finite route timeout, in seconds')
+const budgeted = adapter.config.providers.hermes.buildArgs('m', 'prompt', '/tmp/prompt.txt', { timeoutMs: 100000, maxTurns: 12, images: ['/tmp/one.png'] })
+assert(!budgeted.includes('--run-budget'), 'no run budget is passed: the gateway chat path rejects --run-budget (use agent.run_budget_seconds in hermes config.yaml)')
+assert(!budgeted.includes('--image'), 'no image flag is passed: the gateway chat path rejects --image')
 assertEqual(budgeted[budgeted.indexOf('--max-turns') + 1], '12', 'a configured max-turns is passed through')
 const unbounded = adapter.config.providers.hermes.buildArgs('m', 'prompt', '/tmp/prompt.txt', { timeoutMs: Infinity })
 assert(!unbounded.includes('--run-budget'), 'no run budget is invented when the timeout is not finite')
@@ -301,7 +302,7 @@ const clampedImages = mount({
     hermes: { bin: process.execPath, imageLimit: 3 },
   },
 })
-assertEqual(clampedImages.adapter.config.providers.hermes.imageLimit, 1, 'Hermes is clamped to its one-image transport')
+assertEqual(clampedImages.adapter.config.providers.hermes.imageLimit, 0, 'Hermes images are disabled: the gateway chat path rejects --image')
 
 const signedIn = new SignInManager({
   cwd: root,

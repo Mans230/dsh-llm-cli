@@ -78,7 +78,8 @@ doesn't forward MCP connections directly.
   takes precedence over discovered limits.
 - **Image input:** With a vision-capable model, attach PNG, JPEG, WebP, or GIF
   files up to 20 MiB each; OpenCode's `--file` transport accepts 10 MiB.
-  OpenCode and Hermes accept one image per request; OMP accepts five; Grok
+  OpenCode accepts one image per request; Hermes takes none through its gateway
+  chat path (use its TUI or Desktop app for images); OMP accepts five; Grok
   and Codex accept up to eight. The plugin removes its temporary attachment
   files after the turn.
 - **Codex sandbox:** Defaults to `read-only`. A profile may request
@@ -190,7 +191,7 @@ available to you.
 | `usageFile`, `grokUsageDir`, `codexUsageDir`, `ompUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`; `ompUsageDir` defaults to `~/.omp/agent/sessions`. |
 | `providers.omp.{loginArgs,statusArgs,quotaArgs,modelInfoArgs}` | omp's sign-in provider, status probe, `omp usage --json` caller, and catalog command. The defaults use `openai-codex-device`, `models --json`, `usage --json`, and `models --json`. |
 | `providers.hermes.{loginArgs,statusArgs,quotaArgs,insightsArgs}` | Hermes' sign-in provider, `hermes status` probe, account-window caller, and insights command. Defaults use `auth add openai-codex --type oauth --no-browser`, `status --full`, `usage --json`, and `insights --days N`. |
-| `providers.hermes.{provider,yolo,reasoningLevels,maxTurns}` | Pass `--provider` for the run, opt into auto-approved commands, restrict the reasoning levels offered in the picker, or cap tool-calling turns. Every Hermes chat launch also passes `--run-budget` at 90% of the finite route timeout so it can finish before the harness discards a timed-out turn. Hermes accepts one image per request. |
+| `providers.hermes.{provider,yolo,reasoningLevels,maxTurns}` | Pass `--provider` for the run, opt into auto-approved commands, restrict the reasoning levels offered in the picker, or cap tool-calling turns. Never passes `--run-budget` (the Hermes gateway rejects it); instead set `agent.run_budget_seconds` in Hermes' config.yaml (90% of the route timeout) so one-shot runs finish before the harness discards a timed-out turn. The gateway also rejects `--image`, so this route takes no attachments; use the Hermes TUI or Desktop app for image turns. |
 | `codexModelsCache`, `providers.codex.appServer`, `providers.codex.liveQuota` | Override the Codex model catalog path, use legacy `exec --json`, or disable live quota reads. |
 | `plan.opencode`, `plan.grok`, `plan.omp` | Optional budget gauges using `monthlyBudgetUsd`, `monthlyBudgetTokens`, and `resetDay` (1–28). `plan.grok.weeklyPremium` can supply a manual quota snapshot. |
 | `dashboardToken` | Legacy dashboard access when the host doesn't provide owner-session authentication. Use a token of at least 16 characters. |

@@ -286,7 +286,9 @@ function defaultRoutes() {
       // Always write the transcript to a file: Hermes reads it verbatim and
       // the Windows command line stays far below its length limit.
       promptMode: 'file',
-      imageLimit: 1,
+      // The gateway chat path rejects --image (hermes >= 0.23.6); image turns
+      // belong to the Hermes TUI/Desktop. Reject them here with a clear limit.
+      imageLimit: 0,
       // The documented protocol always ends with a `result`; a process that
       // exits after partial deltas is a failed turn, not a short answer.
       terminalEvent: true,
@@ -295,18 +297,19 @@ function defaultRoutes() {
         const args = ['chat', ...query, '--format', 'stream-json', '--oneshot', '-m', model, '--source', execution.source ?? 'tool']
         if (execution.provider) args.push('--provider', execution.provider)
         if (execution.effort) args.push('--reasoning', execution.effort)
-        // The harness SIGKILLs at timeoutMs; give Hermes a budget just inside
-        // that so it can wrap up and still emit its terminal result. Both flags
-        // are present in `hermes chat --help` (--run-budget SECONDS,
-        // --max-turns N); only pass them when a finite value is configured.
-        if (Number.isFinite(execution.timeoutMs) && execution.timeoutMs > 0) {
-          args.push('--run-budget', String(Math.max(1, Math.round((execution.timeoutMs * 0.9) / 1000))))
-        }
+        // The harness SIGKILLs at timeoutMs; a run budget just inside that used
+        // to let Hermes wrap up and still emit its terminal result. The gateway
+        // chat path (hermes >= 0.23.6) rejects `--run-budget` as an unsupported
+        // option (hermes_cli/gateway_chat.py `_UNSUPPORTED`) and tells callers
+        // to set `agent.run_budget_seconds` in hermes' config.yaml instead —
+        // so never pass it here. `--max-turns` stays on the gateway's allowed
+        // policy list; only pass it when a finite value is configured.
         if (Number.isFinite(execution.maxTurns) && execution.maxTurns > 0) {
           args.push('--max-turns', String(Math.floor(execution.maxTurns)))
         }
         if (execution.yolo) args.push('--yolo')
-        if (execution.images?.length) args.push('--image', execution.images[0])
+        // `--image` is also rejected by the gateway chat path; the route's zero
+        // image limit stops attachments before a spawn.
         return args
       },
     },
@@ -6935,9 +6938,8 @@ function normalizeConfig(raw) {
       throw new Error('llm-cli: providers.codex.sandbox must be read-only or workspace-write')
     }
     if (id === 'hermes') {
-      // `hermes chat --image` takes one path; a larger configured limit would
-      // accept images that are never sent.
-      merged.imageLimit = 1
+      // The gateway chat path rejects --image, so Hermes accepts no images here.
+      merged.imageLimit = 0
       // Hermes keeps its picker catalog on disk; read it instead of assuming
       // the configured default is the only model.
       const hermesConfig = readHermesConfig(merged)
