@@ -194,6 +194,34 @@ try {
     assertEqual(reader.get('dsh-1', 'omp').cliSessionId, 'cli-dddd', 'reader sees a same-size rapid rewrite')
   }
 
+  // An external deletion must be observed by `get`, and reading must not
+  // recreate the file from this instance's stale snapshot.
+  {
+    const file = join(dir, 'external-delete.json')
+    const reader = createSessionMap({ file })
+    const writer = createSessionMap({ file, now: () => 1 })
+    writer.set(ref({ cliSessionId: 'cli-deleted' }))
+    assertEqual(reader.get('dsh-1', 'omp').cliSessionId, 'cli-deleted', 'reader sees the ref before the deletion')
+
+    rmSync(file)
+    assertEqual(reader.get('dsh-1', 'omp'), undefined, 'a sibling deletion is observed by get')
+    assertEqual(reader.get('dsh-1', 'omp'), undefined, 'repeated reads stay empty after the deletion')
+    assert(!existsSync(file), 'get does not resurrect the deleted file')
+  }
+
+  // An external corruption after a valid load must degrade to an empty map
+  // through `get`, not throw and not keep serving the previous refs.
+  {
+    const file = join(dir, 'external-corrupt.json')
+    const map = createSessionMap({ file, now: () => 1 })
+    map.set(ref({ cliSessionId: 'cli-valid' }))
+    assertEqual(map.get('dsh-1', 'omp').cliSessionId, 'cli-valid', 'valid file reads before corruption')
+
+    writeFileSync(file, '{"sessions": [ this is not json')
+    assertEqual(map.get('dsh-1', 'omp'), undefined, 'get degrades to empty after external corruption')
+    assertEqual(map.needsReplay(undefined, 0), true, 'corrupt reload still answers replay')
+  }
+
   // A removal from one instance must not be undone by a sibling's stale write.
   {
     const file = join(dir, 'cross-removal.json')
