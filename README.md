@@ -92,6 +92,32 @@ doesn't forward MCP connections directly.
   need, or set `providers.hermes.yolo: true` only for a host where you accept
   auto-approved commands.
 
+### Slash-command menus
+
+Each enabled route registers its CLI's slash-command menu on the agent that
+selects the route. Protocol and headless commands run today. Full-screen TUI
+commands require a Harness terminal screen API; the installed alpha.2–alpha.4
+packages expose sanitized viewport text only, so those commands stay
+catalog-only with an actionable error instead of disappearing from the menu.
+
+- An injected generic `commandPty` runner (without `tui: true`) is not a TUI
+  runner. Affected commands degrade per-command to catalog-only; the provider
+  and its other commands stay available.
+- Injected `commandPty`/`commandTerminalType` runners are caller-owned. A runner
+  that spawns a PTY must close it itself or use the bridge's
+  `ownTerminalSession`/`closeTerminalSession` ownership hooks. Opaque runners
+  that ignore teardown can leak a PTY at plugin disposal.
+- Bridge-created runners use a provider-bound terminal facade and close every
+  PTY they spawn during agent, provider, or plugin teardown.
+
+**OpenCode private server:** a managed host can start a lazy private
+`opencode serve` per profile/cwd, enabled by `opencodeServerAutoStart` (default
+`true`). Configured server handles are borrowed unless
+`opencodeServerOwned: true`; hosts and tests can inject an
+`opencodeServerManagerFactory`. No server starts during plugin apply. Without an
+injected handle the default manager starts one lazily on catalog load or command;
+set `opencodeServerAutoStart: false` to keep OpenCode catalog-only.
+
 ### Subagents
 
 Each enabled route also registers a Harness subagent provider under its route
@@ -192,6 +218,7 @@ available to you.
 | `providers.hermes.configPath` | Optional path to Hermes' `config.yaml`. The picker reads `model.default` and `model.provider` from it directly (default: `$HERMES_HOME/config.yaml`, then `%LOCALAPPDATA%\hermes\config.yaml`, `~/.hermes/config.yaml`, and `$XDG_CONFIG_HOME/hermes/config.yaml`) and falls back to `hermes config get` only when the file is absent or unreadable. |
 | `includeSystemPrompt`, `toolBridge` | Set either to `false` to stop forwarding instructions or disable the JSON tool relay, respectively. |
 | `usageFile`, `grokUsageDir`, `codexUsageDir`, `ompUsageDir`, `opencodeStats.args` | Overrides for the ledger and CLI usage sources. The ledger defaults to `~/.dsh/llm-cli-usage.json`; `ompUsageDir` defaults to `~/.omp/agent/sessions`. |
+| `sessionDir`, `sessionMapFile` | OMP's shared CLI-session storage. Each DSH session gets `<sessionDir>/omp/<dsh-session-id>/`; `sessionDir` defaults to `~/.dsh/llm-cli-sessions`. `sessionMapFile` stores the DSH-to-OMP id map and replay watermark, defaulting to `~/.dsh/llm-cli-sessions.json`. Both are created private to the host user (`0700` directories, `0600` map). |
 | `providers.omp.{loginArgs,statusArgs,quotaArgs,modelInfoArgs}` | omp's sign-in provider, status probe, `omp usage --json` caller, and catalog command. The defaults use `openai-codex-device`, `models --json`, `usage --json`, and `models --json`. |
 | `providers.hermes.{loginArgs,statusArgs,quotaArgs,insightsArgs}` | Hermes' sign-in provider, `hermes status` probe, account-window caller, and insights command. Defaults use `auth add openai-codex --type oauth --no-browser`, `status --full`, `usage --json`, and `insights --days N`. |
 | `providers.hermes.profile` | Optional Hermes profile name. When set, every Hermes command runs with `-p <profile>`, so status, model discovery, sign-in and chat read the same credential store; the picker also reads `profiles/<name>/config.yaml` for that profile's `model.default`/`model.provider`. Use this when the signed-in account lives in a named profile rather than the default `$HERMES_HOME`. |

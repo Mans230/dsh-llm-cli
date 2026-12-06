@@ -1,0 +1,1228 @@
+{
+  "provider": "hermes",
+  "fetchedAt": 0,
+  "commands": [
+    {
+      "name": "start",
+      "description": "Acknowledge platform start pings without a reply",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true,
+      "desktop": "messaging"
+    },
+    {
+      "name": "new",
+      "description": "Start a new session (fresh session ID + history)",
+      "aliases": [
+        "reset"
+      ],
+      "inputHint": "[name]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "topic",
+      "description": "Enable or inspect Telegram DM topic sessions",
+      "aliases": [],
+      "inputHint": "[off|help|session-id]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true,
+      "desktop": "messaging"
+    },
+    {
+      "name": "clear",
+      "description": "Clear screen and start a new session",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Session",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "redraw",
+      "description": "Force a full UI repaint (recovers from terminal drift)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Session",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "history",
+      "description": "Show conversation history",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Session",
+      "cli_only": true
+    },
+    {
+      "name": "save",
+      "description": "Export the current conversation (bare /save shows usage)",
+      "aliases": [],
+      "inputHint": "<json|md|html> [filename] [redact]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "retry",
+      "description": "Retry the last message (resend to agent)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "prompt",
+      "description": "Compose your next prompt in $EDITOR (markdown), then send it",
+      "aliases": [
+        "compose"
+      ],
+      "inputHint": "[initial text]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Session",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "undo",
+      "description": "Back up N user turns and re-prompt (default 1)",
+      "aliases": [],
+      "inputHint": "[N]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "rewind",
+      "description": "Rewind to an earlier prompt to edit & resend it, or fork from there (Esc Esc)",
+      "aliases": [],
+      "inputHint": "[N | fork N]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Session",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "title",
+      "description": "Set a title for the current session",
+      "aliases": [],
+      "inputHint": "[name]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "handoff",
+      "description": "Hand off this session to a messaging platform (Telegram, Discord, etc.)",
+      "aliases": [],
+      "inputHint": "<platform>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Session",
+      "cli_only": true
+    },
+    {
+      "name": "branch",
+      "description": "Branch the current session (new thread on Discord/Telegram/Slack/Matrix; --here stays here)",
+      "aliases": [
+        "fork"
+      ],
+      "inputHint": "[--here] [name]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "worktree",
+      "description": "Show, list, create, or prune isolated git worktrees",
+      "aliases": [],
+      "inputHint": "[new [name]|list|prune [--dry-run]]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Session",
+      "cli_only": true,
+      "desktop": "terminal",
+      "subcommands": [
+        "new",
+        "list",
+        "prune"
+      ]
+    },
+    {
+      "name": "compress",
+      "description": "Compress conversation context (add 'here [N]' to keep recent N turns; --preview shows what would happen)",
+      "aliases": [
+        "compact"
+      ],
+      "inputHint": "[here [N] | focus topic | --preview|--dry-run]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "rollback",
+      "description": "List or restore filesystem checkpoints (restores keep your hand-edits; --all overrides)",
+      "aliases": [],
+      "inputHint": "[number] [--all]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "backup",
+      "description": "State snapshots and shareable profile archives (snapshot, export, import)",
+      "aliases": [],
+      "inputHint": "[snapshot [list|create [label]|restore <id>|prune [N]] | export [profile] [-o out.tar.gz] | import <archive.tar.gz> [--name <name>]]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Session",
+      "cli_only": true,
+      "subcommands": [
+        "snapshot",
+        "export",
+        "import"
+      ]
+    },
+    {
+      "name": "stop",
+      "description": "Interrupt the running turn and stop this session's background subagents and processes",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "discard",
+      "description": "Drop a turn lost when Hermes restarted so this chat's queue runs again",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "desktop": "terminal"
+    },
+    {
+      "name": "pause",
+      "description": "Pause new work globally (emergency stop); '/pause off' resumes",
+      "aliases": [],
+      "inputHint": "[reason | off]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "approve",
+      "description": "Approve a pending dangerous command",
+      "aliases": [],
+      "inputHint": "[session|always]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true
+    },
+    {
+      "name": "deny",
+      "description": "Deny a pending dangerous command (optionally with a reason)",
+      "aliases": [],
+      "inputHint": "[all] [reason]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true
+    },
+    {
+      "name": "bg",
+      "description": "Run a prompt in a separate background session",
+      "aliases": [],
+      "inputHint": "<prompt>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "btw",
+      "description": "Ask a side question about the current conversation without interrupting it",
+      "aliases": [],
+      "inputHint": "<question>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "agents",
+      "description": "Show active agents and running tasks",
+      "aliases": [
+        "tasks"
+      ],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "journey",
+      "description": "Open the learning journey timeline",
+      "aliases": [
+        "learning",
+        "memory-graph"
+      ],
+      "inputHint": "[list|delete <id>|edit <id>]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Session",
+      "cli_only": true,
+      "subcommands": [
+        "list",
+        "delete",
+        "edit"
+      ]
+    },
+    {
+      "name": "queue",
+      "description": "Queue a prompt for the next turn, or list/edit/rm/move/clear queued prompts",
+      "aliases": [
+        "q"
+      ],
+      "inputHint": "[<prompt>|list|edit N <prompt>|rm N|move A B|clear]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "subcommands": [
+        "list",
+        "edit",
+        "rm",
+        "move",
+        "clear",
+        "add"
+      ]
+    },
+    {
+      "name": "steer",
+      "description": "Inject a message after the next tool call without interrupting",
+      "aliases": [
+        "s"
+      ],
+      "inputHint": "<prompt>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "goal",
+      "description": "Set a standing goal Hermes works on across turns until achieved",
+      "aliases": [],
+      "inputHint": "[text | -- <text> | draft <text> | show | add <criterion> | remove <N|all> | subgoals | gate add <cmd> | pause | resume | clear | status | wait <pid> | unwait]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "refine",
+      "description": "Review this conversation now and save lessons to memory/skills",
+      "aliases": [],
+      "inputHint": "[focus instructions]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "review",
+      "description": "Spawn an independent subagent to review the work just discussed (PR, code, docs)",
+      "aliases": [],
+      "inputHint": "[review instructions]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "loop",
+      "description": "Re-run a prompt on a recurring interval in this session",
+      "aliases": [],
+      "inputHint": "[interval] <prompt> [--times N] [--forever] [--later] [--until <condition>] | status | pause | resume | stop",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "plan",
+      "description": "Write a markdown implementation plan to .hermes/plans/ without executing anything",
+      "aliases": [],
+      "inputHint": "[task]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "sendsPrompt": true,
+      "category": "Session"
+    },
+    {
+      "name": "moa",
+      "description": "Run one prompt through the default Mixture of Agents preset, then restore your model",
+      "aliases": [],
+      "inputHint": "<prompt>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "sendsPrompt": true,
+      "category": "Session"
+    },
+    {
+      "name": "status",
+      "description": "Show session, model, token, and context info",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "context",
+      "description": "Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput",
+      "aliases": [
+        "ctx"
+      ],
+      "inputHint": "[all]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "subcommands": [
+        "all"
+      ]
+    },
+    {
+      "name": "whoami",
+      "description": "Show your slash command access (admin / user)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info"
+    },
+    {
+      "name": "profile",
+      "description": "Show active profile name and home directory",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "registry",
+      "driver": "headless",
+      "category": "Info"
+    },
+    {
+      "name": "sethome",
+      "description": "Set this chat as the home channel",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true,
+      "desktop": "messaging"
+    },
+    {
+      "name": "resume",
+      "description": "Browse previous sessions or resume one",
+      "aliases": [],
+      "inputHint": "[name|id|number | all | full | search <query>]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session"
+    },
+    {
+      "name": "config",
+      "description": "Show current configuration",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Configuration",
+      "cli_only": true
+    },
+    {
+      "name": "model",
+      "description": "Switch model (session-scoped; --global to persist)",
+      "aliases": [],
+      "inputHint": "[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh] | --runtime [auto|codex_app_server]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "desktop": "hidden"
+    },
+    {
+      "name": "personality",
+      "description": "Set a predefined personality",
+      "aliases": [],
+      "inputHint": "[name]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration"
+    },
+    {
+      "name": "statusbar",
+      "description": "Toggle the context/model status bar",
+      "aliases": [
+        "sb"
+      ],
+      "inputHint": "[battery [on|off|status] | indicator [ascii|emoji|kaomoji|unicode]]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Configuration",
+      "cli_only": true,
+      "desktop": "terminal",
+      "subcommands": [
+        "battery",
+        "indicator"
+      ]
+    },
+    {
+      "name": "timestamps",
+      "description": "Toggle [HH:MM] timestamps on messages and /history",
+      "aliases": [
+        "ts"
+      ],
+      "inputHint": "[on|off|status]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Configuration",
+      "cli_only": true,
+      "subcommands": [
+        "on",
+        "off",
+        "status"
+      ]
+    },
+    {
+      "name": "diff",
+      "description": "Show git changes in the working directory",
+      "aliases": [],
+      "inputHint": "[staged|all|session] [--stat] [path...]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info",
+      "subcommands": [
+        "staged",
+        "all",
+        "session"
+      ]
+    },
+    {
+      "name": "verbose",
+      "description": "Cycle tool progress display: off -> new -> all -> verbose",
+      "aliases": [],
+      "inputHint": "[off|new|all|verbose]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "cli_only": true,
+      "gateway_config_gate": "display.tool_progress_command",
+      "desktop": "terminal",
+      "subcommands": [
+        "off",
+        "new",
+        "all",
+        "verbose",
+        "focus"
+      ]
+    },
+    {
+      "name": "footer",
+      "description": "Toggle gateway runtime-metadata footer on final replies",
+      "aliases": [],
+      "inputHint": "[on|off|status]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "desktop": "terminal",
+      "subcommands": [
+        "on",
+        "off",
+        "status"
+      ]
+    },
+    {
+      "name": "mute",
+      "description": "Silence this chat (no replies) until you send /mute again",
+      "aliases": [],
+      "inputHint": "[duration]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true,
+      "desktop": "messaging"
+    },
+    {
+      "name": "yolo",
+      "description": "Toggle YOLO mode (skip all dangerous command approvals)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration"
+    },
+    {
+      "name": "approvals",
+      "description": "Show or set the persistent dangerous-command approval mode",
+      "aliases": [],
+      "inputHint": "[manual|smart|off]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "subcommands": [
+        "manual",
+        "smart",
+        "off"
+      ]
+    },
+    {
+      "name": "reasoning",
+      "description": "Manage reasoning effort and display",
+      "aliases": [],
+      "inputHint": "[level|show|hide|full|clamp] [--global]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "subcommands": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "show",
+        "hide",
+        "on",
+        "off",
+        "full",
+        "clamp",
+        "--global"
+      ]
+    },
+    {
+      "name": "fast",
+      "description": "Fast mode — OpenAI Priority Processing / Anthropic Fast Mode (normal/fast/auto/cold/ultrafast)",
+      "aliases": [],
+      "inputHint": "[normal|fast|auto|cold|ultrafast|status] [--global]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "desktop": "advanced",
+      "subcommands": [
+        "normal",
+        "fast",
+        "auto",
+        "cold",
+        "ultrafast",
+        "ultra",
+        "status",
+        "on",
+        "off",
+        "--global"
+      ]
+    },
+    {
+      "name": "skin",
+      "description": "Show or change the display skin/theme",
+      "aliases": [],
+      "inputHint": "[name]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Configuration",
+      "cli_only": true
+    },
+    {
+      "name": "voice",
+      "description": "Toggle voice mode",
+      "aliases": [],
+      "inputHint": "[on|off|tts|status]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "desktop": "composer-voice",
+      "subcommands": [
+        "on",
+        "off",
+        "tts",
+        "status"
+      ]
+    },
+    {
+      "name": "wake",
+      "description": "Toggle the 'Hey Hermes' wake word listener",
+      "aliases": [],
+      "inputHint": "[on|off|status]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Configuration",
+      "cli_only": true,
+      "subcommands": [
+        "on",
+        "off",
+        "status"
+      ]
+    },
+    {
+      "name": "busy",
+      "description": "Control how messages behave while Hermes is working",
+      "aliases": [],
+      "inputHint": "[queue|steer|interrupt|status]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Configuration",
+      "desktop": "terminal",
+      "subcommands": [
+        "queue",
+        "steer",
+        "interrupt",
+        "status"
+      ]
+    },
+    {
+      "name": "autoprune",
+      "description": "Turn automatic pruning of old sessions on or off",
+      "aliases": [],
+      "inputHint": "[on|off|later|status]",
+      "source": "builtin",
+      "executor": "registry",
+      "driver": "headless",
+      "category": "Configuration",
+      "subcommands": [
+        "on",
+        "off",
+        "later",
+        "status"
+      ]
+    },
+    {
+      "name": "tools",
+      "description": "Manage tools: /tools [list|disable|enable] [name...]",
+      "aliases": [],
+      "inputHint": "[list|disable|enable] [name...]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "toolsets",
+      "description": "List available toolsets",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "skills",
+      "description": "Search, install, inspect, or manage skills",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "gateway_config_gate": "skills.write_approval",
+      "subcommands": [
+        "search",
+        "browse",
+        "inspect",
+        "install",
+        "audit",
+        "pending",
+        "approve",
+        "reject",
+        "diff",
+        "approval"
+      ]
+    },
+    {
+      "name": "memory",
+      "description": "Review pending memory writes / toggle the approval gate",
+      "aliases": [],
+      "inputHint": "[pending|approve|reject|approval] [id|on|off]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "subcommands": [
+        "pending",
+        "approve",
+        "reject",
+        "approval"
+      ]
+    },
+    {
+      "name": "bundles",
+      "description": "List skill bundles (aliases /<name> for multiple skills)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "registry",
+      "driver": "headless",
+      "category": "Tools & Skills"
+    },
+    {
+      "name": "pet",
+      "description": "Toggle or adopt a petdex mascot (/pet, /pet list, /pet <slug>)",
+      "aliases": [],
+      "inputHint": "[toggle|list|scale <n>|hatch <description>|<slug>]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "subcommands": [
+        "toggle",
+        "list",
+        "scale",
+        "off",
+        "hatch"
+      ]
+    },
+    {
+      "name": "learn",
+      "description": "Learn a reusable skill from anything you describe (dirs, URLs, this chat, notes)",
+      "aliases": [],
+      "inputHint": "<what to learn from>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "sendsPrompt": true,
+      "category": "Tools & Skills"
+    },
+    {
+      "name": "init",
+      "description": "Generate or update AGENTS.md project instructions from a repo scan",
+      "aliases": [],
+      "inputHint": "[notes]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "sendsPrompt": true,
+      "category": "Tools & Skills"
+    },
+    {
+      "name": "cron",
+      "description": "Manage scheduled tasks",
+      "aliases": [],
+      "inputHint": "[subcommand]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "desktop": "terminal",
+      "subcommands": [
+        "list",
+        "add",
+        "create",
+        "edit",
+        "pause",
+        "resume",
+        "run",
+        "remove"
+      ]
+    },
+    {
+      "name": "suggestions",
+      "description": "Review suggested automations (accept/dismiss)",
+      "aliases": [
+        "suggest"
+      ],
+      "inputHint": "[accept|dismiss N | catalog]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "subcommands": [
+        "accept",
+        "dismiss",
+        "catalog",
+        "clear"
+      ]
+    },
+    {
+      "name": "blueprint",
+      "description": "Set up an automation from a blueprint template",
+      "aliases": [
+        "bp"
+      ],
+      "inputHint": "[name] [slot=value ...]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "sendsPrompt": true,
+      "category": "Tools & Skills"
+    },
+    {
+      "name": "curator",
+      "description": "Background skill maintenance (status, run, pin, archive, list-archived)",
+      "aliases": [],
+      "inputHint": "[subcommand]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "desktop": "advanced",
+      "subcommands": [
+        "status",
+        "run",
+        "pause",
+        "resume",
+        "pin",
+        "unpin",
+        "restore",
+        "list-archived"
+      ]
+    },
+    {
+      "name": "kanban",
+      "description": "Multi-profile collaboration board (tasks, links, comments)",
+      "aliases": [],
+      "inputHint": "[subcommand]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "desktop": "advanced",
+      "subcommands": [
+        "init",
+        "boards",
+        "create",
+        "list",
+        "ls",
+        "show",
+        "assign",
+        "reclaim",
+        "reassign",
+        "diagnostics",
+        "diag",
+        "link",
+        "unlink",
+        "claim",
+        "comment",
+        "complete",
+        "edit",
+        "block",
+        "unblock",
+        "archive",
+        "tail",
+        "dispatch",
+        "stats",
+        "notify-subscribe",
+        "notify-list",
+        "notify-unsubscribe",
+        "log",
+        "runs",
+        "heartbeat",
+        "assignees",
+        "context",
+        "specify",
+        "gc"
+      ]
+    },
+    {
+      "name": "reload",
+      "description": "Reload .env (terminal), MCP servers (mcp) or the skills list (skills)",
+      "aliases": [],
+      "inputHint": "[mcp|skills]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Tools & Skills",
+      "desktop": "advanced",
+      "subcommands": [
+        "mcp",
+        "skills"
+      ]
+    },
+    {
+      "name": "browser",
+      "description": "Connect browser tools to your live Chromium-family browser via CDP",
+      "aliases": [],
+      "inputHint": "[connect|disconnect|status]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "subcommands": [
+        "connect",
+        "disconnect",
+        "status"
+      ]
+    },
+    {
+      "name": "plugins",
+      "description": "List installed plugins and their status",
+      "aliases": [],
+      "inputHint": "[update|auto-update [on|off]]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Tools & Skills",
+      "cli_only": true,
+      "desktop": "terminal",
+      "subcommands": [
+        "update",
+        "auto-update"
+      ]
+    },
+    {
+      "name": "help",
+      "description": "Show available commands (/help skills lists skill commands, /help <text> filters)",
+      "aliases": [],
+      "inputHint": "[<page>|skills|<filter>]",
+      "source": "builtin",
+      "executor": "registry",
+      "driver": "headless",
+      "category": "Info"
+    },
+    {
+      "name": "palette",
+      "description": "Open the fuzzy command palette (also Ctrl+P)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Info",
+      "cli_only": true
+    },
+    {
+      "name": "restart",
+      "description": "Gracefully restart the gateway after draining active runs",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Session",
+      "gateway_only": true,
+      "desktop": "messaging"
+    },
+    {
+      "name": "usage",
+      "description": "Show token usage and rate limits; `reset` redeems a banked Codex limit reset",
+      "aliases": [],
+      "inputHint": "[reset [--force]]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info"
+    },
+    {
+      "name": "login",
+      "description": "Sign in with a Nous account (keeps your connectors)",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info",
+      "desktop": "settings"
+    },
+    {
+      "name": "billing",
+      "description": "Your Nous balance and plan; `topup` adds credits, `upgrade` changes your plan",
+      "aliases": [],
+      "inputHint": "[topup|upgrade]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info",
+      "subcommands": [
+        "topup",
+        "upgrade"
+      ]
+    },
+    {
+      "name": "insights",
+      "description": "Show usage insights and analytics",
+      "aliases": [],
+      "inputHint": "[days]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info",
+      "desktop": "advanced"
+    },
+    {
+      "name": "platforms",
+      "description": "Show messaging platform status; pause or resume a failing platform's reconnects",
+      "aliases": [],
+      "inputHint": "[list|pause <name>|resume <name>]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info",
+      "desktop": "terminal",
+      "subcommands": [
+        "list",
+        "pause",
+        "resume"
+      ]
+    },
+    {
+      "name": "copy",
+      "description": "Copy the last assistant response to clipboard",
+      "aliases": [],
+      "inputHint": "[number]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Info",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "paste",
+      "description": "Attach clipboard image from your clipboard",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Info",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "image",
+      "description": "Attach a local image file for your next prompt",
+      "aliases": [],
+      "inputHint": "<path>",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "interactive",
+      "category": "Info",
+      "cli_only": true,
+      "desktop": "terminal"
+    },
+    {
+      "name": "update",
+      "description": "Update Hermes Agent to the latest version",
+      "aliases": [],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info",
+      "desktop": "terminal"
+    },
+    {
+      "name": "version",
+      "description": "Show Hermes Agent version",
+      "aliases": [
+        "v"
+      ],
+      "inputHint": "",
+      "source": "builtin",
+      "executor": "registry",
+      "driver": "headless",
+      "category": "Info"
+    },
+    {
+      "name": "debug",
+      "description": "Debug report (versions, config keys, error counts; no log text): shows the privacy notice; /debug upload shares links",
+      "aliases": [],
+      "inputHint": "[upload|nous upload|local]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "headless",
+      "category": "Info"
+    },
+    {
+      "name": "quit",
+      "description": "Exit the CLI (use --delete to also remove session history)",
+      "aliases": [
+        "exit"
+      ],
+      "inputHint": "[--delete]",
+      "source": "builtin",
+      "executor": "handler",
+      "driver": "pty",
+      "category": "Exit",
+      "cli_only": true,
+      "desktop": "terminal"
+    }
+  ]
+}

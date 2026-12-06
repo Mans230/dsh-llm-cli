@@ -1,0 +1,57 @@
+{
+  "threadId": "01a24c5a-95d8-7653-b89b-c30eefe3bf8d",
+  "capabilities": {
+    "experimentalApi": true
+  },
+  "calls": {
+    "accountUsageRead": {
+      "ok": true,
+      "method": "account/usage/read",
+      "params": {},
+      "response": {
+        "keys": [
+          "dailyUsageBuckets",
+          "summary",
+          "threadUsage"
+        ]
+      }
+    },
+    "threadNameSet": {
+      "ok": true,
+      "method": "thread/name/set",
+      "params": {
+        "threadId": "01a24c5a-95d8-7653-b89b-c30eefe3bf8d",
+        "name": "x1-protocol-1796577336054"
+      },
+      "response": {}
+    },
+    "threadRead": {
+      "ok": true,
+      "method": "thread/read",
+      "params": {
+        "threadId": "01a24c5a-95d8-7653-b89b-c30eefe3bf8d"
+      },
+      "response": {
+        "id": "01a24c5a-95d8-7653-b89b-c30eefe3bf8d",
+        "name": "x1-protocol-1796577336054",
+        "status": {
+          "type": "idle"
+        }
+      }
+    },
+    "backgroundTerminalsList": {
+      "ok": true,
+      "method": "thread/backgroundTerminals/list",
+      "params": {
+        "threadId": "01a24c5a-95d8-7653-b89b-c30eefe3bf8d",
+        "limit": 10
+      },
+      "response": {
+        "data": [],
+        "nextCursor": null
+      }
+    }
+  },
+  "nameAfter": "x1-protocol-1796577336054",
+  "ok": true
+}

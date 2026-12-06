@@ -1,0 +1,47 @@
+{
+  "durable": {
+    "threadId": "01a24c5a-78ce-71e0-8c45-4667ba8b9be4",
+    "path": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\2\\codex-probe-home-XUAnHS\\sessions\\2026\\12\\06\\rollout-2026-12-06T09-15-27-01a24c5a-78ce-71e0-8c45-4667ba8b9be4.jsonl",
+    "pid": 9536
+  },
+  "before": {
+    "turn": {
+      "turnId": "01a24c5a-7bb2-7d71-97ea-080cb5d3a4c8",
+      "status": "completed",
+      "error": null,
+      "assistant": "PROBE_OK"
+    },
+    "items": {
+      "count": 2,
+      "types": [
+        "userMessage",
+        "agentMessage"
+      ],
+      "texts": [
+        "Reply with exactly PROBE_OK. Do not use tools.",
+        "PROBE_OK"
+      ]
+    }
+  },
+  "resumed": {
+    "pid": 52420,
+    "threadId": "01a24c5a-78ce-71e0-8c45-4667ba8b9be4",
+    "name": null,
+    "items": {
+      "count": 2,
+      "types": [
+        "userMessage",
+        "agentMessage"
+      ],
+      "texts": [
+        "Reply with exactly PROBE_OK. Do not use tools.",
+        "PROBE_OK"
+      ]
+    },
+    "turns": 1,
+    "sawUserText": true,
+    "sawAssistantText": true
+  },
+  "differentProcess": true,
+  "ok": true
+}

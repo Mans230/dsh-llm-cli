@@ -1,0 +1,60 @@
+{
+  "threadId": "01a24c5a-a2ee-7463-bb62-6700a0ddf816",
+  "probeConfig": {
+    "config": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\2\\codex-probe-home-rsA69R\\config.toml",
+    "project": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\2\\codex-probe-cwd-UYlwKS",
+    "sandbox": "unelevated"
+  },
+  "tuiCommand": "/compact",
+  "rename": {
+    "requested": "x1-shared-1796577343219",
+    "nameAfter": "x1-shared-1796577343219",
+    "matched": true
+  },
+  "before": {
+    "turn": {
+      "turnId": "01a24c5a-a4f4-7b41-93c4-99816f423b8a",
+      "status": "completed",
+      "error": null,
+      "assistant": "PROBE_OK"
+    },
+    "items": {
+      "count": 2,
+      "types": [
+        "userMessage",
+        "agentMessage"
+      ],
+      "texts": [
+        "Reply with exactly PROBE_OK. Do not use tools.",
+        "PROBE_OK"
+      ]
+    }
+  },
+  "after": {
+    "pid": 45504,
+    "items": {
+      "count": 3,
+      "types": [
+        "userMessage",
+        "agentMessage",
+        "contextCompaction"
+      ],
+      "texts": [
+        "Reply with exactly PROBE_OK. Do not use tools.",
+        "PROBE_OK"
+      ]
+    },
+    "turns": 2,
+    "name": "x1-shared-1796577343219"
+  },
+  "command": {
+    "run": "/compact",
+    "sawStart": true,
+    "sawFinish": true,
+    "reviewed": false,
+    "compacted": true,
+    "modelTurnCost": true,
+    "tail": "\n  >_ OpenAI Codex (v0.172.0)\n     loading\n  Resuming sessionΓÇª\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nΓÇ║ Ask Codex to do anything\n\n  ? for shortcutsC:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\2\\codex-probe-cwd-UYlwKSΓÇó Contextcompacted┬╖3s  Worked for 3s ΓÇó 9:16 AM                                                                                                                                       \n"
+  },
+  "ok": true
+}

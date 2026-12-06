@@ -4,6 +4,38 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7]
+
+### Added
+
+- Native `/` command bridge for the selected CLI: each route lists its own
+  commands and runs them in the same working session, with safety
+  classification, destructive-command confirmation, bounded output, and
+  fail-closed unknown commands.
+- OpenCode private-server lifecycle: lazy per-profile/cwd `opencode serve`,
+  captured credentials, bounded startup with catalog fallback, and
+  borrowed/owned handle options (`opencodeServerAutoStart`,
+  `opencodeServerOwned`, `opencodeServerManagerFactory`).
+- Read-only OMP model diagnosis tool that reports config/catalog mismatches
+  without calling a model.
+
+### Fixed
+
+- Session maps reload across instances, so switching providers no longer
+  erases OMP/Codex/CLI mappings for other routes.
+- Command PTYs are owned by the bridge and closed on agent, provider, or
+  plugin disposal; teardown is bounded even when a runner ignores abort.
+- TUI-only commands are refused before any session, spawn, or mapping side
+  effect when no TUI-aware runner is configured.
+- OpenCode `/compact` reports real compaction failures instead of always
+  reporting success.
+
+### Changed
+
+- Documented the TUI capability gate and injected-runner ownership. Full-screen
+  TUI execution still requires a Harness terminal screen API; protocol and
+  headless commands work today.
+
 ## [0.8.6]
 
 ### Changed

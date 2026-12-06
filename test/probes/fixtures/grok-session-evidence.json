@@ -1,0 +1,135 @@
+{
+  "provider": "grok",
+  "capturedAt": "2026-12-06T16:25:20.050Z",
+  "binary": "<home>\\.dsh\\clis\\grok\\grok.exe",
+  "cliVersion": "grok 1.0.62 (1474f9cbdd91)",
+  "cwd": "<probe-cwd>",
+  "help": {
+    "exitCode": 0,
+    "acpSubcommand": false
+  },
+  "models": "You are logged in with grok.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)",
+  "transport": {
+    "acp": "grok agent [--no-leader] stdio",
+    "note": "`grok acp` is not a subcommand; the ACP transport is `grok agent stdio`."
+  },
+  "acp": {
+    "capabilities": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": true,
+        "promptCapabilities": {
+          "image": false,
+          "audio": false,
+          "embeddedContext": true
+        },
+        "mcpCapabilities": {
+          "http": true,
+          "sse": true
+        },
+        "sessionCapabilities": {
+          "list": {},
+          "resume": {},
+          "close": {}
+        }
+      },
+      "authMethods": [
+        {
+          "id": "cached_token",
+          "name": "cached_token"
+        },
+        {
+          "id": "grok.com",
+          "name": "Grok"
+        }
+      ]
+    },
+    "created": true,
+    "sessionId": "01a24c2c-58b6-7fb0-af48-668e5126a7a5",
+    "commandUpdates": 3,
+    "commandCount": 51,
+    "prompt": {
+      "input": "Reply with exactly: PROBE-OK",
+      "stopReason": "end_turn",
+      "agentText": "PROBE-OK",
+      "hostText": "",
+      "usage": {
+        "inputTokens": 15712,
+        "outputTokens": 216,
+        "totalTokens": 15928,
+        "cachedReadTokens": 1664,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 213,
+        "modelCalls": 1,
+        "apiDurationMs": 2327,
+        "costUsdTicks": 302240000,
+        "modelUsage": {
+          "grok-4.7": {
+            "inputTokens": 15712,
+            "outputTokens": 216,
+            "totalTokens": 15928,
+            "cachedReadTokens": 1664,
+            "cacheCreationTokens": 0,
+            "reasoningTokens": 213,
+            "modelCalls": 1,
+            "apiDurationMs": 2327,
+            "costUsdTicks": 302240000
+          }
+        },
+        "numTurns": 1
+      },
+      "totalTokens": 15935,
+      "modelId": "grok-4.7"
+    },
+    "command": {
+      "input": "/status",
+      "output": "**Session ID:** 01a24c2c-58b6-7fb0-af48-668e5126a7a5\n\n**Working directory:** <probe-cwd>\n\n**Model:** grok-4.7\n\n**Turn:** 1\n\n**Context:** 15935 / 256000 tokens (6%)",
+      "stopReason": "end_turn",
+      "totalTokens": 0,
+      "modelId": "grok-4.7"
+    }
+  },
+  "acpResume": {
+    "ok": true,
+    "sessionId": "01a24c2c-58b6-7fb0-af48-668e5126a7a5",
+    "replayedUserMessages": 2,
+    "replayedAgentMessages": 2,
+    "commands": 51
+  },
+  "sessionStore": {
+    "summaryPath": "<home>\\.grok\\sessions\\<probe-cwd>\\01a24c2c-58b6-7fb0-af48-668e5126a7a5\\summary.json",
+    "found": true,
+    "numMessages": 8,
+    "numChatMessages": 6,
+    "currentModelId": "grok-4.7",
+    "summary": ""
+  },
+  "tui": {
+    "resumeArgs": [
+      "--resume",
+      "01a24c2c-58b6-7fb0-af48-668e5126a7a5",
+      "--no-alt-screen",
+      "--minimal"
+    ],
+    "ready": true,
+    "sessionId": "01a24c2c-58b6-7fb0-af48-668e5126a7a5",
+    "turn": "1",
+    "context": "15935 / 256000 tokens (6%)",
+    "sameSession": true,
+    "historyVisible": true,
+    "excerpt": "\"PROBE-OK\". This is a simple request - I should just reply with that exact text and nothing else.\nPROBE-OK\nWorked for 2.5s\n\n> /status\n\nSession ID: 01a24c2c-58b6-7fb0-af48-668e5126a7a5\n\nWorking directory: <probe-cwd>\n\nModel: grok-4.7\n\nTurn: 1\n\nContext: 15935 / 256000 tokens (6%)\nWorked for 0.1s\nminimal · /help                                                                                                                                       >\nGrok 4.7 (high) · 15K / 256K (6%) · ctrl+o transcript\n\nminimal · /help                                                                                                                                       > /\n──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────> /session-info                   Show session info\n  /help                           Browse commands and keyboard shortcuts\n  /settings                       Open the settings modal\n  /workflows                      Browse installed workflows\n  /plugins                        View plugins\n  /btw                            Ask a side question without interrupting\n  /voice                          Toggle dictation (Ctrl+Space/F8; Esc/Enter to stop)\n  /new                            Start a new session\n ↑/↓ navigate · enter confirm · esc cancel\n\nminimal · /help                                                                                                                                       > /session-info\n──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────> /session-info Show session info\n ↑/↓ navigate · enter confirm · esc cancel\n\nminimal · /help                                                                                                                                       >\nGrok 4.7 (high) · 15K / 256K (6%) · ctrl+o transcript\n\n  Shell version: 1.0.62\n  Auth method: OAuth\n  Session ID: 01a24c2c-58b6-7fb0-af48-668e5126a7a5\n  Working directory: <probe-cwd>\n  Model: Grok 4.7\n  API Backend: Responses\n  Turn: 1\n  Context: 15935 / 256000 tokens (6%)\nminimal · /help                                                                                                                                       >\nGrok 4.7 (high) · 15K / 256K (6%) · ctrl+o transcript\n\npess Ctrl+c again toquit"
+  },
+  "docs": {
+    "found": true,
+    "path": "<home>\\.grok\\docs\\user-guide\\04-slash-commands.md",
+    "builtinCommands": 61
+  },
+  "fixture": {
+    "path": "<home>\\dsh-llm-cli\\lab\\worktrees\\command-bridge-grok\\test\\probes\\fixtures\\grok-commands.json",
+    "commands": {
+      "acp": 51,
+      "docsOnly": 52,
+      "total": 103
+    }
+  }
+}
