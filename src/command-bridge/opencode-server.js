@@ -170,7 +170,8 @@ function raceWithin(promise, ms) {
       settled = true
       resolve(false)
     }, ms)
-    timer.unref?.()
+    // Keep the race timer referenced: callers await this promise and must not
+    // strand it when the event loop is otherwise idle.
     Promise.resolve(promise).then(
       () => {
         if (settled) return
@@ -641,7 +642,7 @@ export function createOpencodeServerManager({
         }
         fail(serverFailure('did not become ready before the startup deadline'))
       }, Math.max(1, deadline - Date.now()))
-      deadlineTimer.unref?.()
+      // Referenced so an awaited startup deadline always fires.
     })
   }
 
