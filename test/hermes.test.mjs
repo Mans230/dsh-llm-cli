@@ -160,7 +160,7 @@ for (const expected of ['chat', '--query-file', '/tmp/prompt.txt', '--format', '
   assert(args.includes(expected), `the Hermes launch includes ${expected}`)
 }
 const budgeted = adapter.config.providers.hermes.buildArgs('m', 'prompt', '/tmp/prompt.txt', { timeoutMs: 100000, maxTurns: 12 })
-assertEqual(budgeted[budgeted.indexOf('--run-budget') + 1], '90', 'the run budget is 90% of the finite route timeout, in seconds')
+assert(!budgeted.includes('--run-budget'), 'no run budget is passed: the gateway chat path rejects --run-budget (use agent.run_budget_seconds in hermes config.yaml)')
 assertEqual(budgeted[budgeted.indexOf('--max-turns') + 1], '12', 'a configured max-turns is passed through')
 const unbounded = adapter.config.providers.hermes.buildArgs('m', 'prompt', '/tmp/prompt.txt', { timeoutMs: Infinity })
 assert(!unbounded.includes('--run-budget'), 'no run budget is invented when the timeout is not finite')

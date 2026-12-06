@@ -295,13 +295,13 @@ function defaultRoutes() {
         const args = ['chat', ...query, '--format', 'stream-json', '--oneshot', '-m', model, '--source', execution.source ?? 'tool']
         if (execution.provider) args.push('--provider', execution.provider)
         if (execution.effort) args.push('--reasoning', execution.effort)
-        // The harness SIGKILLs at timeoutMs; give Hermes a budget just inside
-        // that so it can wrap up and still emit its terminal result. Both flags
-        // are present in `hermes chat --help` (--run-budget SECONDS,
-        // --max-turns N); only pass them when a finite value is configured.
-        if (Number.isFinite(execution.timeoutMs) && execution.timeoutMs > 0) {
-          args.push('--run-budget', String(Math.max(1, Math.round((execution.timeoutMs * 0.9) / 1000))))
-        }
+        // The harness SIGKILLs at timeoutMs; a run budget just inside that used
+        // to let Hermes wrap up and still emit its terminal result. The gateway
+        // chat path (hermes >= 0.23.6) rejects `--run-budget` as an unsupported
+        // option (hermes_cli/gateway_chat.py `_UNSUPPORTED`) and tells callers
+        // to set `agent.run_budget_seconds` in hermes' config.yaml instead —
+        // so never pass it here. `--max-turns` stays on the gateway's allowed
+        // policy list; only pass it when a finite value is configured.
         if (Number.isFinite(execution.maxTurns) && execution.maxTurns > 0) {
           args.push('--max-turns', String(Math.floor(execution.maxTurns)))
         }

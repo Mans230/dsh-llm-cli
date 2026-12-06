@@ -4,6 +4,17 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Stop passing `--run-budget` to Hermes chat launches: the gateway chat path
+  (hermes >= 0.23.6) rejects it as an unsupported option and every turn with a
+  finite route timeout failed before reaching the agent. The wall-clock budget
+  now lives in Hermes' own config as `agent.run_budget_seconds` (set it to 90%
+  of the route timeout, e.g. 810 for the 15-minute default); `--max-turns`
+  remains a supported launch option.
+
 ## [0.8.2]
 
 ### Fixed
