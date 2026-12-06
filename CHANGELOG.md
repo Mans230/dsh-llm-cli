@@ -10,7 +10,8 @@ All notable changes to this plugin are documented here. The format follows
 
 - Honor a Hermes profile on the route: `providers.hermes.profile` is passed to
   every Hermes command (`status`, model discovery, sign-in and `chat`), so a
-  credential stored in a named profile is no longer reported as signed out.
+  credential stored in a named profile is no longer reported as signed out. The
+  picker also reads that profile's `profiles/<name>/config.yaml`.
 - Prefer the Codex app's own install
   (`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`) before the npm vendor
   copy, so the signed-in CLI is discovered without an explicit

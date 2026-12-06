@@ -2730,7 +2730,21 @@ function parseOmpLine(line) {
 /** Where Hermes stores its profile config, most specific first. */
 function hermesConfigCandidates(route) {
   if (typeof route?.configPath === 'string' && route.configPath.length > 0) return [route.configPath]
+  // A named profile keeps its own config under <root>/profiles/<name>. Read
+  // that one first so the picker's model/provider match the profile the route
+  // actually launches.
+  const profile = typeof route?.profile === 'string' && route.profile.trim().length > 0
+    ? route.profile.trim()
+    : null
+  const profiled = profile
+    ? [
+        hermesHomePath('profiles', profile, 'config.yaml'),
+        localAppDataPath('hermes', 'profiles', profile, 'config.yaml'),
+        profilePath('.hermes', 'profiles', profile, 'config.yaml'),
+      ].filter(Boolean)
+    : []
   return [
+    ...profiled,
     hermesHomePath('config.yaml'),
     localAppDataPath('hermes', 'config.yaml'),
     profilePath('.hermes', 'config.yaml'),

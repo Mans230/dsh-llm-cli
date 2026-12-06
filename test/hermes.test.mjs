@@ -263,6 +263,27 @@ const homeMounted = mount({
 delete process.env.HERMES_HOME
 assertEqual(homeMounted.adapter.config.providers.hermes.bin, homeLauncher, 'HERMES_HOME/bin is discovered before the default install path')
 
+const profileHome = join(root, 'profile-home')
+mkdirSync(join(profileHome, 'profiles', 'ym-gmail'), { recursive: true })
+writeFileSync(
+  join(profileHome, 'profiles', 'ym-gmail', 'config.yaml'),
+  'model:\n  default: "glm-5.3-flash"\n  provider: "zai"\n',
+  'utf8',
+)
+process.env.HERMES_HOME = profileHome
+const profileMounted = mount({
+  providers: {
+    grok: false,
+    codex: false,
+    opencode: false,
+    omp: false,
+    hermes: { profile: 'ym-gmail', configPath: '', bin: process.execPath },
+  },
+})
+delete process.env.HERMES_HOME
+assertEqual(profileMounted.adapter.config.providers.hermes.provider, 'zai', 'the configured Hermes profile supplies its provider')
+assertEqual(profileMounted.adapter.config.providers.hermes.defaultModel, 'glm-5.3-flash', 'the configured Hermes profile supplies its default model')
+
 const failedConfig = mount({
   providers: {
     grok: false,
