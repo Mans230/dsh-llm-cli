@@ -582,7 +582,7 @@ function looksLikeJson(value) {
  * @param {object} [options]
  * @returns {{ provider: string, commands: Array<object>, fetchedAt: number, version?: string }}
  */
-export function loadRegistry(source = DEFAULT_REGISTRY_FILE, options = {}) {
+function loadRegistry(source = DEFAULT_REGISTRY_FILE, options = {}) {
   if (source === undefined || source === null) source = DEFAULT_REGISTRY_FILE
 
   if (typeof source === 'string' && looksLikeJson(source)) {
@@ -762,7 +762,7 @@ function extractRuntimeEntries(update) {
  * the refresh set is removed and fails closed in `assertKnown()`. Malformed
  * updates and failed registry reloads leave the previous state intact.
  */
-export class HermesCatalogState {
+class HermesCatalogState {
   #provider
   #now
   #version
@@ -962,7 +962,7 @@ export function createHermesCatalogState(payload, options = {}) {
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000
 
 /** Maximum characters returned from one command. */
-export const DEFAULT_MAX_COMMAND_TEXT = 12_000
+const DEFAULT_MAX_COMMAND_TEXT = 12_000
 
 /** stdout/stderr are diagnostics, not the result; keep them bounded in memory. */
 const MAX_CAPTURED_STDIO = 4 * 1024 * 1024
@@ -1093,7 +1093,7 @@ function appendCapped(current, chunk) {
  * @param {unknown} stdout
  * @returns {{ frames: Array<object>, text: string, result?: object, sessionId?: string }}
  */
-export function parseHermesStreamJson(stdout) {
+function parseHermesStreamJson(stdout) {
   const text = String(stdout ?? '')
   const frames = []
   let streamed = ''
@@ -1178,7 +1178,7 @@ function setupGuardError(profile) {
  * @param {number} [options.timeoutMs] Default hard deadline.
  * @returns {(spec: { args: string[], cwd?: string, env?: NodeJS.ProcessEnv, signal?: AbortSignal, timeoutMs?: number }) => Promise<object>}
  */
-export function createHermesHeadlessRunner({
+function createHermesHeadlessRunner({
   spawn: spawnProcess = spawn,
   killTree = defaultKillTree,
   bin = defaultHermesBinary(process.env),
@@ -1361,7 +1361,7 @@ function buildQuery(name, rawInput) {
  * The exact headless invocation from the probe: the profile flag is a global
  * option (it sets HERMES_HOME before imports), so it precedes `chat`.
  */
-export function buildHermesHeadlessArgs({ name, rawInput = '', resumeId, profile } = {}) {
+function buildHermesHeadlessArgs({ name, rawInput = '', resumeId, profile } = {}) {
   const args = []
   if (typeof profile === 'string' && profile.trim() !== '' && profile.trim() !== 'default') {
     args.push('-p', profile.trim())

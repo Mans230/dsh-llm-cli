@@ -31,7 +31,7 @@ export const CODEX_PROVIDER = 'codex'
 export const catalogScope = 'session'
 
 /** The version whose TUI popup produced the shipped fixture. */
-export const CODEX_FIXTURE_VERSION = '0.172.0'
+const CODEX_FIXTURE_VERSION = '0.172.0'
 
 export const DEFAULT_FIXTURE_PATH = fileURLToPath(
   new URL('../fixtures/codex-commands-0.172.0.json', import.meta.url),
@@ -42,7 +42,7 @@ export const DEFAULT_FIXTURE_PATH = fileURLToPath(
  * everything else, including `/compact`, stays on the PTY or interactive path
  * until the whole command path is proven.
  */
-export const PROTOCOL_COMMANDS = new Set(['rename', 'usage'])
+const PROTOCOL_COMMANDS = new Set(['rename', 'usage'])
 
 /**
  * The nine picker/editor commands in the 0.172.0 fixture. They are also marked
@@ -141,7 +141,7 @@ function firstNumber(...values) {
  * Normalize a Codex version string to its numeric component.
  * `codex-cli 0.172.0` -> `0.172.0`; `unknown` -> `undefined`.
  */
-export function normalizeVersion(value) {
+function normalizeVersion(value) {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
   if (trimmed === '' || /^(unknown|n\/a|none)$/i.test(trimmed)) return undefined
@@ -564,7 +564,7 @@ export function createCodexCatalogState(payload, options = {}) {
  * @param {{ env?: NodeJS.ProcessEnv, platform?: string, home?: string }} [options]
  * @returns {string[]}
  */
-export function codexBinaryCandidates({
+function codexBinaryCandidates({
   env = process.env,
   platform = process.platform,
   home = env.USERPROFILE || env.HOME || homedir(),
@@ -598,7 +598,7 @@ function isBareCommand(candidate) {
  * @param {{ bin?: string | string[], env?: NodeJS.ProcessEnv, platform?: string, home?: string, exists?: (path: string) => boolean }} [options]
  * @returns {string}
  */
-export function resolveCodexBinary({
+function resolveCodexBinary({
   bin,
   env = process.env,
   platform = process.platform,
@@ -620,7 +620,7 @@ export function resolveCodexBinary({
 }
 
 /** Best-effort `codex --version`; the catalog fixture is the fallback. */
-export function readCodexVersion(bin) {
+function readCodexVersion(bin) {
   try {
     const result = spawnSync(bin, ['--version'], {
       encoding: 'utf8',
@@ -634,7 +634,7 @@ export function readCodexVersion(bin) {
 }
 
 /** Best-effort binary mtime in epoch milliseconds. */
-export function readCodexBinaryMtime(bin) {
+function readCodexBinaryMtime(bin) {
   try {
     return statSync(bin).mtimeMs
   } catch {
@@ -828,10 +828,10 @@ export async function loadCatalog(providerOrSignal, maybeSignal, maybeContext) {
  *   it is refused before the session is created.
  * ------------------------------------------------------------------------- */
 
-export const CODEX_TUI_READY_MARKER = 'Ask Codex to do anything'
-export const DEFAULT_CODEX_COMMAND_TIMEOUT_MS = 120_000
-export const DEFAULT_CODEX_PROTOCOL_TIMEOUT_MS = 30_000
-export const DEFAULT_CODEX_MAX_OUTPUT = 12_000
+const CODEX_TUI_READY_MARKER = 'Ask Codex to do anything'
+const DEFAULT_CODEX_COMMAND_TIMEOUT_MS = 120_000
+const DEFAULT_CODEX_PROTOCOL_TIMEOUT_MS = 30_000
+const DEFAULT_CODEX_MAX_OUTPUT = 12_000
 
 const MAX_COMMAND_INPUT = 4_000
 
@@ -955,7 +955,7 @@ function modelFromValue(value) {
  * `thread/start`, so a command that creates a thread must start it with the
  * same model the next turn will request.
  */
-export function agentModelOf(agent) {
+function agentModelOf(agent) {
   try {
     const selection = agent?.model?.current?.()
     const selected = modelFromValue(selection)
