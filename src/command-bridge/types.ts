@@ -50,10 +50,19 @@ export interface CommandRunResult {
  * Context a catalog is loaded for. Most catalogs are provider-scoped and ignore
  * it; session-scoped providers (Grok over ACP) build their catalog from the
  * session's agent, cwd, trust and loaded skills.
+ *
+ * `sessionId` is the DSH session id — the key `catalogCacheKey` uses. It is not
+ * the CLI's own id. `cliSessionId` is the provider/CLI session id (for example
+ * an ACP `ses_...`), supplied only so a provider can validate a session-scoped
+ * catalog payload against the CLI session it belongs to; it never affects the
+ * cache key.
  */
 export interface CatalogContext {
   agent?: unknown
+  /** DSH session id; the identity `catalogCacheKey` keys session catalogs on. */
   sessionId?: string
+  /** Provider/CLI session id (e.g. an ACP `ses_...`); payload validation only. */
+  cliSessionId?: string
   cwd?: string
 }
 

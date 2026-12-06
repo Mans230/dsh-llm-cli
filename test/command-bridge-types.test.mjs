@@ -32,6 +32,18 @@ for (const source of ['builtin', 'plugin', 'skill', 'file', 'custom']) {
   assert(sourceUnion.includes(`'${source}'`), `CliCommand source union includes ${source}`)
 }
 
+// CatalogContext carries the DSH id that keys the cache and, separately, the
+// provider/CLI id a session-scoped bridge uses only to validate its payload.
+const catalogContextSource = typeSource.match(/interface CatalogContext \{[\s\S]*?\n\}/)?.[0] ?? ''
+assert(
+  /sessionId\?: string/.test(catalogContextSource),
+  'CatalogContext keeps the DSH sessionId the cache key uses',
+)
+assert(
+  /cliSessionId\?: string/.test(catalogContextSource),
+  'CatalogContext exposes a separate optional cliSessionId for payload validation',
+)
+
 // A catalog with a command, an alias, and a subcommand, matching the design.
 const catalog = {
   provider: 'omp',

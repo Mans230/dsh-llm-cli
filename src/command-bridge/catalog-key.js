@@ -11,12 +11,22 @@
  * A key is never empty: an empty provider, a session-scoped bridge with no
  * session id, or a hook returning an empty string throws, because an empty key
  * would collide in the cache.
+ *
+ * `sessionId` is the DSH session id, and it is the only id this key uses. Some
+ * bridges also pass `cliSessionId`, the provider/CLI's own session id (for
+ * example an ACP `ses_...`), so a provider can validate a session-scoped
+ * payload against the CLI session it came from. That id is for payload
+ * validation only and never changes the key: two contexts that differ only in
+ * `cliSessionId` map to the same DSH-session key.
  */
 
 /**
  * @typedef {object} CatalogContext
  * @property {unknown} [agent] Opaque host agent, for hooks that need it.
- * @property {string} [sessionId] DSH session id; required when session-scoped.
+ * @property {string} [sessionId] DSH session id; required when session-scoped,
+ * and the id this key is built from.
+ * @property {string} [cliSessionId] Provider/CLI session id (e.g. ACP `ses_...`);
+ * used for payload validation only, never for the cache key.
  * @property {string} [cwd] Working directory the catalog was built for.
  */
 

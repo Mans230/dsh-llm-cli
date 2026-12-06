@@ -57,6 +57,42 @@ function catalog(provider, extra = {}) {
   )
 }
 
+// --- the DSH id keys a catalog even when a CLI id is also supplied -----------
+{
+  const grok = { catalogScope: 'session' }
+
+  // `sessionId` is the DSH id; `cliSessionId` is the provider/CLI's own id and
+  // exists only so a bridge can validate a session-scoped payload. The cache
+  // key must keep using the DSH id.
+  const both = { sessionId: 'dsh-1', cliSessionId: 'ses_4f2a', cwd: 'C:\\work' }
+  assertEqual(
+    catalogCacheKey(grok, 'grok', both),
+    'grok:dsh-1',
+    'a context with both ids is accepted and keys on the DSH session id',
+  )
+  assertEqual(
+    catalogCacheKey(grok, 'grok', { sessionId: 'dsh-1', cliSessionId: 'ses_other' }),
+    catalogCacheKey(grok, 'grok', { sessionId: 'dsh-1', cliSessionId: 'ses_4f2a' }),
+    'the CLI session id never changes the cache key',
+  )
+
+  // A custom hook still sees the CLI id, so a provider can cross-check its
+  // payload against the right CLI session.
+  let hookContext
+  const hook = {
+    catalogKey(provider, context) {
+      hookContext = context
+      return `${provider}:${context.sessionId}`
+    },
+  }
+  assertEqual(
+    catalogCacheKey(hook, 'opencode', both),
+    'opencode:dsh-1',
+    'a custom hook keys on the DSH session id with both ids present',
+  )
+  assertEqual(hookContext.cliSessionId, 'ses_4f2a', 'a custom hook receives the CLI session id')
+}
+
 // --- an explicit catalogKey wins over the scope rules ------------------------
 {
   let seenProvider
