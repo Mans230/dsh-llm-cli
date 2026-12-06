@@ -8,6 +8,14 @@ All notable changes to this plugin are documented here. The format follows
 
 ### Fixed
 
+- Honor a Hermes profile on the route: `providers.hermes.profile` is passed to
+  every Hermes command (`status`, model discovery, sign-in and `chat`), so a
+  credential stored in a named profile is no longer reported as signed out. The
+  picker also reads that profile's `profiles/<name>/config.yaml`.
+- Prefer the Codex app's own install
+  (`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`) before the npm vendor
+  copy, so the signed-in CLI is discovered without an explicit
+  `providers.codex.bin` override.
 - Start OMP sessions from OMP's own configured `modelRoles.default` (for
   example `openai-codex/gpt-6.1-sol`) and offer it first in the picker, instead
   of whichever provider sorts first in the catalog.
