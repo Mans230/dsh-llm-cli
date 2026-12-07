@@ -763,7 +763,17 @@ export function createSessionBindings(options = {}) {
       accountBinding: binding,
     }
     try {
-      sessionMap.set(nextRef)
+      // Prefer the leased commit path when the map provides it (addendum B6).
+      // A plain/fake map still gets the legacy set surface; awaiting undefined
+      // keeps the same semantics for callers.
+      if (typeof sessionMap.commit === 'function') {
+        await sessionMap.commit(nextRef, {
+          accountBinding: binding,
+          replace: input.replace === true || resolved.replace === true,
+        })
+      } else {
+        await sessionMap.set(nextRef)
+      }
     } catch {
       throw conflict('the session binding could not be persisted')
     }
@@ -954,7 +964,7 @@ export function createSessionBindings(options = {}) {
     const leases = [...active].filter((record) => record.sessionId === id)
     await Promise.allSettled(leases.map((record) => releaseRecord(record)))
     try {
-      sessionMap.removeForSession(id)
+      await sessionMap.removeForSession(id)
     } catch {
       throw conflict('the session bindings could not be released')
     }
