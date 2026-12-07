@@ -60,6 +60,19 @@ export const ACCOUNT_STATUS = Object.freeze([
   'unknown',
 ])
 
+/** Closed envelope status for one provider list/status result. */
+export const PROVIDER_STATUS = Object.freeze(['ok', 'empty', 'error'])
+
+/** Mutating actions a public account row may expose. */
+export const ACCOUNT_ACTIONS = Object.freeze([
+  'add',
+  'use',
+  'remove',
+  'reAuth',
+  'deleteData',
+  'rename',
+])
+
 /** How an adapter can add an account. */
 export const ADD_KINDS = Object.freeze(['device', 'oauth', 'key', 'pty', 'cli'])
 
@@ -366,4 +379,120 @@ export function isAccountError(error) {
  * @property {string} label
  * @property {AuthType} [authType]
  * @property {AccountSource} [source]
+ */
+
+/**
+ * One safe error or warning line. `code` is closed; `message` is already
+ * redacted and value-free.
+ *
+ * @typedef {Object} SafeError
+ * @property {string} code
+ * @property {string} message
+ */
+
+/**
+ * One safe provider note (for example an authenticated provider that has no
+ * credential rows). Same shape as `SafeError` but carries no failure meaning.
+ *
+ * @typedef {SafeError} SafeNote
+ */
+
+/**
+ * Capability flags advertised by an adapter factory. Values are deliberately
+ * loose because the runtime table is authoritative and may offer a concrete
+ * method id, an add-method array, or a use mode string.
+ *
+ * @typedef {Object} RuntimeCapabilities
+ * @property {boolean} [list]
+ * @property {boolean|string|string[]} [add]
+ * @property {boolean|string} [use]
+ * @property {boolean} [remove]
+ * @property {boolean} [reAuth]
+ * @property {boolean} [deleteData]
+ * @property {boolean} [rename]
+ */
+
+/**
+ * Concrete provider capabilities after intersecting the factory table with any
+ * envelope restriction. Never sourced from the aspirational `PROVIDERS` table.
+ *
+ * @typedef {Object} ConcreteCapabilities
+ * @property {boolean} list
+ * @property {false|string[]} add
+ * @property {false|'home'|'activate'|'priority'} use
+ * @property {boolean} remove
+ * @property {boolean} reAuth
+ * @property {boolean} deleteData
+ */
+
+/**
+ * One normalized internal account row. It deliberately has no home path,
+ * credential value, profile key or raw CLI output; `binding` is an internal
+ * locator validated by the normalizer and never crosses the public projection.
+ *
+ * @typedef {Object} InternalAccount
+ * @property {string} id
+ * @property {ProviderId} provider
+ * @property {string} label
+ * @property {AuthType} authType
+ * @property {string} status one of `ACCOUNT_STATUS`
+ * @property {string} [statusDetail]
+ * @property {BindingKind|'unknown'} bindingKind
+ * @property {ActiveScope} activeScope
+ * @property {boolean} selected
+ * @property {boolean} activeKnown
+ * @property {boolean} [active]
+ * @property {boolean} [nextUp]
+ * @property {number} inUseBySessions
+ * @property {number} checkedAt epoch milliseconds
+ * @property {string} [readOnlyReason]
+ * @property {{email?: string, planType?: string, workspaceName?: string, principalType?: string}} [identity]
+ * @property {Record<string, unknown>} [quota]
+ * @property {{add:boolean,use:boolean,remove:boolean,reAuth:boolean,deleteData:boolean,rename:boolean}} actions
+ * @property {AccountBinding} [binding] internal locator, never public
+ * @property {SafeError} [error] row-scoped inherited error
+ */
+
+/**
+ * Normalized list result. `errors` keeps inherited per-provider/per-row errors
+ * separate from non-failure warnings, matching the frozen provider payload.
+ *
+ * @typedef {Object} ListResult
+ * @property {ProviderId} provider
+ * @property {'ok'|'empty'|'error'} status
+ * @property {InternalAccount[]} accounts
+ * @property {SafeNote[]} notes
+ * @property {SafeError[]} warnings
+ * @property {SafeError[]} errors
+ * @property {number} checkedAt epoch milliseconds
+ * @property {string} code one of `ERROR_CODES`
+ * @property {ConcreteCapabilities} capabilities
+ */
+
+/**
+ * Normalized single-account status result.
+ *
+ * @typedef {Object} StatusResult
+ * @property {ProviderId} provider
+ * @property {'ok'|'empty'|'error'} status
+ * @property {InternalAccount|null} account
+ * @property {SafeNote[]} notes
+ * @property {SafeError[]} warnings
+ * @property {number} checkedAt epoch milliseconds
+ * @property {string} code one of `ERROR_CODES`
+ */
+
+/**
+ * Trusted normalization context supplied by the manager. `accounts` and
+ * `account` are server registry rows, never an adapter-supplied view or
+ * WeakMap; `selection` is the persisted registry selection (or null).
+ *
+ * @typedef {Object} NormalizeContext
+ * @property {object} [route]
+ * @property {readonly object[]|object} [accounts]
+ * @property {object} [account]
+ * @property {string|null} [selection]
+ * @property {string} scopeKey
+ * @property {RuntimeCapabilities} [capabilities]
+ * @property {number} [checkedAt] trusted completion epoch-ms fallback
  */
