@@ -157,9 +157,9 @@ lists provider links:
 touches another link's credential, and it does not delete local sessions or
 configuration.
 
-> Provider links arrive in the stacked feature PRs that follow this
-> documentation base. Until those land, the dashboard keeps the single native
-> sign-in and sign-out action per CLI.
+Provider links and their live quota are managed in **Host management** on the
+embedded plugin page. The standalone `/llm-cli/usage` view keeps the route-level
+status and sign-in controls but does not duplicate the per-link management card.
 
 ## Usage dashboard
 
