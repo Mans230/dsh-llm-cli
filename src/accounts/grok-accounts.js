@@ -15,12 +15,23 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 import { GROK_API_KEY_ENV, redactAccountText } from './adapter.js'
+import { effectiveDefaultPaths } from './paths.js'
 import { ERROR_CODES, PROVIDERS, STATUS_TIMEOUT_MS } from './types.js'
 
 const PROVIDER = 'grok'
 const DEFAULT_ACCOUNT_ID = `${PROVIDER}:default`
 const DEFAULT_LABEL = 'Host default'
 const READ_ONLY_REASON = 'Read-only: add, use, remove, and re-auth are not supported.'
+
+/**
+ * `auth.json` is metadata, not a catalog: it must be tiny. A file over this
+ * cap is treated as unreadable instead of being parsed into memory. The cap is
+ * injectable for tests but the default is the real budget.
+ */
+const DEFAULT_METADATA_MAX_BYTES = 256 * 1024
+
+/** Shared sentinel so a cancellation wins a same-turn timeout race. */
+const CANCELLED = Symbol('cancelled')
 
 /** Status vocabulary for this adapter (not the older `signed-out` placeholder). */
 const STATUS = Object.freeze({
@@ -51,6 +62,19 @@ function defaultHomeFor(env, platform) {
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Read one own property without running a prototype getter. A hostile or
+ * corrupt metadata object must not be able to throw through the allowlist.
+ */
+function safeGet(value, key) {
+  if (!isPlainObject(value) || !Object.hasOwn(value, key)) return undefined
+  try {
+    return value[key]
+  } catch {
+    return undefined
+  }
 }
 
 function cleanLabel(value) {
@@ -124,37 +148,63 @@ function redactedText(value) {
 /** Allowlist one credential scope's metadata; secrets are never copied. */
 function metadataOf(value) {
   if (!isPlainObject(value)) return undefined
-  const email = cleanText(value.email)
-  const principalType = cleanText(value.principal_type ?? value.principalType)
+  const email = cleanText(safeGet(value, 'email'))
+  const principalType = cleanText(safeGet(value, 'principal_type') ?? safeGet(value, 'principalType'))
   // Non-identity fields are scrubbed too: a corrupt auth.json must not smuggle
   // a token through `team_id`/`expires_at`/`auth_mode`.
-  const teamId = redactedText(value.team_id ?? value.teamId)
-  const expiresAt = redactedText(value.expires_at ?? value.expiresAt)
-  const authMode = redactedText(value.auth_mode ?? value.authMode)
+  const teamId = redactedText(safeGet(value, 'team_id') ?? safeGet(value, 'teamId'))
+  const expiresAt = redactedText(safeGet(value, 'expires_at') ?? safeGet(value, 'expiresAt'))
+  const authMode = redactedText(safeGet(value, 'auth_mode') ?? safeGet(value, 'authMode'))
   if (!email && !principalType && !teamId && !expiresAt && !authMode) return undefined
   return { email, principalType, teamId, expiresAt, authMode }
 }
 
+/** Field names a scope-keyed document must never treat as a scope. */
+const NON_SCOPE_FIELDS = new Set(['key', 'refresh_token', 'access_token', 'id_token', 'token'])
+
 /**
  * `auth.json` is a scope-keyed object (`<issuer>::<principal_id>`), but the
  * scope key is not stable and this install held only one entry. Scan the
- * values without keying on the scope and return the first metadata-bearing
- * entry. `key` and `refresh_token` are never read.
+ * values without keying on the scope. `key` and `refresh_token` are never
+ * read.
+ *
+ * When more than one scope carries metadata, the CLI offers no selector and
+ * `auth.json` documents no active-scope rule. Collapsing to the first entry
+ * would silently mislabel the row, so the caller receives `ambiguous: true`
+ * and must not claim a single identity.
  */
 function metadataFromAuthDocument(parsed) {
   const candidates = []
   const top = metadataOf(parsed)
   if (top) candidates.push(top)
-  for (const key of Object.keys(parsed)) {
-    const metadata = metadataOf(parsed[key])
+  let keys = []
+  try {
+    keys = Object.keys(parsed)
+  } catch {
+    keys = []
+  }
+  for (const key of keys) {
+    if (NON_SCOPE_FIELDS.has(key.toLowerCase())) continue
+    let value
+    try {
+      value = parsed[key]
+    } catch {
+      // An accessor trap is not metadata; skip it without surfacing the error.
+      continue
+    }
+    const metadata = metadataOf(value)
     if (metadata) candidates.push(metadata)
   }
   if (candidates.length === 0) return undefined
-  return (
+  const metadata =
     candidates.find((candidate) => candidate.email) ??
     candidates.find((candidate) => candidate.expiresAt) ??
     candidates[0]
-  )
+  return {
+    metadata,
+    ambiguous: candidates.length > 1,
+    scopeCount: candidates.length,
+  }
 }
 
 function expiryMs(value) {
@@ -230,6 +280,33 @@ function outcomeFor(probe, auth, nowValue) {
     }
   }
 
+  // A bounded metadata read can fail independently of the status probe. Those
+  // states stay distinct from a credential-store answer.
+  if (auth.state === 'cancelled') {
+    return {
+      status: STATUS.unknown,
+      statusDetail: 'Grok credential metadata read was cancelled',
+      authType: 'unknown',
+      errorCode: ERROR_CODES.CANCELLED,
+    }
+  }
+  if (auth.state === 'timeout') {
+    return {
+      status: STATUS.unknown,
+      statusDetail: 'Grok credential metadata read timed out',
+      authType: 'unknown',
+      errorCode: ERROR_CODES.TIMEOUT,
+    }
+  }
+  if (auth.state === 'oversize') {
+    return {
+      status: STATUS.unreadable,
+      statusDetail: 'Grok credential metadata is too large',
+      authType: 'unknown',
+      errorCode: ERROR_CODES.AUTH_FAILED,
+    }
+  }
+
   // Missing and unreadable metadata are credential-store states, not "not
   // signed in": a missing/unreadable auth.json is reported distinctly.
   if (auth.state === 'missing') {
@@ -250,22 +327,36 @@ function outcomeFor(probe, auth, nowValue) {
   }
 
   const metadata = auth.metadata
+  const ambiguous = auth.ambiguous === true
+  const ambiguity = ambiguous
+    ? {
+        scopeAmbiguous: true,
+        scopeCount: Number.isSafeInteger(auth.scopeCount) ? auth.scopeCount : undefined,
+      }
+    : {}
+  const ambiguitySuffix = '; multiple credential scopes are present'
   if (isExpired(metadata, nowValue)) {
     return {
       status: STATUS.expired,
-      statusDetail: 'Grok session has expired',
+      statusDetail: ambiguous
+        ? `Grok session has expired${ambiguitySuffix}`
+        : 'Grok session has expired',
       authType: 'oauth',
-      identity: identityOf(metadata),
-      metadata,
+      identity: ambiguous ? undefined : identityOf(metadata),
+      metadata: ambiguous ? undefined : metadata,
+      ...ambiguity,
     }
   }
   if (probe.kind === 'signed-in') {
     return {
       status: STATUS.signedIn,
-      statusDetail: `Signed in with ${probe.method}`,
+      statusDetail: ambiguous
+        ? `Signed in with ${probe.method}${ambiguitySuffix}`
+        : `Signed in with ${probe.method}`,
       authType: 'oauth',
-      identity: identityOf(metadata),
-      metadata,
+      identity: ambiguous ? undefined : identityOf(metadata),
+      metadata: ambiguous ? undefined : metadata,
+      ...ambiguity,
     }
   }
   return {
@@ -278,11 +369,12 @@ function outcomeFor(probe, auth, nowValue) {
 /**
  * @param {{
  *   runCapture?: Function,
- *   readFile?: (file: string) => string|Buffer|Promise<string|Buffer>,
+ *   readFile?: (file: string) => string|Buffer|object|Promise<string|Buffer|object>,
  *   env?: Record<string, string|undefined>,
  *   platform?: string,
  *   defaultHome?: string,
  *   timeoutMs?: number,
+ *   metadataMaxBytes?: number,
  *   now?: () => number,
  * }} [options]
  */
@@ -293,19 +385,61 @@ export function createGrokAccounts({
   platform = process.platform,
   defaultHome,
   timeoutMs = STATUS_TIMEOUT_MS,
+  metadataMaxBytes = DEFAULT_METADATA_MAX_BYTES,
   now = Date.now,
 } = {}) {
   const api = pathApiFor(platform)
   const read = typeof readFile === 'function' ? readFile : (file) => readFileSync(file, 'utf8')
   const runner = typeof runCapture === 'function' ? runCapture : undefined
   const baseEnv = isPlainObject(env) ? env : {}
-  const hostHome =
-    typeof defaultHome === 'string' && defaultHome.trim() !== ''
-      ? defaultHome
-      : defaultHomeFor(baseEnv, platform)
+  // An explicit `defaultHome` is a trusted test/resolver override and keeps the
+  // historical "no GROK_HOME" probe. Otherwise the default is resolved through
+  // WP08 so it is the same physical home an actual legacy turn inherits.
+  const explicitHostHome =
+    typeof defaultHome === 'string' && defaultHome.trim() !== '' ? defaultHome : undefined
   const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : STATUS_TIMEOUT_MS
+  const metadataCap =
+    Number.isFinite(metadataMaxBytes) && metadataMaxBytes > 0
+      ? Math.floor(metadataMaxBytes)
+      : DEFAULT_METADATA_MAX_BYTES
   /** Views returned by this adapter keep their home only in memory. */
   const homeByView = new WeakMap()
+
+  /**
+   * Resolve the effective host-default home for this call. `home` is the
+   * metadata home; `probeHome` is set as `GROK_HOME` only when the effective
+   * home differs from the platform default, so a default probe is still clean.
+   */
+  function defaultHomeContext(args = {}) {
+    if (explicitHostHome) return { home: explicitHostHome, probeHome: undefined, warnings: [] }
+    try {
+      const resolved = effectiveDefaultPaths(PROVIDER, {
+        route: args.route,
+        config: args.config,
+        env: baseEnv,
+        platform,
+        paths: args.paths,
+        overrides: args.overrides,
+      })
+      const home = resolved?.paths?.home
+      if (typeof home !== 'string' || home.trim() === '') throw new Error('missing effective home')
+      const sourceKind = resolved?.sources?.home?.kind
+      return {
+        home,
+        probeHome: sourceKind === 'default' ? undefined : home,
+        warnings: Array.isArray(resolved.warnings) ? resolved.warnings : [],
+      }
+    } catch {
+      // A trusted override that cannot resolve must not make the read throw or
+      // silently claim a different physical home. Fall back to the platform
+      // default with a value-free warning.
+      return {
+        home: defaultHomeFor(baseEnv, platform),
+        probeHome: undefined,
+        warnings: [{ code: ERROR_CODES.INVALID_INPUT, message: 'ignored an unusable effective Grok home' }],
+      }
+    }
+  }
 
   /**
    * Run one `grok models` probe with a clean env, a bounded wait and caller
@@ -317,7 +451,6 @@ export function createGrokAccounts({
     if (signal?.aborted) return { kind: 'cancelled' }
 
     const controller = new AbortController()
-    const CANCELLED = Symbol('cancelled')
     let timedOut = false
     let cancelled = false
     let interruptResolve
@@ -372,30 +505,67 @@ export function createGrokAccounts({
   }
 
   /**
-   * Read only the metadata allowlist from `<home>/auth.json`. Missing and
-   * unreadable are separate states; the parsed document (and every secret in
+   * Read only the metadata allowlist from `<home>/auth.json`. The read is
+   * bounded in bytes and time, with missing/unreadable/oversized/timeout/
+   * cancelled states kept separate. The parsed document (and every secret in
    * it) is discarded before returning.
    */
-  async function readAuth(home) {
+  async function readAuth(home, signal) {
+    if (signal?.aborted) return { state: 'cancelled' }
     const file = api.join(home, 'auth.json')
-    let text
+    let timedOut = false
+    let cancelled = false
+    let interruptResolve
+    const interrupt = new Promise((resolve) => {
+      interruptResolve = resolve
+    })
+    const onAbort = () => {
+      cancelled = true
+      interruptResolve(CANCELLED)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    let timer
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve({ timeout: true })
+      }, waitMs)
+    })
+    const readPromise = Promise.resolve().then(() => read(file))
+    // A late rejection after the timeout/abort race must not become unhandled.
+    readPromise.catch(() => {})
+
     try {
-      text = await Promise.resolve().then(() => read(file))
+      const outcome = await Promise.race([readPromise, timeoutPromise, interrupt])
+      if (cancelled || signal?.aborted || outcome === CANCELLED) return { state: 'cancelled' }
+      if (outcome && outcome.timeout) return { state: 'timeout' }
+      if (outcome === undefined || outcome === null) return { state: 'missing' }
+      if (typeof outcome === 'string' || Buffer.isBuffer(outcome)) {
+        const bytes = Buffer.byteLength(outcome, 'utf8')
+        if (bytes > metadataCap) return { state: 'oversize' }
+      }
+      let parsed
+      if (typeof outcome === 'object' && !Buffer.isBuffer(outcome)) parsed = outcome
+      else parsed = JSON.parse(String(outcome))
+      if (!isPlainObject(parsed)) return { state: 'unreadable' }
+      const metadata = metadataFromAuthDocument(parsed)
+      if (!metadata) return { state: 'empty' }
+      return {
+        state: 'ok',
+        metadata: metadata.metadata,
+        ambiguous: metadata.ambiguous,
+        scopeCount: metadata.scopeCount,
+      }
     } catch (error) {
+      if (cancelled || signal?.aborted || error?.name === 'AbortError') return { state: 'cancelled' }
+      if (timedOut) return { state: 'timeout' }
       if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { state: 'missing' }
       return { state: 'unreadable' }
+    } finally {
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
     }
-    if (text === undefined || text === null) return { state: 'missing' }
-    let parsed
-    try {
-      if (typeof text === 'object' && !Buffer.isBuffer(text)) parsed = text
-      else parsed = JSON.parse(String(text))
-    } catch {
-      return { state: 'unreadable' }
-    }
-    if (!isPlainObject(parsed)) return { state: 'unreadable' }
-    const metadata = metadataFromAuthDocument(parsed)
-    return metadata ? { state: 'ok', metadata } : { state: 'empty' }
   }
 
   async function inspectAccount({
@@ -425,7 +595,7 @@ export function createGrokAccounts({
       const metadataHome = typeof authHome === 'string' && authHome !== '' ? authHome : home
       const auth =
         probeResult.kind === 'signed-in' || probeResult.kind === 'signed-out'
-          ? await readAuth(metadataHome)
+          ? await readAuth(metadataHome, signal)
           : { state: 'not-read' }
       outcome = outcomeFor(probeResult, auth, checkedAt)
     }
@@ -454,6 +624,10 @@ export function createGrokAccounts({
       if (metadata.authMode) row.authMode = metadata.authMode
     }
     if (outcome.errorCode) row.errorCode = outcome.errorCode
+    if (outcome.scopeAmbiguous) {
+      row.scopeAmbiguous = true
+      if (Number.isSafeInteger(outcome.scopeCount)) row.scopeCount = outcome.scopeCount
+    }
     if (account && typeof account === 'object') homeByView.set(row, home ?? null)
     return row
   }
@@ -539,7 +713,10 @@ export function createGrokAccounts({
       Object.hasOwn(input, 'accounts') ||
       Object.hasOwn(input, 'signal') ||
       Object.hasOwn(input, 'selection') ||
-      Object.hasOwn(input, 'selectedId')
+      Object.hasOwn(input, 'selectedId') ||
+      Object.hasOwn(input, 'config') ||
+      Object.hasOwn(input, 'paths') ||
+      Object.hasOwn(input, 'overrides')
     )) {
       return input
     }
@@ -550,7 +727,12 @@ export function createGrokAccounts({
   function statusArgs(input, extra) {
     if (
       isPlainObject(input) &&
-      (Object.hasOwn(input, 'route') || Object.hasOwn(input, 'account') || Object.hasOwn(input, 'accountId'))
+      (Object.hasOwn(input, 'route') ||
+        Object.hasOwn(input, 'account') ||
+        Object.hasOwn(input, 'accountId') ||
+        Object.hasOwn(input, 'config') ||
+        Object.hasOwn(input, 'paths') ||
+        Object.hasOwn(input, 'overrides'))
     ) {
       return input
     }
@@ -579,13 +761,29 @@ export function createGrokAccounts({
       if (registryRow) home = profileHome(registryRow)
     }
     const isDefault = id === DEFAULT_ACCOUNT_ID || account.binding?.kind === 'default'
-    if (!isDefault && typeof home !== 'string') return undefined
+    if (isDefault) {
+      const host = defaultHomeContext(args)
+      return {
+        id,
+        label: cleanLabel(account.label) ?? DEFAULT_LABEL,
+        bindingKind: 'default',
+        // The default row keeps its display binding, but the probe still uses
+        // the effective inherited home so status and turns agree.
+        home: host.probeHome,
+        authHome: host.home,
+        hostWarnings: host.warnings,
+        apiKey: isExplicitApiKey(account),
+        account,
+        selected: account.selected === true,
+      }
+    }
+    if (typeof home !== 'string') return undefined
     return {
       id,
-      label: cleanLabel(account.label) ?? (isDefault ? DEFAULT_LABEL : id),
-      bindingKind: isDefault ? 'default' : 'grokHome',
-      home: isDefault ? undefined : home,
-      authHome: isDefault ? hostHome : home,
+      label: cleanLabel(account.label) ?? id,
+      bindingKind: 'grokHome',
+      home,
+      authHome: home,
       apiKey: isExplicitApiKey(account),
       account,
       selected: account.selected === true,
@@ -613,13 +811,21 @@ export function createGrokAccounts({
     // The registry/host selection marks exactly one row. With no selection the
     // host default is the active credential, as Grok research §4.2 requires.
     const selectedId = selectedIdFrom(args) ?? DEFAULT_ACCOUNT_ID
+    const host = defaultHomeContext(args)
+    for (const warning of host.warnings) {
+      const message = typeof warning?.message === 'string' ? warning.message : undefined
+      if (message && !warnings.includes(message)) warnings.push(redactAccountText(message))
+    }
     const descriptors = [
       {
         id: DEFAULT_ACCOUNT_ID,
         label: DEFAULT_LABEL,
         bindingKind: 'default',
-        home: undefined,
-        authHome: hostHome,
+        // `home` is the probe home; `authHome` is where metadata is read. A
+        // non-default effective home (ambient/config/route override) must be
+        // passed as GROK_HOME so the probe matches the actual legacy turn.
+        home: host.probeHome,
+        authHome: host.home,
         apiKey: false,
         account: defaultAccount(),
         selected: selectedId === DEFAULT_ACCOUNT_ID,
