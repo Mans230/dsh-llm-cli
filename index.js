@@ -34,8 +34,17 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { tmpdir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  resolve,
+  win32,
+} from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 import { acquireSessionLock } from './src/command-bridge/session-lock.js'
@@ -66,6 +75,7 @@ import {
   unavailableQuota,
   QUOTA_TTL_MS as LINK_QUOTA_TTL_MS,
 } from './src/provider-quota.js'
+import { wireAccounts } from './src/accounts/wiring.js'
 
 export const name = 'llm-cli'
 export const inject = ['llm']
@@ -8711,6 +8721,216 @@ function modelEntries(models) {
   return entries
 }
 
+/** Profile root used by the non-secret account registry and trusted roots. */
+function accountsProfileRoot() {
+  return process.env.USERPROFILE ?? process.env.HOME ?? homedir()
+}
+
+function accountPathApi(platform) {
+  return platform === 'win32' ? win32 : posix
+}
+
+/** Drop a trailing separator while preserving a filesystem root. */
+function stripAccountTrailingSeparator(api, value) {
+  const root = api.parse(value).root
+  let text = value
+  while (text.length > root.length && (text.endsWith('/') || text.endsWith('\\'))) {
+    text = text.slice(0, -1)
+  }
+  return text
+}
+
+/**
+ * Comparison spelling for a path. The original case is kept in the returned
+ * config; this form is only used for equality and containment checks, so a
+ * Win32 spelling cannot dodge the profile boundary by changing case.
+ */
+function canonicalAccountSpelling(api, platform, value) {
+  const text = stripAccountTrailingSeparator(api, api.normalize(api.resolve(value)))
+  return platform === 'win32' ? text.toLowerCase() : text
+}
+
+function sameAccountPath(api, platform, left, right) {
+  return canonicalAccountSpelling(api, platform, left) === canonicalAccountSpelling(api, platform, right)
+}
+
+function withinAccountPath(api, platform, child, root) {
+  const foldedChild = canonicalAccountSpelling(api, platform, child)
+  const foldedRoot = canonicalAccountSpelling(api, platform, root)
+  if (foldedChild === foldedRoot) return false
+  const rel = api.relative(foldedRoot, foldedChild)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${api.sep}`) && !api.isAbsolute(rel)
+}
+
+function accountsConfigError(message) {
+  return new Error(`llm-cli: ${message}`)
+}
+
+/**
+ * Reject Win32 alias spellings that `normalize` leaves in place but the OS
+ * resolves differently: alternate data streams and a segment ending in a dot
+ * or space. A trusted root must name exactly one directory.
+ */
+function rejectWin32AliasSpelling(api, platform, value, label) {
+  if (platform !== 'win32') return
+  const parsedRoot = api.parse(value).root
+  const tail = api.isAbsolute(value) ? value.slice(parsedRoot.length) : value
+  if (tail.includes(':')) {
+    throw accountsConfigError(`${label} must not use a drive-relative or alternate-stream spelling`)
+  }
+  for (const segment of tail.split(/[\\/]+/).filter((entry) => entry !== '')) {
+    if (/[. ]$/.test(segment)) {
+      throw accountsConfigError(`${label} must not use a segment ending in a dot or space`)
+    }
+  }
+}
+
+/**
+ * Validate one trusted root. Roots are allowed to be outside the profile only
+ * when they are the explicit allowlist itself; a provider root and the registry
+ * file must be inside the profile or inside that allowlist.
+ */
+function normalizeTrustedAccountRoot(value, {
+  api,
+  platform,
+  profileRoot,
+  allowlist,
+  label,
+}) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw accountsConfigError(`${label} must be a non-empty absolute path`)
+  }
+  const text = value.trim()
+  if (/[\u0000-\u001f\u007f]/.test(text)) {
+    throw accountsConfigError(`${label} contains a control character`)
+  }
+  if (!api.isAbsolute(text)) {
+    throw accountsConfigError(`${label} must be an absolute path`)
+  }
+  rejectWin32AliasSpelling(api, platform, text, label)
+  if (text.split(/[\\/]+/).includes('..')) {
+    throw accountsConfigError(`${label} must not contain ".."`)
+  }
+  const display = stripAccountTrailingSeparator(api, api.normalize(text))
+  if (display.split(/[\\/]+/).includes('..')) {
+    throw accountsConfigError(`${label} must not contain ".."`)
+  }
+  // A filesystem root (drive root, POSIX `/`, UNC share root) has no parent.
+  if (api.dirname(display) === display) {
+    throw accountsConfigError(`${label} must not be a filesystem root`)
+  }
+  // The profile is already an implicit root; configuring it again is a
+  // redundant root and would weaken the "root itself" check in the registry.
+  if (sameAccountPath(api, platform, display, profileRoot)) {
+    throw accountsConfigError(`${label} must not be the profile root itself`)
+  }
+  if (allowlist !== undefined) {
+    const inside =
+      withinAccountPath(api, platform, display, profileRoot) ||
+      allowlist.some((root) =>
+        sameAccountPath(api, platform, display, root) ||
+        withinAccountPath(api, platform, display, root))
+    if (!inside) {
+      throw accountsConfigError(`${label} must be inside the profile or an explicit accounts root`)
+    }
+  }
+  return display
+}
+
+/** Normalize `accountsFile`, `accountsRoot(s)` and `providers.<id>.accountsRoot`. */
+function normalizeAccountsConfig(config, options = {}) {
+  const raw = config && typeof config === 'object' ? config : {}
+  const platform = options.platform ?? process.platform
+  const api = accountPathApi(platform)
+  const profileRoot = stripAccountTrailingSeparator(
+    api,
+    api.resolve(options.profileRoot ?? accountsProfileRoot()),
+  )
+  const providerIds = Array.isArray(options.providerIds) ? options.providerIds : []
+
+  const roots = []
+  const rootKeys = new Set()
+  const addRoot = (root) => {
+    const key = canonicalAccountSpelling(api, platform, root)
+    if (rootKeys.has(key)) return
+    rootKeys.add(key)
+    roots.push(root)
+  }
+
+  const globalValues = []
+  for (const name of ['accountsRoot', 'accountsRoots']) {
+    if (!Object.hasOwn(raw, name)) continue
+    const value = raw[name]
+    if (Array.isArray(value)) globalValues.push(...value)
+    else globalValues.push(value)
+  }
+  for (const value of globalValues) {
+    addRoot(normalizeTrustedAccountRoot(value, {
+      api,
+      platform,
+      profileRoot,
+      label: 'accountsRoot',
+    }))
+  }
+
+  const rootsByProvider = {}
+  const configuredProviders = raw.providers && typeof raw.providers === 'object' ? raw.providers : {}
+  for (const id of providerIds) {
+    const override = configuredProviders[id]
+    if (!override || typeof override !== 'object' || override.accountsRoot === undefined) continue
+    const label = `${id}.accountsRoot`
+    const root = normalizeTrustedAccountRoot(override.accountsRoot, {
+      api,
+      platform,
+      profileRoot,
+      allowlist: roots,
+      label,
+    })
+    rootsByProvider[id] = root
+    addRoot(root)
+  }
+
+  const fileValue = Object.hasOwn(raw, 'accountsFile') ? raw.accountsFile : undefined
+  let accountsFile
+  if (fileValue === undefined) {
+    accountsFile = stripAccountTrailingSeparator(api, api.join(profileRoot, '.dsh', 'llm-cli-accounts.json'))
+  } else {
+    if (typeof fileValue !== 'string' || fileValue.trim() === '') {
+      throw accountsConfigError('accountsFile must be a non-empty path')
+    }
+    const text = fileValue.trim()
+    if (/[\u0000-\u001f\u007f]/.test(text)) {
+      throw accountsConfigError('accountsFile contains a control character')
+    }
+    if (text.split(/[\\/]+/).includes('..')) {
+      throw accountsConfigError('accountsFile must not contain ".."')
+    }
+    rejectWin32AliasSpelling(api, platform, text, 'accountsFile')
+    const resolved = api.isAbsolute(text) ? api.resolve(text) : api.resolve(profileRoot, text)
+    accountsFile = stripAccountTrailingSeparator(api, api.normalize(resolved))
+    if (api.dirname(accountsFile) === accountsFile) {
+      throw accountsConfigError('accountsFile must not be a filesystem root')
+    }
+    if (sameAccountPath(api, platform, accountsFile, profileRoot)) {
+      throw accountsConfigError('accountsFile must not be the profile root itself')
+    }
+    const inside =
+      withinAccountPath(api, platform, accountsFile, profileRoot) ||
+      roots.some((root) => withinAccountPath(api, platform, accountsFile, root))
+    if (!inside) {
+      throw accountsConfigError('accountsFile must be inside the profile or an explicit accounts root')
+    }
+  }
+
+  return {
+    accountsFile,
+    accountsRoots: roots,
+    accountsRootsByProvider: rootsByProvider,
+    // Kept internal for registry construction; never public account data.
+    accountsProfileRoot: profileRoot,
+  }
+}
+
 /** Merge configured routes over the built-in defaults. */
 function normalizeConfig(raw) {
   const defaults = defaultRoutes()
@@ -8766,6 +8986,15 @@ function normalizeConfig(raw) {
       if (typeof override?.readModels !== 'function') merged.readModels = () => readHermesModelList(merged)
     }
     providers[id] = merged
+  }
+  const accounts = normalizeAccountsConfig(config, {
+    providerIds: Object.keys(providers),
+    platform: process.platform,
+  })
+  // A trusted provider root is also the route's managed-home allocation root;
+  // leave the field absent when the profile simply uses the default location.
+  for (const [id, root] of Object.entries(accounts.accountsRootsByProvider)) {
+    if (providers[id]) providers[id].accountsRoot = root
   }
   return {
     cwd: typeof config.cwd === 'string' && config.cwd.length > 0 ? config.cwd : process.cwd(),
@@ -8869,6 +9098,7 @@ function normalizeConfig(raw) {
             spec: typeof config.updateInstall.spec === 'string' ? config.updateInstall.spec : undefined,
           }
         : null,
+    ...accounts,
     providers,
   }
 }
@@ -8948,6 +9178,17 @@ export function apply(ctx, config) {
     })
   }
   const adapter = new CliAdapter(ctx, normalized, manager, ledger)
+  // The accounts slice is composed here but stays inert: no registry read,
+  // adapter, probe or transport work happens until an owner request or a turn
+  // actually asks the seam for a component. WP31/WP31a consume this object.
+  const accountsWiring = wireAccounts({
+    normalized,
+    setup,
+    signIn: manager,
+    adapter,
+    logger: ctx.logger,
+  })
+  ctx.effect?.(() => () => accountsWiring.dispose())
   // A tool-driven sign-out or settled sign-in changes the credential store
   // outside the setup endpoint. Drop the cached dashboard answers, including
   // any in-flight quota probe, so the next paint reports the new credential.
@@ -9533,6 +9774,7 @@ export {
   describeRoutes,
   detectInstall,
   downloadHermesInstaller,
+  normalizeConfig,
   parseDeviceInfo,
   parseHermesConfigYaml,
   probeEnv,
