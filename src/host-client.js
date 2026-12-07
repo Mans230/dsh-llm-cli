@@ -150,6 +150,27 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * Account rows beneath one hosted CLI card.
+     *
+     * The bundled shared `AccountList` owns row anatomy, status copy and the
+     * read-only/degraded notices. The host only chooses the placement and never
+     * supplies an action slot: 0.8.8 is a read-only view, so collapsing a card
+     * hides rows without exposing mutation controls.
+     */
+    function HostedCliAccounts({ inventory, provider }) {
+      return h(
+        'div',
+        { className: 'du-hosted-accounts', 'data-slot': 'hosted-accounts', 'data-provider': provider.id },
+        h(AccountList, {
+          inventory,
+          providers: [provider.id],
+          showProviderHeader: false,
+          showIdentity: inventory.remote !== true,
+        }),
+      )
+    }
+
     /** The plugin's page in the Plugins panel and in Settings. */
     function LlmCliPage(props) {
       const [state, setState] = React.useState({ status: 'loading' })
@@ -309,6 +330,32 @@ window.__ModuleLoader__.load({
         return () => clearInterval(id)
       }, [auto, needsDashboardAccess, props?.view])
 
+      // The owner inventory is a channel of its own: a refused (403) read only
+      // marks accounts read-only and never clears this page's usage or setup.
+      // Keeping its hook here leaves the existing usage/setup hook slots and
+      // effect order untouched for hosts that embed this page.
+      const accounts = useAccounts({ enabled: props?.view !== 'summary' })
+
+      // A refused reader keeps last-good rows but loses the action-capable
+      // flags; the shared list then shows its read-only banner. Never echo a
+      // transport message here: only fixed, account-local copy is used.
+      const accountInventory = accounts.data
+        ? accounts.forbidden
+          ? { ...accounts.data, canManage: false, canEnterSecrets: false }
+          : accounts.data
+        : null
+      const accountStatus = accounts.status === 'forbidden'
+        ? 'Owner access is required to read accounts.'
+        : accounts.status === 'error'
+          ? 'Account status unavailable.'
+          : accountInventory
+            ? accountInventory.providers.length === 0
+              ? 'No accounts linked yet.'
+              : ''
+            : accounts.status === 'loading'
+              ? 'Loading accounts\u2026'
+              : ''
+
       // The card in the list shows one line; the page shows everything.
       if (props && props.view === 'summary') {
         return h(
@@ -375,7 +422,11 @@ window.__ModuleLoader__.load({
         h(UsageExplorer, { data, days, onDaysChange: setDays, refreshing: !!state.refreshing,
           onRefresh: () => { forceNext.current = true; setTick(value => value + 1) },
           auto, onAutoChange: setAuto, providerStatus: setup?.providers ?? [],
-          providerActions: auth, onProviderAction: providerAction, canManage: !!setup?.actionToken }),
+          providerActions: auth, onProviderAction: providerAction, canManage: !!setup?.actionToken,
+          // Hosted management owns the account lists beneath its own cards, so
+          // the explorer must not render a second action-bearing copy.
+          accounts: { status: accounts.status, data: accounts.data, error: accounts.error, forbidden: accounts.forbidden },
+          accountsPlacement: 'external' }),
         h('details', { className: 'du-management' },
         h('summary', null, 'Host management / setup, sign-in & updates'),
         // This harness's own ledger
@@ -400,6 +451,7 @@ window.__ModuleLoader__.load({
 
         h('div', { style: S.heading }, 'CLI setup and sign-in'),
         h('p', { style: S.note }, 'Installation and sign-in run on this DSH host. Approve the account in your browser; credentials stay with the CLI.'),
+        accountStatus ? h('p', { style: S.note, 'data-slot': 'hosted-accounts-status' }, accountStatus) : null,
         !setup?.actionToken
           ? h('p', { style: S.note }, 'Open this page on the CLI host to manage setup, or use provider_signin in chat.')
           : h('div', { style: S.cards }, routes.map(route => {
@@ -418,6 +470,7 @@ window.__ModuleLoader__.load({
               // "Free - no sign-in required".
               const freeSurface = optional && !anyLinked && links.length === 0
               const noAccount = optional && !anyLinked && links.length > 0
+              const accountProvider = accountInventory?.providers.find(row => row.id === route.id) ?? null
               const open = expanded[route.id] !== false
               // `aria-controls` must name an element that actually exists; the
               // list is only mounted when there is at least one link and the
@@ -511,6 +564,11 @@ window.__ModuleLoader__.load({
                     h(LinkQuota, { quota: link.quota }),
                   )
                 })) : null,
+                // Collapsing the card unmounts the account rows with its links;
+                // the header itself never runs a command or mutates a row.
+                accountProvider && open
+                  ? h(HostedCliAccounts, { key: 'accounts', inventory: accountInventory, provider: accountProvider })
+                  : null,
               )
             })),
 
