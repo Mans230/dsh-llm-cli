@@ -27,27 +27,47 @@ export function defaultOmpSessionRoot() {
   return join(homedir(), '.dsh', 'llm-cli-sessions')
 }
 
+/** One safe path segment or a typed rejection; profiles are user-facing too. */
+function safeSegment(value, label) {
+  const segment = String(value ?? '')
+  if (
+    segment.length === 0
+    || segment === '.'
+    || segment === '..'
+    || segment.endsWith('.')
+    || segment.endsWith(' ')
+    || basename(segment) !== segment
+    || /[\\/]/.test(segment)
+    || WINDOWS_ILLEGAL.test(segment)
+    || WINDOWS_RESERVED.test(segment)
+  ) {
+    throw new TypeError(`llm-cli: the OMP ${label} is not a safe path segment`)
+  }
+  return segment
+}
+
+/** A binding profile, or undefined for the legacy root. */
+function profileSegment(profile) {
+  if (profile === undefined || profile === null) return undefined
+  const value = String(profile).trim()
+  return value === '' ? undefined : safeSegment(value, 'profile')
+}
+
 /**
  * The directory passed to `omp --session-dir` for one DSH session. A session
  * id is host-generated, but keep it a single path segment anyway so a bad id
  * cannot escape the session root or name a Windows device/ADS stream.
+ *
+ * A managed profile gets its own subtree (`omp/<profile>/<id>`) so two
+ * profiles can never share a transcript or a resume id. The legacy path is
+ * unchanged when no profile is supplied.
  */
-export function ompSessionDirectory(sessionRoot, dshSessionId) {
-  const id = String(dshSessionId ?? '')
-  if (
-    id.length === 0
-    || id === '.'
-    || id === '..'
-    || id.endsWith('.')
-    || id.endsWith(' ')
-    || basename(id) !== id
-    || /[\\/]/.test(id)
-    || WINDOWS_ILLEGAL.test(id)
-    || WINDOWS_RESERVED.test(id)
-  ) {
-    throw new TypeError('llm-cli: the OMP session id is not a safe path segment')
-  }
-  return join(sessionRoot, 'omp', id)
+export function ompSessionDirectory(sessionRoot, dshSessionId, profile) {
+  const id = safeSegment(dshSessionId, 'session id')
+  const segment = profileSegment(profile)
+  return segment === undefined
+    ? join(sessionRoot, 'omp', id)
+    : join(sessionRoot, 'omp', segment, id)
 }
 
 /**
@@ -121,8 +141,50 @@ export function transcriptDigest(messages, count) {
  * holds it for the whole stream and the OMP3 command writer takes the same
  * lock, so plan/record/commit can never interleave with another writer.
  */
-export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot = defaultOmpSessionRoot(), now } = {}) {
+export function createOmpSessions({
+  file = defaultSessionMapFile(),
+  sessionRoot = defaultOmpSessionRoot(),
+  profile: defaultProfile,
+  now,
+} = {}) {
   const map = createSessionMap({ file, ...(now ? { now } : {}) })
+
+  /**
+   * Resolve the profile for one call. An explicit option (the launch resolver's
+   * `effectiveProfile`) wins; otherwise the instance default is used. A missing
+   * request profile keeps the legacy host working while still persisting the
+   * profile it observes.
+   */
+  function profileFor(options) {
+    const requested = options && Object.hasOwn(options, 'profile')
+      ? options.profile
+      : defaultProfile
+    return profileSegment(requested)
+  }
+
+  /**
+   * A mapped session belongs to the profile that created it. Resuming it under
+   * another profile would attach the DSH conversation to a different store, so
+   * fail closed instead of resetting silently.
+   *
+   * A request without a profile predates the accounts seam (or a legacy
+   * launch); it may resume a ref, but a managed request may never consume a
+   * ref that has no profile. Both comparisons are exact.
+   */
+  function assertProfile(ref, profile, dshSessionId) {
+    if (!ref) return
+    const stored = profileSegment(ref.profile)
+    if (profile !== undefined && stored !== profile) {
+      throw new Error(
+        `OMP session ${ref.cliSessionId || dshSessionId} belongs to profile `
+        + `"${stored ?? 'default'}", not "${profile}"; start a new conversation`,
+      )
+    }
+  }
+
+  function refFields(profile) {
+    return profile === undefined ? {} : { profile }
+  }
 
   return {
     /**
@@ -145,13 +207,18 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
      * - current watermark: send nothing, so the caller can skip the spawn;
      * - otherwise: resume and send only the unseen messages.
      */
-    plan(dshSessionId, messages) {
+    plan(dshSessionId, messages, options = {}) {
       const list = Array.isArray(messages) ? messages : []
+      const profile = profileFor(options)
       // The command bridge can advance or reset the same mapping in another
       // component; re-read it so a stale in-memory copy cannot replay twice.
       map.load()
-      const sessionDir = ompSessionDirectory(sessionRoot, dshSessionId)
       let ref = map.get(dshSessionId, OMP_PROVIDER)
+      assertProfile(ref, profile, dshSessionId)
+      // A pre-accounts host may omit the profile; the ref still owns the
+      // profile-scoped directory it was created in.
+      const directoryProfile = profile ?? profileSegment(ref?.profile)
+      const sessionDir = ompSessionDirectory(sessionRoot, dshSessionId, directoryProfile)
       if (ref && !resumableRef(ref, sessionDir)) {
         // The transcript was deleted or is unreadable. Clear the dead mapping
         // so this turn (and the command driver) start a fresh CLI session.
@@ -162,6 +229,7 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
         sessionId: dshSessionId,
         sessionDir,
         messageCount: list.length,
+        ...refFields(directoryProfile),
       }
 
       if (!ref) {
@@ -220,10 +288,14 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
     },
 
     /** Persist the id from OMP's opening `session` event. */
-    recordSession(dshSessionId, cliSessionId, replayThroughSeq, messages) {
+    recordSession(dshSessionId, cliSessionId, replayThroughSeq, messages, options = {}) {
       if (typeof cliSessionId !== 'string' || cliSessionId.length === 0) return
       map.load()
       const existing = map.get(dshSessionId, OMP_PROVIDER)
+      const profile = Object.hasOwn(options, 'profile')
+        ? profileSegment(options.profile)
+        : profileSegment(existing?.profile) ?? defaultProfile
+      assertProfile(existing, profile, dshSessionId)
       const watermark = Number.isFinite(replayThroughSeq)
         ? replayThroughSeq
         : existing?.replayThroughSeq ?? -1
@@ -233,6 +305,7 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
         cliSessionId,
         replayThroughSeq: watermark,
         replayDigest: watermark >= 0 ? transcriptDigest(messages, watermark) : '',
+        ...refFields(profile),
       })
     },
 
@@ -240,9 +313,14 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
      * A successful turn means the CLI now owns every message that was sent.
      * The next turn starts after the transcript it was given.
      */
-    commit(dshSessionId, cliSessionId, replayThroughSeq, messages) {
+    commit(dshSessionId, cliSessionId, replayThroughSeq, messages, options = {}) {
       if (typeof cliSessionId !== 'string' || cliSessionId.length === 0) return
       map.load()
+      const existing = map.get(dshSessionId, OMP_PROVIDER)
+      const profile = Object.hasOwn(options, 'profile')
+        ? profileSegment(options.profile)
+        : profileSegment(existing?.profile) ?? defaultProfile
+      assertProfile(existing, profile, dshSessionId)
       const watermark = Number.isFinite(replayThroughSeq) ? replayThroughSeq : -1
       map.set({
         dshSessionId,
@@ -250,6 +328,7 @@ export function createOmpSessions({ file = defaultSessionMapFile(), sessionRoot 
         cliSessionId,
         replayThroughSeq: watermark,
         replayDigest: watermark >= 0 ? transcriptDigest(messages, watermark) : '',
+        ...refFields(profile),
       })
     },
 

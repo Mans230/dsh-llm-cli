@@ -34,8 +34,9 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { applyAccountLaunch } from '../../accounts/launch.js'
 
 export const HERMES_PROVIDER = 'hermes'
 
@@ -1357,14 +1358,97 @@ function buildQuery(name, rawInput) {
   return rawInput === '' ? `/${name}` : `/${name} ${rawInput}`
 }
 
+function profileValue(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text === '' ? undefined : text
+}
+
+function normalizeLaunchResult(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object') {
+    throw new TypeError('Hermes command bridge: resolveLaunch must return a launch context')
+  }
+  const context = value.context && typeof value.context === 'object' ? value.context : value
+  if (context.mode !== 'legacy' && context.mode !== 'managed') {
+    throw new TypeError('Hermes command bridge: resolveLaunch returned an invalid launch context')
+  }
+  return context
+}
+
+async function resolveOperationLaunch(resolveLaunch, input) {
+  if (typeof resolveLaunch !== 'function') return undefined
+  return normalizeLaunchResult(await resolveLaunch(input))
+}
+
+/** A managed binding owns its profile; legacy follows the route/factory option. */
+function launchProfile(context, fallback) {
+  if (context?.mode === 'managed') return profileValue(context.effectiveProfile)
+  return profileValue(fallback)
+}
+
+/** Remove every matching env name; Windows names are case-insensitive. */
+function deleteEnvNames(env, names, platform) {
+  if (platform !== 'win32') {
+    for (const name of names) delete env[name]
+    return
+  }
+  const wanted = new Set(names.map((name) => String(name).toLowerCase()))
+  for (const key of Object.keys(env)) {
+    if (wanted.has(key.toLowerCase())) delete env[key]
+  }
+}
+
+/**
+ * Apply one launch context to the child environment.
+ *
+ * A managed custom root must be set explicitly: `bindingEnv` clears the
+ * inherited Hermes selectors, and passing `-p` alone would otherwise make the
+ * CLI resolve its own default root instead of the root discovery used.
+ */
+function envForLaunch(launch, baseEnv, homeOption, platform = process.platform) {
+  if (!launch) return baseEnv
+  const applied = applyAccountLaunch(undefined, [], { env: baseEnv }, launch)
+  const env = applied.options.env
+  if (launch.mode !== 'managed') return env
+
+  const home = launch.paths?.home ?? launch.home ?? homeOption
+  if (home === undefined || home === null) return env
+  if (typeof home !== 'string' || home.trim() === '' || !isAbsolute(home)) {
+    throw new TypeError('Hermes command bridge: the managed root must be an absolute path')
+  }
+  deleteEnvNames(env, ['HERMES_HOME'], platform)
+  env.HERMES_HOME = home
+  return env
+}
+
 /**
  * The exact headless invocation from the probe: the profile flag is a global
  * option (it sets HERMES_HOME before imports), so it precedes `chat`.
+ *
+ * `prefix` is the resolver's `argsPrefix`; this module owns the profile flag,
+ * so any `-p <name>` in the prefix is removed and re-emitted once from the
+ * resolved profile. That keeps a managed launch and a factory route profile
+ * from producing `-p team -p team`.
  */
-function buildHermesHeadlessArgs({ name, rawInput = '', resumeId, profile } = {}) {
-  const args = []
-  if (typeof profile === 'string' && profile.trim() !== '' && profile.trim() !== 'default') {
-    args.push('-p', profile.trim())
+function buildHermesHeadlessArgs({ name, rawInput = '', resumeId, profile, prefix = [] } = {}) {
+  const extras = []
+  for (let index = 0; index < prefix.length; index += 1) {
+    const arg = prefix[index]
+    if (arg === '-p') {
+      if (prefix[index + 1] === undefined) {
+        throw new TypeError('Hermes command bridge: the launch prefix has no profile value')
+      }
+      index += 1
+      continue
+    }
+    extras.push(arg)
+  }
+
+  const args = [...extras]
+  const selected = profileValue(profile)
+  if (selected && selected !== 'default') {
+    args.push('-p', selected)
   }
   args.push('chat')
   if (typeof resumeId === 'string' && resumeId !== '') args.push('--resume', resumeId)
@@ -1455,6 +1539,8 @@ export function createHermesBridge(options = {}) {
   const ptyTimeoutMs = options.ptyTimeoutMs ?? timeoutMs
   const env = options.env ?? process.env
   const profileOption = firstString(options.profile)
+  const homeOption = firstString(options.home)
+  const resolveLaunch = options.resolveLaunch
   const cwdOption = options.cwd
   const terminalType = firstString(options.terminalType)
   const bin = firstString(options.bin) || defaultHermesBinary(env)
@@ -1536,7 +1622,10 @@ export function createHermesBridge(options = {}) {
     return baseState
   }
 
-  function resolveProfile(input, existing) {
+  function resolveProfile(input, existing, launch) {
+    if (launch?.mode === 'managed') {
+      return launchProfile(launch, undefined) || 'default'
+    }
     return firstString(input?.profile, existing?.profile, profileOption) || 'default'
   }
 
@@ -1581,9 +1670,9 @@ export function createHermesBridge(options = {}) {
     }
   }
 
-  async function runProcess(args, { cwd, signal, deadline }) {
+  async function runProcess(args, { cwd, signal, deadline, environment }) {
     try {
-      return await headless.run({ args, cwd, env, signal, timeoutMs: deadline })
+      return await headless.run({ args, cwd, env: environment ?? env, signal, timeoutMs: deadline })
     } catch (error) {
       if (signal?.aborted === true) {
         return { code: null, stdout: '', stderr: '', aborted: true }
@@ -1622,9 +1711,19 @@ export function createHermesBridge(options = {}) {
     return parsed
   }
 
-  async function createSessionWithHeadless({ profile, cwd, signal }) {
-    const args = buildHermesHeadlessArgs({ name: 'version', rawInput: '', profile })
-    const proc = await runProcess(args, { cwd, signal, deadline: timeoutMs })
+  async function createSessionWithHeadless({ profile, cwd, signal, launch }) {
+    const args = buildHermesHeadlessArgs({
+      name: 'version',
+      rawInput: '',
+      profile,
+      prefix: launch?.argsPrefix ?? [],
+    })
+    const proc = await runProcess(args, {
+      cwd,
+      signal,
+      deadline: timeoutMs,
+      environment: envForLaunch(launch, env, homeOption),
+    })
     const combined = guardCheck(proc, profile)
     const parsed = parseHermesStreamJson(proc?.stdout)
     if (proc?.timedOut === true && parsed.result === undefined) {
@@ -1642,10 +1741,10 @@ export function createHermesBridge(options = {}) {
     return sessionId
   }
 
-  async function ensureSessionInternal(input) {
+  async function ensureSessionInternal(input, launch) {
     const dshSessionId = resolveDshSessionId(input)
     const existing = sessions.get(dshSessionId, provider)
-    const profile = resolveProfile(input, existing)
+    const profile = resolveProfile(input, existing, launch)
     const cwd = resolveCwd(input, existing)
     await assertProviderConfigured(profile, cwd)
 
@@ -1688,6 +1787,7 @@ export function createHermesBridge(options = {}) {
       profile,
       cwd,
       signal: input.signal,
+      launch,
     })
     const ref = {
       dshSessionId,
@@ -1736,14 +1836,20 @@ export function createHermesBridge(options = {}) {
     if (entry.driver === 'pty') assertPtyRunner(entry)
   }
 
-  async function runHeadlessCommand({ entry, rawInput, agent, signal, ref }) {
+  async function runHeadlessCommand({ entry, rawInput, agent, signal, ref, launch }) {
     const args = buildHermesHeadlessArgs({
       name: entry.name,
       rawInput,
       resumeId: ref.cliSessionId,
       profile: ref.profile,
+      prefix: launch?.argsPrefix ?? [],
     })
-    const proc = await runProcess(args, { cwd: ref.cwd, signal, deadline: timeoutMs })
+    const proc = await runProcess(args, {
+      cwd: ref.cwd,
+      signal,
+      deadline: timeoutMs,
+      environment: envForLaunch(launch, env, homeOption),
+    })
     const combined = guardCheck(proc, ref.profile)
     const parsed = parseHermesStreamJson(proc?.stdout)
 
@@ -1866,6 +1972,14 @@ export function createHermesBridge(options = {}) {
     if (entry.driver === 'pty') assertPtyRunner(entry)
 
     const dshSessionId = resolveDshSessionId(input)
+    // Per-operation, never a factory-captured env: a selection change must be
+    // visible to the next command on this same bridge instance.
+    const launch = await resolveOperationLaunch(resolveLaunch, {
+      provider: input.provider ?? provider,
+      dshSessionId,
+      agent: input.agent,
+      signal: input.signal,
+    })
     return serialize(dshSessionId, async () => {
       const ref = await ensureSessionInternal({
         provider: input.provider ?? provider,
@@ -1877,7 +1991,7 @@ export function createHermesBridge(options = {}) {
         // PTY commands must resume a real id; headless commands can create the
         // session themselves and report it in their own result event.
         create: entry.driver === 'pty',
-      })
+      }, launch)
 
       if (entry.driver === 'pty') {
         return runPtyCommand({
@@ -1894,6 +2008,7 @@ export function createHermesBridge(options = {}) {
         agent: input.agent,
         signal: input.signal,
         ref,
+        launch,
       })
     })
   }
@@ -1929,6 +2044,7 @@ const WRAPPER_OPTION_KEYS = [
   'env',
   'hasProviderConfigured',
   'headless',
+  'home',
   'killTree',
   'loadCatalog',
   'maxOutput',
@@ -1937,6 +2053,7 @@ const WRAPPER_OPTION_KEYS = [
   'pty',
   'ptyRunner',
   'ptyTimeoutMs',
+  'resolveLaunch',
   'runHeadless',
   'spawn',
   'terminalType',
