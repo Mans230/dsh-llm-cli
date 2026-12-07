@@ -7575,6 +7575,58 @@ ${
 `
 }
 
+/** Labels and deadline for the agent-callable sign-out approval. */
+const SIGNOUT_APPROVE = 'Sign out'
+const SIGNOUT_REJECT = 'Cancel'
+const SIGNOUT_CONFIRM_TIMEOUT_MS = 120 * 1000
+const SIGNOUT_TIMED_OUT = Symbol('provider-signout-timeout')
+
+/**
+ * Build the host-approval seam for the agent-callable sign-out tool.
+ *
+ * A model may request sign-out, but only a human may approve removing stored
+ * credentials. Every failure mode refuses: a missing user-question service, no
+ * calling agent, a subagent caller, a failed/timed-out request, or any answer
+ * that does not select the approve label.
+ */
+function createProviderSignoutConfirm(userQuestions, timeoutMs = SIGNOUT_CONFIRM_TIMEOUT_MS) {
+  return async (agent, message, signal) => {
+    if (typeof userQuestions?.ask !== 'function') return false
+    if (agent === null || typeof agent !== 'object') return false
+    if (agent.session?.header?.origin === 'subagent') return false
+    const id = 'provider-signout-confirmation'
+    let timer
+    try {
+      const request = Promise.resolve().then(() => userQuestions.ask({
+        agent,
+        ...(signal === undefined ? {} : { signal }),
+        questions: [{
+          id,
+          question: message,
+          detail: 'The model wants to remove stored credentials for one provider link. Other linked accounts stay signed in.',
+          header: 'Sign-out approval',
+          options: [{ label: SIGNOUT_APPROVE }, { label: SIGNOUT_REJECT }],
+          intent: { kind: 'approval', approve: SIGNOUT_APPROVE, reject: SIGNOUT_REJECT },
+        }],
+      }))
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(SIGNOUT_TIMED_OUT), timeoutMs)
+        timer.unref?.()
+      })
+      const answer = await Promise.race([request, timeout])
+      if (answer === SIGNOUT_TIMED_OUT) return false
+      const item = Array.isArray(answer?.answers)
+        ? answer.answers.find((entry) => entry?.id === id)
+        : undefined
+      return Array.isArray(item?.selected) && item.selected.includes(SIGNOUT_APPROVE)
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
 /** JSON Schema for the sign-in tools' shared `provider` argument. */
 const SIGNIN_PARAMS = {
   type: 'object',
@@ -7593,10 +7645,11 @@ const SIGNIN_PARAMS = {
 }
 
 /** The registry-ready tool definitions this plugin contributes. */
-function buildTools(manager) {
+function buildTools(manager, confirm) {
   const render = (_args, value) => [{ type: 'text', text: String(value) }]
   const linkOf = (args) => (typeof args?.link === 'string' && args.link.length > 0 ? args.link : undefined)
   const linkLabel = (provider, link) => (link ? `${provider} (${link})` : provider)
+  const approveSignout = typeof confirm === 'function' ? confirm : async () => false
   return [
     {
       name: 'provider_signin',
@@ -7645,11 +7698,25 @@ function buildTools(manager) {
         'Remove the credential a CLI stored for one provider link (or the CLI default). Only that link is removed; other linked accounts stay signed in.',
       parameters: SIGNIN_PARAMS,
       output: { schema: { type: 'string' }, render },
-      async execute(args) {
+      async execute(args, exec) {
         const provider = String(args?.provider ?? '').toLowerCase()
         const link = linkOf(args)
+        const label = linkLabel(provider, link)
+        let approved = false
+        try {
+          approved = await approveSignout(
+            exec?.agent,
+            `Remove the stored credential for "${label}"?`,
+            exec?.signal,
+          )
+        } catch {
+          approved = false
+        }
+        if (!approved) {
+          return `Sign-out cancelled. The credential for "${label}" was not removed. Ask the user to approve the sign-out, then call provider_signout again.`
+        }
         const result = await manager.signOut(provider, link)
-        return result.output || `Signed out "${linkLabel(provider, link)}".`
+        return result.output || `Signed out "${label}".`
       },
     },
   ]
@@ -7941,7 +8008,16 @@ export function apply(ctx, config) {
   // `tools` is optional: the route still works where the harness exposes no
   // tool surface, only the sign-in tools are unavailable there.
   ctx.inject(['tools'], (child) => {
-    const tools = buildTools(manager)
+    // Sign-out mutates stored credentials, so the agent tool asks the host's
+    // user-question seam before it removes anything. The service is resolved
+    // lazily: if it is absent, the tool still registers but refuses every call.
+    const confirm = (agent, message, signal) => {
+      const userQuestions = typeof ctx.get === 'function'
+        ? ctx.get('userQuestions')
+        : ctx.userQuestions
+      return createProviderSignoutConfirm(userQuestions)(agent, message, signal)
+    }
+    const tools = buildTools(manager, confirm)
     for (const tool of tools) child.tools.register(tool)
     ctx.logger?.info?.(`llm-cli: registered sign-in tools ${tools.map((tool) => tool.name).join(', ')}`)
   })
@@ -8471,6 +8547,7 @@ export {
   codexBinCandidates,
   compareVersions,
   computePlans,
+  createProviderSignoutConfirm,
   createTurnStdoutWindow,
   currentVersion,
   describeRoutes,
