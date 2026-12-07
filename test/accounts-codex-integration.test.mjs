@@ -225,8 +225,8 @@ function fakeRunner(table, calls = []) {
   }
 }
 
-function makeAdapter(ctx, { runCapture, env, home = PROFILE_HOME, timeoutMs = 1500, accountRead, readFile, config } = {}) {
-  return createCodexAccounts({
+function makeAdapter(ctx, { runCapture, env, home = PROFILE_HOME, timeoutMs = 1500, accountRead, readFile, config, clientInfo = CLIENT_INFO } = {}) {
+  const options = {
     runCapture,
     accountRead,
     readFile,
@@ -235,9 +235,11 @@ function makeAdapter(ctx, { runCapture, env, home = PROFILE_HOME, timeoutMs = 15
     platform: 'win32',
     home,
     timeoutMs,
-    clientInfo: CLIENT_INFO,
     appServerArgs: [ctx.script],
-  })
+  }
+  // `clientInfo: null` exercises the adapter's protocol-valid default.
+  if (clientInfo !== null) options.clientInfo = clientInfo
+  return createCodexAccounts(options)
 }
 
 function codexAccount(overrides = {}) {
@@ -354,6 +356,27 @@ await withFixture('normal', async (ctx) => {
   assert(!json(result).includes('Logged in using ChatGPT'), 'raw CLI output never crosses')
   assert(!json(result).includes('user-SECRET'), 'userId never crosses')
   assert(!json(result).includes('wrk-SECRET'), 'workspace routing id never crosses')
+})
+
+// Codex 0.172.0 requires ClientInfo.version (no serde default), so the
+// adapter's own default initialize frame must carry a non-empty version even
+// when the host does not supply `clientInfo`.
+await withFixture('normal', async (ctx) => {
+  const env = fixtureEnv(ctx, { CODEX_HOME: AMBIENT_HOME })
+  const adapter = makeAdapter(ctx, {
+    runCapture: fakeRunner({ [AMBIENT_HOME]: SIGNED_IN }),
+    env,
+    clientInfo: null,
+  })
+  const result = await adapter.listAccounts({ route: { bin: process.execPath }, accounts: [] })
+  assertEqual(result.accounts[0].status, 'signed-in', 'the default-client read succeeds')
+  const frame = framesFor(ctx, AMBIENT_HOME)[0]
+  assertEqual(frame.method, 'initialize', 'the first frame is initialize')
+  assertEqual(frame.params.clientInfo.name, 'dsh-llm-cli', 'the default client name is stable')
+  assert(
+    typeof frame.params.clientInfo.version === 'string' && frame.params.clientInfo.version.length > 0,
+    'the default initialize frame includes a non-empty ClientInfo.version',
+  )
 })
 
 // ---------------------------------------------------------------------------

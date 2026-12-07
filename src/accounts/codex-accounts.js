@@ -33,7 +33,10 @@ export const CODEX_STATUS_ARGS = Object.freeze(['login', 'status'])
 export const CODEX_APP_SERVER_ARGS = Object.freeze(['app-server', '--listen', 'stdio://'])
 export const CODEX_ACCOUNT_METHODS = Object.freeze(['initialize', 'account/read'])
 
-const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-llm-cli' })
+// Codex 0.172.0's ClientInfo.version is required (no serde default), so this
+// fallback must always carry a non-empty value. It is only a protocol-valid
+// placeholder: WP31 must pass the actual host/plugin version via `clientInfo`.
+const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-llm-cli', version: '0.0.0' })
 
 const DEFAULT_LABEL = 'Host default'
 const MAX_STATUS_OUTPUT = 64 * 1024
@@ -256,7 +259,9 @@ function selectedIdFrom({ route, accounts, selection }) {
  *   platform?: string,
  *   home?: string, profile root (`~`) or the default Codex home (`~/.codex`)
  *   config?: object, trusted host config (`providers.codex.home`, ...)
- *   clientInfo?: {name: string, version?: string}, app-server initialize client
+ *   clientInfo?: {name: string, version: string}, app-server initialize client.
+ *     Codex requires a non-empty version; the default `0.0.0` is a placeholder
+ *     and WP31 must pass the actual host/plugin version.
  *   appServerArgs?: string[], default `app-server --listen stdio://`
  *   timeoutMs?: number,
  *   now?: () => number, epoch-millisecond clock for `checkedAt`
