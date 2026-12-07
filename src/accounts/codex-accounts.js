@@ -93,15 +93,15 @@ function validateBinding(binding, api) {
   return null
 }
 
-function resolveDefaultHome(home, api) {
+function resolveDefaultHome(home, api, platform) {
   if (typeof home !== 'string' || home.trim() === '') return undefined
   const value = home.trim()
   // Accept either a profile root (`~`) or the Codex home itself (`~/.codex`).
-  return api.basename(value) === '.codex' ? value : api.join(value, '.codex')
-}
-
-function safeTimestamp() {
-  return new Date().toISOString()
+  const basename = api.basename(value)
+  const isCodexHome = platform === 'win32'
+    ? basename.toLowerCase() === '.codex'
+    : basename === '.codex'
+  return isCodexHome ? value : api.join(value, '.codex')
 }
 
 /** Strip ANSI before matching so a coloured status line still parses. */
@@ -219,6 +219,7 @@ function selectedIdFrom({ route, accounts, selection }) {
  *   platform?: string,
  *   home?: string, profile root (`~`) or the default Codex home (`~/.codex`)
  *   timeoutMs?: number,
+ *   now?: () => number, epoch-millisecond clock for `checkedAt`
  * }} options
  *
  * `readFile` is accepted for factory symmetry only. The adapter never reads a
@@ -233,6 +234,7 @@ export function createCodexAccounts({
   platform = process.platform,
   home = homedir(),
   timeoutMs = STATUS_TIMEOUT_MS,
+  now = Date.now,
 } = {}) {
   if (typeof runCapture !== 'function') throw new TypeError('createCodexAccounts requires runCapture')
   void readFile // Accepted for symmetry; auth-store reads are deliberately forbidden.
@@ -240,7 +242,13 @@ export function createCodexAccounts({
   const api = pathApiFor(platform)
   const baseEnv = isPlainObject(env) ? env : {}
   const limit = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : STATUS_TIMEOUT_MS
-  const defaultHome = resolveDefaultHome(home, api)
+  const defaultHome = resolveDefaultHome(home, api, platform)
+  /**
+   * A projected row deliberately drops `binding`; keep the locator only in
+   * memory so a row returned by `listAccounts` can be re-probed by
+   * `statusAccount` without exposing a home path.
+   */
+  const accountByView = new WeakMap()
 
   /** Run one injected operation with a child signal and a hard wall clock. */
   async function withDeadline(start, callerSignal) {
@@ -250,9 +258,16 @@ export function createCodexAccounts({
     const controller = new AbortController()
     let timedOut = false
     let callerAborted = false
+    let interruptReject
+    const interrupt = new Promise((_, reject) => {
+      interruptReject = reject
+    })
     const onAbort = () => {
       callerAborted = true
       controller.abort()
+      // A runner that ignores its child signal must not keep the call pending
+      // until the deadline: cancellation rejects immediately.
+      interruptReject(new AccountError(ERROR_CODES.CANCELLED, 'Codex status check was cancelled'))
     }
     callerSignal?.addEventListener('abort', onAbort, { once: true })
 
@@ -267,12 +282,13 @@ export function createCodexAccounts({
 
     const work = Promise.resolve().then(() => start(controller.signal))
     try {
-      return await Promise.race([work, deadline])
+      return await Promise.race([work, deadline, interrupt])
     } catch (error) {
-      if (error instanceof AccountError) throw error
+      // Cancellation wins even when a timeout and an abort land together.
       if (callerAborted || callerSignal?.aborted) {
         throw new AccountError(ERROR_CODES.CANCELLED, 'Codex status check was cancelled')
       }
+      if (error instanceof AccountError) throw error
       if (timedOut) throw new AccountError(ERROR_CODES.TIMEOUT, 'Codex status check timed out')
       throw new AccountError(ERROR_CODES.SPAWN_FAILED, 'Codex status check could not start')
     } finally {
@@ -406,6 +422,7 @@ export function createCodexAccounts({
           warnings.push(redactAccountText(`${ERROR_CODES.INVALID_INPUT}: account row could not be projected`))
           return undefined
         }
+        accountByView.set(view, account)
         return view
       }),
     )
@@ -420,8 +437,24 @@ export function createCodexAccounts({
       warnings,
       errors,
       ...(source.degraded ? { degraded: true } : {}),
-      checkedAt: safeTimestamp(),
+      checkedAt: now(),
     }
+  }
+
+  /** Accept both the documented options object and a bare account row. */
+  function statusOptions(input) {
+    if (!isPlainObject(input)) return {}
+    if (
+      Object.hasOwn(input, 'route') ||
+      Object.hasOwn(input, 'account') ||
+      Object.hasOwn(input, 'accountId')
+    ) {
+      return input
+    }
+    if (Object.hasOwn(input, 'id') || Object.hasOwn(input, 'provider') || Object.hasOwn(input, 'binding')) {
+      return { account: input }
+    }
+    return input
   }
 
   /**
@@ -430,8 +463,13 @@ export function createCodexAccounts({
    *
    * @param {{route?: object, account?: object, signal?: AbortSignal, selected?: boolean}} [options]
    */
-  async function statusAccount({ route, account, signal, selected } = {}) {
-    const checkedAt = safeTimestamp()
+  async function statusAccount(input = {}, extra = {}) {
+    const args = statusOptions(input)
+    const route = args.route
+    const account = args.account
+    const signal = args.signal
+    const selected = Object.hasOwn(args, 'selected') ? args.selected : extra?.selected
+    const checkedAt = now()
     if (!isPlainObject(account) || account.provider !== CODEX_PROVIDER) {
       return {
         status: 'unknown',
@@ -440,19 +478,25 @@ export function createCodexAccounts({
         checkedAt,
       }
     }
+    // A row returned by `listAccounts` is an `AccountView` without a binding;
+    // its in-memory locator lets this call re-probe the same home.
+    const resolved = accountByView.get(account) ?? account
     let probe
     try {
-      probe = await probeAccount(account, route, signal)
+      probe = await probeAccount(resolved, route, signal)
     } catch (error) {
       if (error instanceof AccountError && error.code === ERROR_CODES.CANCELLED) throw error
       probe = {
         status: 'unreadable',
         code: error instanceof AccountError ? error.code : ERROR_CODES.SPAWN_FAILED,
         detail: 'Codex status check failed',
-        authType: account.authType,
+        authType: resolved.authType,
       }
     }
-    const view = viewFor(account, probe, selected === true)
+    // Preserve the listed row's selection when the caller does not override it.
+    const isSelected = selected === undefined ? account.selected === true : selected === true
+    const view = viewFor(resolved, probe, isSelected)
+    if (view) accountByView.set(view, resolved)
     return {
       status: probe.status,
       ...(probe.code ? { code: probe.code } : {}),

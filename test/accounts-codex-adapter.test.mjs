@@ -60,6 +60,10 @@ function jsonIncludes(value, needle) {
   return JSON.stringify(value).includes(needle)
 }
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 function assertNoSecrets(value, message) {
   for (const needle of ['sk-', 'SECRET', 'accessToken', 'refreshToken', 'userId', 'auth.json', WORK_HOME, AMBIENT_CODEX_HOME]) {
     assert(!jsonIncludes(value, needle), `${message}: ${needle} must not cross the boundary`)
@@ -383,6 +387,119 @@ function assertNoSecrets(value, message) {
   assertMatch(result.warnings[0], /REGISTRY_DEGRADED/, 'the warning names the code')
   assertNoSecrets(result, 'a degraded registry result')
   assert(!jsonIncludes(result, 'registry exploded'), 'the raw registry error is not echoed')
+}
+
+// H2: a row returned by listAccounts can be passed straight to statusAccount,
+// and its selection flag survives.
+{
+  const signedIn = { code: 0, stdout: 'Logged in using ChatGPT', stderr: '' }
+  const { run } = fakeRunner({ default: signedIn, [WORK_HOME]: signedIn })
+  const adapter = createCodexAccounts({
+    runCapture: run,
+    env: {},
+    platform: 'win32',
+    home: PROFILE_HOME,
+    timeoutMs: 500,
+    now: () => 1733490000000,
+  })
+  const listed = await adapter.listAccounts({
+    route: { bin: 'codex' },
+    accounts: [codexAccount()],
+    selection: 'codex:work',
+  })
+  const work = listed.accounts.find((row) => row.id === 'codex:work')
+  const host = listed.accounts.find((row) => row.id === 'codex:default')
+  assertEqual(work.selected, true, 'the selected row is marked by the list')
+
+  const workStatus = await adapter.statusAccount({ route: { bin: 'codex' }, account: work })
+  assertEqual(workStatus.status, 'signed-in', 'statusAccount accepts a row returned by listAccounts')
+  assertEqual(workStatus.code, undefined, 'a listed row is not INVALID_INPUT')
+  assertEqual(workStatus.account.selected, true, 'the listed row keeps its selection')
+
+  const direct = await adapter.statusAccount(work)
+  assertEqual(direct.status, 'signed-in', 'statusAccount accepts the bare listed row too')
+  assertEqual(direct.account.selected, true, 'a bare listed row keeps its selection')
+
+  const hostStatus = await adapter.statusAccount({ route: { bin: 'codex' }, account: host })
+  assertEqual(hostStatus.status, 'signed-in', 'the listed default row is re-probed too')
+  assertEqual(hostStatus.account.selected, false, 'the unselected listed row stays unselected')
+
+  assertEqual(typeof workStatus.checkedAt, 'number', 'checkedAt is an epoch-millisecond number')
+  assertEqual(listed.checkedAt, 1733490000000, 'checkedAt comes from the injected clock')
+
+  const overridden = await adapter.statusAccount({
+    route: { bin: 'codex' },
+    account: host,
+    selected: true,
+  })
+  assertEqual(overridden.account.selected, true, 'an explicit selected argument overrides the row')
+}
+
+// M3: a runner that ignores the child signal must still be cancelled promptly,
+// and cancellation wins over the timeout.
+{
+  const ignoreAbort = async () => await new Promise(() => {})
+  const adapter = createCodexAccounts({
+    runCapture: ignoreAbort,
+    env: {},
+    platform: 'win32',
+    home: PROFILE_HOME,
+    timeoutMs: 1000,
+  })
+  const controller = new AbortController()
+  const pending = adapter.statusAccount({
+    route: { bin: 'codex' },
+    account: codexAccount(),
+    signal: controller.signal,
+  })
+  await delay(5)
+  const abortedAt = Date.now()
+  controller.abort()
+  let failure
+  try {
+    await pending
+  } catch (error) {
+    failure = error
+  }
+  assertEqual(failure?.code, 'CANCELLED', 'an abort-ignoring runner reports CANCELLED, not TIMEOUT')
+  assert(Date.now() - abortedAt < 400, 'statusAccount does not wait for the 1000 ms timeout')
+
+  const listController = new AbortController()
+  const listPending = adapter.listAccounts({
+    route: { bin: 'codex' },
+    accounts: [],
+    signal: listController.signal,
+  })
+  await delay(5)
+  const listAbortedAt = Date.now()
+  listController.abort()
+  let listFailure
+  try {
+    await listPending
+  } catch (error) {
+    listFailure = error
+  }
+  assertEqual(listFailure?.code, 'CANCELLED', 'an abort-ignoring list rejects with CANCELLED')
+  assert(Date.now() - listAbortedAt < 400, 'listAccounts does not wait for the 1000 ms timeout')
+}
+
+// L6: a caller-supplied `.CODEX` home is recognised case-insensitively on win32.
+{
+  const { run } = fakeRunner({ default: { code: 0, stdout: 'Logged in using ChatGPT' } })
+  const homes = []
+  const adapter = createCodexAccounts({
+    runCapture: run,
+    accountRead: async (home) => {
+      homes.push(home)
+      return { email: 'owner@example.com' }
+    },
+    env: {},
+    platform: 'win32',
+    home: 'C:\\Users\\me\\.CODEX',
+  })
+  await adapter.listAccounts({ route: { bin: 'codex' }, accounts: [] })
+  assert(homes.includes('C:\\Users\\me\\.CODEX'), 'a .CODEX profile root is used as the home')
+  assert(!homes.includes('C:\\Users\\me\\.CODEX\\.codex'), 'a .CODEX home is not joined with .codex again')
 }
 
 console.log('accounts codex adapter PASS')

@@ -113,14 +113,24 @@ function parseStatusLine(stdout) {
   return { kind: 'unknown' }
 }
 
+/** Clean and scrub a non-identity metadata value. */
+function redactedText(value) {
+  const text = cleanText(value)
+  if (text === undefined) return undefined
+  const redacted = redactAccountText(text)
+  return redacted === '' ? undefined : redacted
+}
+
 /** Allowlist one credential scope's metadata; secrets are never copied. */
 function metadataOf(value) {
   if (!isPlainObject(value)) return undefined
   const email = cleanText(value.email)
   const principalType = cleanText(value.principal_type ?? value.principalType)
-  const teamId = cleanText(value.team_id ?? value.teamId)
-  const expiresAt = cleanText(value.expires_at ?? value.expiresAt)
-  const authMode = cleanText(value.auth_mode ?? value.authMode)
+  // Non-identity fields are scrubbed too: a corrupt auth.json must not smuggle
+  // a token through `team_id`/`expires_at`/`auth_mode`.
+  const teamId = redactedText(value.team_id ?? value.teamId)
+  const expiresAt = redactedText(value.expires_at ?? value.expiresAt)
+  const authMode = redactedText(value.auth_mode ?? value.authMode)
   if (!email && !principalType && !teamId && !expiresAt && !authMode) return undefined
   return { email, principalType, teamId, expiresAt, authMode }
 }
@@ -307,11 +317,19 @@ export function createGrokAccounts({
     if (signal?.aborted) return { kind: 'cancelled' }
 
     const controller = new AbortController()
+    const CANCELLED = Symbol('cancelled')
     let timedOut = false
     let cancelled = false
+    let interruptResolve
+    const interrupt = new Promise((resolve) => {
+      interruptResolve = resolve
+    })
     const onAbort = () => {
       cancelled = true
       controller.abort()
+      // Resolve immediately: a runner that ignores its signal must not keep the
+      // probe pending until the timeout wins.
+      interruptResolve(CANCELLED)
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -335,9 +353,10 @@ export function createGrokAccounts({
     runPromise.catch(() => {})
 
     try {
-      const result = await Promise.race([runPromise, timeoutPromise])
+      const result = await Promise.race([runPromise, timeoutPromise, interrupt])
+      // Cancellation wins even when a timeout and an abort land together.
+      if (cancelled || signal?.aborted || result === CANCELLED) return { kind: 'cancelled' }
       if (result && result.timeout) return { kind: 'timeout' }
-      if (cancelled || signal?.aborted) return { kind: 'cancelled' }
       return parseStatusLine(result?.stdout)
     } catch (error) {
       if (cancelled || signal?.aborted || error?.name === 'AbortError') return { kind: 'cancelled' }
@@ -467,26 +486,61 @@ export function createGrokAccounts({
 
   function registryRows(value) {
     let rows = []
+    let degraded = false
     if (Array.isArray(value)) rows = value
     else if (Array.isArray(value?.accounts)) rows = value.accounts
     else if (typeof value?.list === 'function') {
       // Tolerate a registry instance; the array form is the documented input.
       try {
-        rows = value.list(PROVIDER)
+        const listed = value.list(PROVIDER)
+        if (Array.isArray(listed)) rows = listed
+        else degraded = true
       } catch {
+        // A registry read failure is surfaced as REGISTRY_DEGRADED by the
+        // caller instead of silently looking like "no profiles".
         rows = []
+        degraded = true
       }
     }
-    return rows.filter((row) => {
+    const filtered = rows.filter((row) => {
       if (!isPlainObject(row)) return false
       if (row.provider !== undefined && row.provider !== PROVIDER) return false
       if (row.binding?.kind === 'grokHome') return true
       return typeof row.grokHome === 'string' && row.grokHome.trim() !== ''
     })
+    return { rows: filtered, degraded }
+  }
+
+  /** The registry/host selection, in the same precedence Codex uses. */
+  function selectedIdFrom({ route, accounts, selection, selectedId }) {
+    if (typeof selection === 'string') return selection
+    if (typeof selectedId === 'string') return selectedId
+    if (isPlainObject(selection) && typeof selection[PROVIDER] === 'string') return selection[PROVIDER]
+    if (isPlainObject(selectedId) && typeof selectedId[PROVIDER] === 'string') return selectedId[PROVIDER]
+    if (accounts && typeof accounts.selection === 'function') {
+      try {
+        return accounts.selection(PROVIDER)
+      } catch {
+        return undefined
+      }
+    }
+    if (isPlainObject(accounts) && isPlainObject(accounts.selection)) {
+      const value = accounts.selection[PROVIDER]
+      if (typeof value === 'string') return value
+    }
+    if (typeof route?.selectedAccountId === 'string') return route.selectedAccountId
+    if (typeof route?.accountId === 'string') return route.accountId
+    return undefined
   }
 
   function listArgs(input, extra) {
-    if (isPlainObject(input) && (Object.hasOwn(input, 'route') || Object.hasOwn(input, 'accounts'))) {
+    if (isPlainObject(input) && (
+      Object.hasOwn(input, 'route') ||
+      Object.hasOwn(input, 'accounts') ||
+      Object.hasOwn(input, 'signal') ||
+      Object.hasOwn(input, 'selection') ||
+      Object.hasOwn(input, 'selectedId')
+    )) {
       return input
     }
     // Tolerate the older positional shape `(route, { accounts, signal })`.
@@ -510,7 +564,7 @@ export function createGrokAccounts({
   function resolveStatusAccount(args) {
     let account = args.account ?? args.accountId ?? args.id
     if (typeof account === 'string') {
-      account = registryRows(args.accounts).find((row) => row.id === account)
+      account = registryRows(args.accounts).rows.find((row) => row.id === account)
     }
     if (!isPlainObject(account)) return undefined
     const id = typeof account.id === 'string' && account.id.startsWith(`${PROVIDER}:`)
@@ -521,7 +575,7 @@ export function createGrokAccounts({
     if (typeof home !== 'string' && !homeByView.has(account)) {
       // A view that crossed JSON has no binding or WeakMap entry; recover its
       // home from the caller's registry rows by id.
-      const registryRow = registryRows(args.accounts).find((row) => row.id === id)
+      const registryRow = registryRows(args.accounts).rows.find((row) => row.id === id)
       if (registryRow) home = profileHome(registryRow)
     }
     const isDefault = id === DEFAULT_ACCOUNT_ID || account.binding?.kind === 'default'
@@ -542,13 +596,23 @@ export function createGrokAccounts({
    * List the host default plus every registry `grokHome`. Rows are always
    * returned even when one probe fails; each row carries its own status.
    *
-   * @param {{route?: object, accounts?: object[]|{accounts: object[]}, signal?: AbortSignal}} [input]
+   * @param {{route?: object, accounts?: object[]|{accounts: object[]}, signal?: AbortSignal, selection?: string|Record<string, string>, selectedId?: string|Record<string, string>}} [input]
    */
   async function listAccounts(input = {}, extra = {}) {
     const args = listArgs(input, extra)
     const checkedAt = now()
     const warnings = []
-    const rows = registryRows(args.accounts)
+    const errors = []
+    const source = registryRows(args.accounts)
+    const rows = source.rows
+    if (source.degraded) {
+      errors.push({ code: ERROR_CODES.REGISTRY_DEGRADED })
+      warnings.push(redactAccountText(`${ERROR_CODES.REGISTRY_DEGRADED}: registry account rows could not be read`))
+    }
+
+    // The registry/host selection marks exactly one row. With no selection the
+    // host default is the active credential, as Grok research §4.2 requires.
+    const selectedId = selectedIdFrom(args) ?? DEFAULT_ACCOUNT_ID
     const descriptors = [
       {
         id: DEFAULT_ACCOUNT_ID,
@@ -558,10 +622,12 @@ export function createGrokAccounts({
         authHome: hostHome,
         apiKey: false,
         account: defaultAccount(),
-        selected: false,
+        selected: selectedId === DEFAULT_ACCOUNT_ID,
       },
     ]
 
+    // One row per physical Grok home; the first registry row wins.
+    const seenHomes = new Set()
     let skipped = false
     for (const account of rows) {
       const home = profileHome(account)
@@ -572,6 +638,10 @@ export function createGrokAccounts({
         skipped = true
         continue
       }
+      const normalized = api.normalize(home)
+      const homeKey = platform === 'win32' ? normalized.toLowerCase() : normalized
+      if (seenHomes.has(homeKey)) continue
+      seenHomes.add(homeKey)
       descriptors.push({
         id,
         label: cleanLabel(account.label) ?? id,
@@ -580,7 +650,7 @@ export function createGrokAccounts({
         authHome: home,
         apiKey: isExplicitApiKey(account),
         account,
-        selected: account.selected === true,
+        selected: selectedId === id,
       })
     }
     if (skipped) warnings.push('grok: skipped an account without a usable Grok home')
@@ -599,6 +669,8 @@ export function createGrokAccounts({
       status: accounts.length > 0 ? 'ok' : 'empty',
       accounts,
       warnings,
+      errors,
+      ...(source.degraded ? { degraded: true } : {}),
       checkedAt,
       code: ERROR_CODES.OK,
     }

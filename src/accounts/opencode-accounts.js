@@ -513,6 +513,15 @@ export function createOpencodeAccounts({
     }
     if (signal?.aborted) return { code: ERROR_CODES.CANCELLED }
     if (activeCache && now() - activeCache.at < ACTIVE_TTL_MS) return { active: activeCache.map }
+    // A malformed configured base URL is a config problem, not a reason to
+    // reject the whole listing: degrade to a warning. Parsing here also keeps
+    // any embedded credential out of a thrown TypeError.
+    let url
+    try {
+      url = serverBaseUrl ? new URL(CREDENTIAL_ROUTE, serverBaseUrl).toString() : CREDENTIAL_ROUTE
+    } catch {
+      return { code: ERROR_CODES.INVALID_INPUT }
+    }
     const controller = new AbortController()
     const TIMEOUT = Symbol('timeout')
     const CANCELLED = Symbol('cancelled')
@@ -533,7 +542,6 @@ export function createOpencodeAccounts({
       controller.abort()
       interruptResolve(TIMEOUT)
     }, waitMs)
-    const url = serverBaseUrl ? new URL(CREDENTIAL_ROUTE, serverBaseUrl).toString() : CREDENTIAL_ROUTE
     const work = Promise.resolve().then(() => {
       if (controller.signal.aborted) {
         const error = new Error('OpenCode credential read was aborted')

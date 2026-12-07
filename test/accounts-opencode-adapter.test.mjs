@@ -414,6 +414,27 @@ function byCredentialId(result, credentialId) {
   noSecrets(result, 'a failed server read')
 }
 
+// M2: a malformed configured base URL degrades to a warning instead of
+// rejecting the whole listing.
+{
+  const { run } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({
+    runCapture: run,
+    fetch: async () => {
+      throw new Error('a malformed URL must never be dialled')
+    },
+    route: ROUTE,
+    env: {},
+    server: { baseUrl: 'not a url', password: 'p' },
+  })
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.status, 'ok', 'a malformed base URL keeps the safe CLI rows')
+  assert(result.accounts.length > 0, 'the CLI rows are returned')
+  assertEqual(result.warnings.length, 1, 'a malformed base URL is reported as a warning')
+  assertMatch(result.warnings[0], /INVALID_INPUT/, 'a malformed base URL is classified')
+  assert(!JSON.stringify(result).includes('not a url'), 'the malformed URL is not echoed')
+}
+
 // Parse changes fail closed: no rows, PARSE_CHANGED, no raw output.
 {
   const cases = [

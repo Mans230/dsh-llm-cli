@@ -6,7 +6,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, assertEqual } from './_assert.mjs'
+import { assert, assertEqual, assertMatch } from './_assert.mjs'
 import { projectAccountView } from '../src/accounts/adapter.js'
 import { createGrokAccounts } from '../src/accounts/grok-accounts.js'
 
@@ -30,6 +30,11 @@ const badHome = join(root, 'bad')
 const expiredHome = join(root, 'expired')
 const explicitKeyHome = join(root, 'explicit-key')
 const authTypeKeyHome = join(root, 'auth-type-key')
+const secondHome = join(root, 'second')
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 function makeHome(path) {
   mkdirSync(path, { recursive: true })
@@ -95,6 +100,7 @@ try {
   writeAuth(expiredHome, authDocument({ email: 'old@example.com', expires_at: PAST }))
   writeAuth(notAuthHome, {})
   writeAuth(parseHome, authDocument({ email: 'parse@example.com' }))
+  writeAuth(secondHome, authDocument({ email: 'second@example.com' }))
   makeHome(keyHome)
   makeHome(missingHome)
   makeHome(explicitKeyHome)
@@ -305,6 +311,174 @@ try {
     assertEqual(byId['grok:missing'].statusDetail, 'Grok credential metadata is missing', 'missing is explained')
     assertEqual(byId['grok:bad'].status, 'unreadable', 'unreadable auth.json is unreadable')
     assertEqual(byId['grok:bad'].statusDetail, 'Grok credential metadata is unreadable', 'unreadable is explained')
+  }
+
+  // H1: selection is derived from the registry or an explicit option, and the
+  // host default is selected when nothing else is.
+  {
+    const runner = makeRunner({ __default__: SIGNED_IN, [workHome]: SIGNED_IN, [secondHome]: SIGNED_IN })
+    const adapter = createGrokAccounts({
+      runCapture: runner,
+      env: { PATH: 'C:\\bin', USERPROFILE: root },
+      platform: process.platform,
+      defaultHome,
+      timeoutMs: 500,
+      now: () => FIXED_NOW,
+    })
+    const one = account('grok:one', workHome, 'One')
+    const two = account('grok:two', secondHome, 'Two')
+
+    const byRegistry = await adapter.listAccounts({
+      route: { id: 'grok' },
+      accounts: {
+        list: () => [one, two],
+        selection: () => 'grok:two',
+      },
+    })
+    assertEqual(
+      byRegistry.accounts.filter((row) => row.selected === true).map((row) => row.id),
+      ['grok:two'],
+      'accounts.selection(grok) marks exactly that profile',
+    )
+    assertEqual(
+      byRegistry.accounts.find((row) => row.id === 'grok:default').selected,
+      false,
+      'a selected profile leaves the host default unselected',
+    )
+
+    const byExplicit = await adapter.listAccounts({
+      route: { id: 'grok' },
+      accounts: [one, two],
+      selection: 'grok:one',
+    })
+    assertEqual(
+      byExplicit.accounts.find((row) => row.id === 'grok:one').selected,
+      true,
+      'an explicit selection marks that profile',
+    )
+    assertEqual(
+      byExplicit.accounts.find((row) => row.id === 'grok:two').selected,
+      false,
+      'an explicit selection leaves the other profile unselected',
+    )
+
+    const bySelectedId = await adapter.listAccounts({
+      route: { id: 'grok' },
+      accounts: [one, two],
+      selectedId: 'grok:two',
+    })
+    assertEqual(
+      bySelectedId.accounts.find((row) => row.id === 'grok:two').selected,
+      true,
+      'selectedId is accepted as the selection option',
+    )
+
+    const noSelection = await adapter.listAccounts({ route: { id: 'grok' }, accounts: [one, two] })
+    assertEqual(
+      noSelection.accounts.find((row) => row.id === 'grok:default').selected,
+      true,
+      'with no selection the host default is the active credential',
+    )
+    assertEqual(
+      noSelection.accounts.filter((row) => row.selected === true).length,
+      1,
+      'exactly one row is selected',
+    )
+  }
+
+  // M1: a throwing registry is visible as degraded, not as "no profiles".
+  {
+    const adapter = createGrokAccounts({
+      runCapture: makeRunner({ __default__: SIGNED_IN }),
+      env: { PATH: 'C:\\bin', USERPROFILE: root },
+      platform: process.platform,
+      defaultHome,
+      timeoutMs: 500,
+      now: () => FIXED_NOW,
+    })
+    const brokenRegistry = {
+      list: () => {
+        throw new Error(`registry exploded at ${workHome}`)
+      },
+      selection: () => {
+        throw new Error('selection exploded')
+      },
+    }
+    const result = await adapter.listAccounts({ route: { id: 'grok' }, accounts: brokenRegistry })
+    assertEqual(result.degraded, true, 'a grok registry failure is marked degraded')
+    assertEqual(result.accounts.length, 1, 'the host default is still returned')
+    assertEqual(result.accounts[0].id, 'grok:default', 'the remaining row is the host default')
+    assertEqual(result.errors[0].code, 'REGISTRY_DEGRADED', 'the result carries REGISTRY_DEGRADED')
+    assertMatch(result.warnings[0], /REGISTRY_DEGRADED/, 'the warning names the code')
+    assert(!JSON.stringify(result).includes('registry exploded'), 'the raw registry error is not echoed')
+    assert(!JSON.stringify(result).includes(workHome), 'the registry path is not echoed')
+  }
+
+  // M4: duplicate homes collapse to the first row and are probed once.
+  {
+    const calls = []
+    const adapter = createGrokAccounts({
+      runCapture: makeRunner({ __default__: SIGNED_IN, [workHome]: SIGNED_IN }, calls),
+      env: { PATH: 'C:\\bin', USERPROFILE: root },
+      platform: process.platform,
+      defaultHome,
+      timeoutMs: 500,
+      now: () => FIXED_NOW,
+    })
+    const upper = process.platform === 'win32' ? workHome.toUpperCase() : workHome
+    const result = await adapter.listAccounts({
+      route: { id: 'grok' },
+      accounts: [
+        account('grok:first', workHome, 'First'),
+        account('grok:second', upper, 'Second'),
+      ],
+    })
+    assertEqual(result.accounts.map((row) => row.id), ['grok:default', 'grok:first'], 'the first duplicate home wins')
+    assertEqual(
+      calls.filter((call) => call.options.env.GROK_HOME !== undefined).length,
+      1,
+      'the duplicate home is probed once',
+    )
+  }
+
+  // M3: an abort-ignoring runner must report CANCELLED immediately, not wait
+  // for the timeout and report TIMEOUT.
+  {
+    const adapter = createGrokAccounts({
+      runCapture: async () => await new Promise(() => {}),
+      env: { PATH: 'C:\\bin', USERPROFILE: root },
+      platform: process.platform,
+      defaultHome,
+      timeoutMs: 1000,
+    })
+    const controller = new AbortController()
+    const pending = adapter.listAccounts({ route: { id: 'grok' }, signal: controller.signal })
+    await delay(5)
+    const abortedAt = Date.now()
+    controller.abort()
+    const result = await pending
+    assert(Date.now() - abortedAt < 400, 'an abort does not wait for the 1000 ms timeout')
+    assertEqual(result.accounts[0].errorCode, 'CANCELLED', 'an abort-ignoring runner is cancelled, not timed out')
+  }
+
+  // L3: a token smuggled through a non-identity metadata field is redacted.
+  {
+    writeAuth(secondHome, authDocument({ email: 'second@example.com', team_id: 'sk-live-team-secret' }))
+    const adapter = createGrokAccounts({
+      runCapture: makeRunner({ __default__: SIGNED_IN, [secondHome]: SIGNED_IN }),
+      env: { PATH: 'C:\\bin', USERPROFILE: root },
+      platform: process.platform,
+      defaultHome,
+      timeoutMs: 500,
+      now: () => FIXED_NOW,
+    })
+    const result = await adapter.listAccounts({
+      route: { id: 'grok' },
+      accounts: [account('grok:two', secondHome, 'Two')],
+    })
+    const row = result.accounts.find((entry) => entry.id === 'grok:two')
+    assert(!JSON.stringify(result).includes('sk-live-team-secret'), 'a token in team_id is redacted')
+    assert(!row.metadata.teamId.includes('sk-live-team-secret'), 'the metadata object is redacted')
   }
 
   // Read-only capabilities: flags are false and every mutation returns
