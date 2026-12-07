@@ -119,6 +119,12 @@ export function buildQuota({ source, checkedAt = Date.now(), plan, limits = [], 
   const safePlan = sanitizeQuotaText(plan)
   const safeNote = sanitizeQuotaText(note)
   const safeError = sanitizeQuotaText(error)
+  // The host UI reads `unavailableReason`; the older surface reads `note` /
+  // `error`. Emit all three for an unavailable quota so every consumer can
+  // explain why instead of showing only "Quota unavailable".
+  const unavailableReason = normalizedLimits.length === 0
+    ? (safeNote ?? safeError ?? 'Quota unavailable')
+    : undefined
   return {
     source: typeof source === 'string' && source.length > 0 ? source : 'unknown',
     checkedAt: Number.isFinite(checkedAt) ? checkedAt : Date.now(),
@@ -126,6 +132,7 @@ export function buildQuota({ source, checkedAt = Date.now(), plan, limits = [], 
     limits: normalizedLimits,
     ...(safeNote ? { note: safeNote } : {}),
     ...(safeError ? { error: safeError } : {}),
+    ...(unavailableReason ? { unavailableReason } : {}),
   }
 }
 
@@ -308,7 +315,12 @@ export function normalizeHermesUsage(payload, provider, { now = Date.now(), sour
   if (!payload || typeof payload !== 'object') {
     return unavailableQuota(source, `Hermes returned no ${provider} usage report`, { checkedAt: now })
   }
-  if (typeof payload.provider === 'string' && payload.provider.length > 0 && !sameProvider(payload.provider, provider)) {
+  // The CLI must name the provider it answered for. A provider-less payload is
+  // not evidence about this link, so it is never attributed to it.
+  if (typeof payload.provider !== 'string' || payload.provider.length === 0) {
+    return unavailableQuota(source, `Hermes returned no provider id for the ${provider} link`, { checkedAt: now })
+  }
+  if (!sameProvider(payload.provider, provider)) {
     return unavailableQuota(source, `Hermes reported ${payload.provider}, not ${provider}`, { checkedAt: now })
   }
   const plan = typeof payload.plan === 'string' && payload.plan.length > 0 ? payload.plan : undefined
@@ -433,10 +445,12 @@ export function normalizeGrokBudget(weekly, { now = Date.now(), source = 'grok-b
     limits: [{
       id: 'weekly',
       label: 'Weekly premium limit',
-      usedPercent: usedPercent ?? 0,
+      usedPercent,
       resetsAt,
       windowMinutes,
-      status: quotaStatus(usedPercent ?? 0),
+      // A configured reset time without a usage number is not 0% used; it is
+      // an unreported gauge.
+      status: quotaStatus(usedPercent, { unknown: usedPercent === undefined }),
     }],
   })
 }
@@ -446,22 +460,26 @@ export function normalizeGrokBudget(weekly, { now = Date.now(), source = 'grok-b
  * integration's key connection. The export step is the only place a secret is
  * read, and it is done by `extractOpencodeKey`, never by this selector.
  */
-export function selectOpencodeKeyConnection(payload) {
+export function selectOpencodeKeyConnection(payload, { source } = {}) {
   const integrations = Array.isArray(payload)
     ? payload
     : Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.integrations) ? payload.integrations : []
-  for (const wanted of ['opencode-go', 'opencode']) {
+  // Console and Go are separate integrations with independent keys. A link may
+  // only use the integration that matches its own `quota` source: OpenCode Go
+  // must never borrow the Console credential (or vice versa).
+  const wanted = source === 'opencode' ? ['opencode'] : ['opencode-go']
+  for (const target of wanted) {
     for (const integration of integrations) {
       if (!integration || typeof integration !== 'object') continue
       const id = typeof integration.id === 'string' ? integration.id : ''
       const name = typeof integration.name === 'string' ? integration.name : ''
-      if (!sameProvider(id, wanted) && !(wanted === 'opencode' && /^opencode$/i.test(name))) continue
+      if (!sameProvider(id, target) && !(target === 'opencode' && /^opencode$/i.test(name))) continue
       for (const connection of (Array.isArray(integration.connections) ? integration.connections : [])) {
         if (!connection || typeof connection !== 'object') continue
         if (connection.type === 'env') continue
         if (String(connection.method ?? '').toLowerCase() !== 'key') continue
         if (typeof connection.id !== 'string' || connection.id.length === 0) continue
-        return { integrationId: id || wanted, connectionId: connection.id }
+        return { integrationId: id || target, connectionId: connection.id }
       }
     }
   }
@@ -498,8 +516,12 @@ function keyFromExportRows(rows, { integrationId } = {}) {
  * `auth list --format json`, then `auth export <connection>` parsed in memory.
  * The returned object contains either `{ key }` or a safe reason.
  */
-export async function extractOpencodeKey({ env = process.env, run } = {}) {
-  const ambient = typeof env?.OPENCODE_API_KEY === 'string' ? env.OPENCODE_API_KEY.trim() : ''
+export async function extractOpencodeKey({ env = process.env, run, source } = {}) {
+  // The ambient environment key is a Go key by convention; never spend it on
+  // the Console link, where it would attribute another account's meters.
+  const ambient = source !== 'opencode' && typeof env?.OPENCODE_API_KEY === 'string'
+    ? env.OPENCODE_API_KEY.trim()
+    : ''
   if (ambient.length > 0) return { key: ambient }
   if (typeof run !== 'function') return { note: 'Quota needs an OpenCode API key' }
 
@@ -510,7 +532,7 @@ export async function extractOpencodeKey({ env = process.env, run } = {}) {
     return { note: 'Quota needs an OpenCode API key' }
   }
   if (!listed || listed.code !== 0) return { note: 'Quota needs an OpenCode API key' }
-  const connection = selectOpencodeKeyConnection(parseJsonText(listed.stdout))
+  const connection = selectOpencodeKeyConnection(parseJsonText(listed.stdout), { source })
   if (!connection) return { note: 'Quota needs an OpenCode API key' }
 
   for (const target of [connection.connectionId, connection.integrationId]) {

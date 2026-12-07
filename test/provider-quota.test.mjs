@@ -384,13 +384,21 @@ namedCase('route facts populate every link quota, cache one OMP probe, and keep 
 
   assertEqual(readCalls(log).filter((entry) => entry.argv?.[0] === 'usage').length, 1, 'one OMP usage probe answers every link')
 
+  // Route facts use an allowlist: no CLI argv or future secret may be exported.
+  for (const link of route.links) {
+    assert(!Object.hasOwn(link, 'loginArgs'), `${link.id} route fact has no loginArgs`)
+    assert(!Object.hasOwn(link, 'statusArgs'), `${link.id} route fact has no statusArgs`)
+  }
+
   const claude = providerLinks('omp').find((link) => link.id === 'claude-plan')
   const again = await adapter.linkQuota('omp', claude)
   assertEqual(readCalls(log).filter((entry) => entry.argv?.[0] === 'usage').length, 1, 'a warm raw report and link cache add no spawn')
   assertEqual(again.limits[0].usedPercent, 50, 'the cached answer is the same quota')
+  const lastGoodCheckedAt = again.checkedAt
+  assert(typeof lastGoodCheckedAt === 'number', 'a good quota records when it was observed')
 
   // Expire the per-link TTL, drop the raw report and make the CLI fail. The
-  // last good windows must survive with an error note.
+  // last good windows must survive with an error note and their original time.
   adapter.linkQuotaCache.get('omp:claude-plan').at = Date.now() - 120000
   adapter.linkQuotaSources.delete('omp')
   state.failUsage = true
@@ -398,6 +406,7 @@ namedCase('route facts populate every link quota, cache one OMP probe, and keep 
   const failed = await adapter.linkQuota('omp', claude)
   assertEqual(failed.limits[0].usedPercent, 50, 'a failed probe keeps the last good windows')
   assertMatch(failed.error, /exit 1/, 'the failure is reported beside the last good answer')
+  assertEqual(failed.checkedAt, lastGoodCheckedAt, 'a fallback never overwrites the last successful checkedAt')
 
   adapter.invalidateCaches()
   assertEqual(adapter.linkQuotaCache.size, 0, 'a cache invalidation drops every link quota')
@@ -407,10 +416,12 @@ namedCase('route facts populate every link quota, cache one OMP probe, and keep 
   const noLastGood = await adapter.linkQuota('omp', claude)
   assertEqual(noLastGood.limits, [], 'a first-probe failure has no windows to invent')
   assertMatch(noLastGood.error, /exit 1/, 'a first-probe failure is an error object, not a null link')
+  assertEqual(noLastGood.unavailableReason, noLastGood.error, 'an unavailable quota emits the reason the UI reads')
 })
 
 namedCase('OpenCode route facts never expose the Go API key or export rows', async () => {
-  const secret = 'sk-live-SECRET-987654321'
+  const goSecret = 'sk-live-GO-SECRET-987654321'
+  const consoleSecret = 'sk-live-CONSOLE-SECRET-123456789'
   const file = stateFile('opencode')
   const log = logFile('opencode')
   writeState(file, {
@@ -418,6 +429,10 @@ namedCase('OpenCode route facts never expose the Go API key or export rows', asy
       id: 'opencode-go',
       name: 'OpenCode Go',
       connections: [{ type: 'credential', id: 'cred_go', label: 'Go', method: 'key' }],
+    }, {
+      id: 'opencode',
+      name: 'OpenCode',
+      connections: [{ type: 'credential', id: 'cred_console', label: 'Console', method: 'key' }],
     }],
     openCodeExport: {
       cred_go: [{
@@ -425,18 +440,25 @@ namedCase('OpenCode route facts never expose the Go API key or export rows', asy
         integrationID: 'opencode-go',
         label: 'Go',
         active: true,
-        value: { type: 'key', key: secret },
+        value: { type: 'key', key: goSecret },
+      }],
+      cred_console: [{
+        id: 'cred_console',
+        integrationID: 'opencode',
+        label: 'Console',
+        active: true,
+        value: { type: 'key', key: consoleSecret },
       }],
     },
   })
-  const urls = []
+  const requests = []
   const adapter = adapterFor('opencode', {
     bin: process.execPath,
     binArgs: [stub, file, log],
     modelInfoArgs: false,
   }, {
-    quotaFetch: async (url) => {
-      urls.push(url)
+    quotaFetch: async (url, options = {}) => {
+      requests.push({ url, auth: options.headers?.authorization })
       return response(200, OPENCODE_USAGE)
     },
   })
@@ -445,14 +467,156 @@ namedCase('OpenCode route facts never expose the Go API key or export rows', asy
   const route = facts.find((entry) => entry.id === 'opencode')
   const byId = Object.fromEntries(route.links.map((link) => [link.id, link]))
   assertEqual(byId['opencode-go'].quota.limits.length, 3, 'the Go link gets live meters')
-  assertEqual(byId['opencode-console'].quota.limits.length, 3, 'the Console link uses the same key path')
+  assertEqual(byId['opencode-console'].quota.limits.length, 3, 'the Console link gets its own live meters')
   assertEqual(byId['codex-plan'].quota.note, 'Quota unavailable for the OpenCode ChatGPT link', 'the Codex link is honest')
   assertEqual(byId['claude-api'].quota.note, 'Quota unavailable for an Anthropic API key', 'the Claude API key is honest')
-  assert(!JSON.stringify(route.links).includes(secret), 'the API key never reaches route facts')
+  assert(!JSON.stringify(route.links).includes(goSecret), 'the Go API key never reaches route facts')
+  assert(!JSON.stringify(route.links).includes(consoleSecret), 'the Console API key never reaches route facts')
   assert(!JSON.stringify(route.links).includes('Bearer '), 'an authorization header never reaches route facts')
-  assert(!JSON.stringify(readCalls(log)).includes(secret), 'the export key never reaches the call log')
-  assertEqual(urls.length, 2, 'the Console and Go links share one extracted key but probe their own quota')
-  assert(urls.every((url) => url === 'https://opencode.ai/inference/go/v1/usage'), 'the documented endpoint is used')
+  assert(!JSON.stringify(readCalls(log)).includes(goSecret), 'the Go export key never reaches the call log')
+  assertEqual(requests.length, 2, 'each OpenCode link probes its own quota')
+  assert(requests.every((entry) => entry.url === 'https://opencode.ai/inference/go/v1/usage'), 'the documented endpoint is used')
+  assert(requests.some((entry) => entry.auth === `Bearer ${goSecret}`), 'the Go link uses the Go key')
+  assert(requests.some((entry) => entry.auth === `Bearer ${consoleSecret}`), 'the Console link uses the Console key')
+  assert(!requests.some((entry) => entry.auth === `Bearer ${goSecret}` && entry.url !== 'https://opencode.ai/inference/go/v1/usage'), 'no key leaks to another endpoint')
+  assertEqual(adapter.linkQuotaSources.get('opencode-key:opencode-go').value.key, goSecret, 'the Go key cache is per link')
+  assertEqual(adapter.linkQuotaSources.get('opencode-key:opencode').value.key, consoleSecret, 'the Console key cache is separate')
+})
+
+namedCase('H1: OpenCode Go never borrows the Console credential or quota', async () => {
+  const consoleSecret = 'sk-console-only-SECRET-111111'
+  const file = stateFile('opencode-console-only')
+  const log = logFile('opencode-console-only')
+  writeState(file, {
+    openCodeList: [{
+      id: 'opencode',
+      name: 'OpenCode',
+      connections: [{ type: 'credential', id: 'cred_console', label: 'Console', method: 'key' }],
+    }],
+    openCodeExport: {
+      cred_console: [{
+        id: 'cred_console',
+        integrationID: 'opencode',
+        label: 'Console',
+        active: true,
+        value: { type: 'key', key: consoleSecret },
+      }],
+    },
+  })
+  const requests = []
+  const adapter = adapterFor('opencode', {
+    bin: process.execPath,
+    binArgs: [stub, file, log],
+    modelInfoArgs: false,
+  }, {
+    quotaFetch: async (_url, options = {}) => {
+      requests.push(options.headers?.authorization)
+      return response(200, OPENCODE_USAGE)
+    },
+  })
+
+  const facts = await adapter.routeFacts()
+  const route = facts.find((entry) => entry.id === 'opencode')
+  const byId = Object.fromEntries(route.links.map((link) => [link.id, link]))
+  assertEqual(byId['opencode-console'].quota.limits.length, 3, 'the Console link reads its own key')
+  assertEqual(byId['opencode-go'].quota.limits, [], 'Go does not show the Console quota')
+  assertMatch(byId['opencode-go'].quota.unavailableReason, /manage it from OpenCode/, 'Go explains where to manage its credential')
+  assertEqual(requests, [`Bearer ${consoleSecret}`], 'only the Console key was sent')
+  assert(!JSON.stringify(route.links).includes(consoleSecret), 'the Console key never reaches route facts')
+  assert(adapter.linkQuotaSources.has('opencode-key:opencode-go'), 'the missing Go key is cached per link')
+  assert(adapter.linkQuotaSources.has('opencode-key:opencode'), 'the Console key is cached separately')
+})
+
+namedCase('M1: unavailable quota emits unavailableReason consistently', () => {
+  const nous = normalizeHermesUsage({
+    provider: 'nous',
+    windows: [],
+    unavailable_reason: 'Nous Portal exposes no usage endpoint.',
+  }, 'nous')
+  assertEqual(nous.unavailableReason, nous.note, 'the UI reason is the human note')
+  const codex = normalizeCodexLimits({ signedOut: true, note: 'ChatGPT sign-in required for Codex quota' })
+  assertEqual(codex.unavailableReason, codex.note, 'a signed-out Codex quota carries the same reason')
+  const unconfigured = normalizeGrokBudget(undefined)
+  assertEqual(unconfigured.unavailableReason, unconfigured.note, 'an unconfigured Grok budget explains itself')
+  const available = normalizeCodexLimits({ primary: { usedPercent: 12 } })
+  assertEqual(available.unavailableReason, undefined, 'an available quota has no unavailable reason')
+})
+
+namedCase('M3: route-facts cache refreshes quota on the 60s quota TTL', async () => {
+  const file = stateFile('omp-ttl')
+  const log = logFile('omp-ttl')
+  writeState(file, { ompUsage: OMP_PAYLOAD })
+  const adapter = adapterFor('omp', { bin: process.execPath, binArgs: [stub, file, log] })
+  await adapter.routeFacts()
+  const usageCalls = () => readCalls(log).filter((entry) => entry.argv?.[0] === 'usage').length
+  const before = usageCalls()
+
+  // The route-facts cache is still warm, but every link quota is older than
+  // its own 60 s TTL.
+  const cached = adapter.routeFactsCache.entries.find((entry) => entry.id === 'omp')
+  for (const link of cached.links) link.quota.checkedAt = Date.now() - 120000
+  for (const value of adapter.linkQuotaCache.values()) value.at = Date.now() - 120000
+  adapter.linkQuotaSources.clear()
+
+  const refreshed = await adapter.routeFacts()
+  assertEqual(usageCalls(), before + 1, 'the warm route-facts cache re-probes expired quota once')
+  const route = refreshed.find((entry) => entry.id === 'omp')
+  assert(route.links.every((link) => Date.now() - link.quota.checkedAt < 60000), 'the refreshed quota is fresh')
+})
+
+namedCase('M4: credential invalidation discards an in-flight quota probe', async () => {
+  let markStarted
+  let release
+  const started = new Promise((resolve) => { markStarted = resolve })
+  const gate = new Promise((resolve) => { release = resolve })
+  const adapter = adapterFor('opencode', { modelInfoArgs: false }, {
+    quotaEnv: { OPENCODE_API_KEY: 'sk-go-delayed' },
+    quotaFetch: async () => {
+      markStarted()
+      await gate
+      return response(200, OPENCODE_USAGE)
+    },
+  })
+  const go = providerLinks('opencode').find((link) => link.id === 'opencode-go')
+  const pending = adapter.linkQuota('opencode', go)
+  await started
+  adapter.invalidateLinkQuotas()
+  release()
+  const value = await pending
+  assertEqual(value.limits.length, 3, 'the caller still receives the probe it started')
+  assertEqual(adapter.linkQuotaCache.size, 0, 'the old account is not written back to the link cache')
+  assertEqual(adapter.linkQuotaSources.size, 0, 'the old account key is not written back to the source cache')
+})
+
+namedCase('M9: Grok derived budget waits for cliUsage lastPlans', async () => {
+  const adapter = adapterFor('grok', {
+    links: [{
+      id: 'grok-plan',
+      label: 'Grok plan',
+      provider: 'xai-oauth',
+      kind: 'oauth',
+      quota: 'grok',
+      default: true,
+    }],
+  })
+  adapter.cliUsage = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    adapter.lastPlans = {
+      grokWeekly: { enabled: true, usedPercent: 37, resetsAt: 1765600000000, windowMinutes: 10080 },
+    }
+    return { plans: adapter.lastPlans }
+  }
+  const usage = adapter.cliUsage(0)
+  const facts = await adapter.routeFacts({ plansReady: usage })
+  const route = facts.find((entry) => entry.id === 'grok')
+  assertEqual(route.links[0].quota.limits[0].usedPercent, 37, 'the derived budget is ready before the quota is cached')
+})
+
+namedCase('M10: Hermes requires a matching provider id', () => {
+  const providerless = normalizeHermesUsage({ windows: [{ label: '5h', used_percent: 10 }] }, 'anthropic')
+  assertEqual(providerless.limits, [], 'a provider-less payload is not attributed to the link')
+  assertMatch(providerless.note, /no provider id/, 'the missing provider id is explained')
+  assertMatch(providerless.unavailableReason, /no provider id/, 'the UI reason matches the note')
 })
 
 let failed = 0
