@@ -1,13 +1,14 @@
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import { UsageExplorer } from './dashboard'
+import { useAccounts } from './accounts-ui'
 import { DASHBOARD_REFRESH_MS } from '../refresh.js'
 
 // Parse the server payload once for the module, not on every render. A large
 // retained timeline used to be decoded again on each range/refresh state change.
 const initial = JSON.parse(document.getElementById('du-payload')!.textContent!)
 
-function Standalone() {
+export function Standalone() {
   const [data, setData] = React.useState(initial)
   const [days, setDays] = React.useState(initial.windowDays ?? 7)
   const [auto, setAuto] = React.useState(new URLSearchParams(location.search).get('refresh') !== 'off')
@@ -18,6 +19,10 @@ function Standalone() {
   const [auth, setAuth] = React.useState({})
   const force = React.useRef(false)
   const first = React.useRef(true)
+  // The standalone page owns the same owner-only account read as the hosted
+  // dashboard. The hook is client-only (its effect starts the request), so the
+  // server-rendered summary and the boot payload stay free of account probes.
+  const accounts = useAccounts()
   React.useEffect(() => {
     let live = true
     fetch('/llm-cli/setup.json', { headers: { accept: 'application/json' } })
@@ -67,7 +72,7 @@ function Standalone() {
     setDays(value)
     const url = new URL(location.href); url.searchParams.delete('hours'); url.searchParams.set('days', String(value || 'all')); history.replaceState(null, '', url)
   }
-  return <>{error && <p role="alert">{error}</p>}<UsageExplorer data={data} days={days} onDaysChange={changeDays} auto={auto} onAutoChange={setAuto} refreshing={refreshing} onRefresh={() => { force.current = true; setTick(value => value + 1) }} providerActions={auth} onProviderAction={providerAction} canManage={!!setup?.actionToken} linksManagedOnHost/></>
+  return <>{error && <p role="alert">{error}</p>}<UsageExplorer data={data} days={days} onDaysChange={changeDays} auto={auto} onAutoChange={setAuto} refreshing={refreshing} onRefresh={() => { force.current = true; setTick(value => value + 1) }} providerActions={auth} onProviderAction={providerAction} canManage={!!setup?.actionToken} accounts={accounts} linksManagedOnHost/></>
 }
 const mount = document.getElementById('du-root')
 if (mount) {
