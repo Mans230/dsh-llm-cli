@@ -3,15 +3,17 @@
  *
  * Hermes stores provider credentials in a per-profile credential pool and the
  * only secret-free, per-entry view is the human `hermes auth list` text. This
- * adapter runs that one command (with an optional `-p <profile>` prefix),
- * parses the documented block grammar defensively, and never reads `auth.json`,
- * `.env`, a token file or any other credential store.
+ * adapter runs that one command against the same physical root/profile that
+ * `accountPaths` resolves for a launch (exactly one `-p <profile>`), parses the
+ * documented block grammar defensively, decodes stdout as strict UTF-8, and
+ * never reads `auth.json`, `.env`, a token file or any other credential store.
  *
  * The transient `\u2190` marker in `auth list` is a "next up" peek, not a persisted
- * active account; rows expose it as `nextUp` and never as "Active". Mutations
- * (add/use/remove/re-auth/delete-data) are deliberately unsupported in this
- * slice and return `NOT_SUPPORTED`; no add/remove/priority/logout command is
- * ever spawned.
+ * active account; rows expose it as `nextUp` and never as "Active". A parse
+ * change keeps the last good snapshot (with its original `checkedAt`) instead
+ * of showing an empty pool. Mutations (add/use/remove/re-auth/delete-data) are
+ * deliberately unsupported in this slice and return `NOT_SUPPORTED`; no
+ * add/remove/priority/logout command, argv key or stdin key is ever spawned.
  *
  * The injected `runCapture` uses the host's existing signature:
  * `(route, args, { env, signal, timeoutMs })` resolving to
@@ -19,6 +21,7 @@
  * child process on timeout or caller cancellation.
  */
 import { HERMES_PROFILE_ENV, projectAccountView, redactAccountText } from './adapter.js'
+import { accountPaths } from './paths.js'
 import { ACCOUNT_STATUS, ERROR_CODES, PROVIDERS, TIMEOUT_MS } from './types.js'
 
 export const HERMES_PROVIDER = 'hermes'
@@ -48,9 +51,41 @@ const FORM = Object.freeze({
 })
 
 const STATUS_VALUES = new Set(ACCOUNT_STATUS)
+const PROFILE_SELECTOR_ENV = 'HERMES_PROFILE'
+const ROOT_CACHE_KEY = '\u0000root'
+const UTF8 = new TextDecoder('utf-8', { fatal: true })
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Decode stdout bytes strictly; malformed UTF-8 is a parse change. */
+function decodeUtf8(bytes) {
+  try {
+    return UTF8.decode(bytes)
+  } catch {
+    throw parseChanged()
+  }
+}
+
+/** Remove every matching env name; Windows env names are case-insensitive. */
+function deleteEnvNames(env, names, platform) {
+  const wanted = platform === 'win32'
+    ? new Set(names.map((name) => String(name).toUpperCase()))
+    : new Set(names)
+  for (const key of Object.keys(env)) {
+    const candidate = platform === 'win32' ? key.toUpperCase() : key
+    if (wanted.has(candidate)) delete env[key]
+  }
+}
+
+/** Stable in-memory key for a profile scope; null/undefined are the root. */
+function profileCacheKey(profile) {
+  return profile === undefined || profile === null ? ROOT_CACHE_KEY : profile
+}
+
+function statusCacheKey(profile, providerId, entryId) {
+  return `${profileCacheKey(profile)}\u0000${providerId}\u0000${entryId}`
 }
 
 /** Strip terminal colour/OSC noise so a coloured list still parses. */
@@ -130,24 +165,26 @@ function profileFrom(route, fallback) {
 }
 
 /**
- * A clean probe environment: the injected base env is copied, every ambient
- * Hermes install/profile selector is removed, and Python's stdio encoding is
- * forced to UTF-8 because Hermes prints `\u2190`.
+ * A probe environment that matches the launch the caller would build.
  *
- * The cleared names are exactly `bindingEnv`'s `HERMES_PROFILE_ENV` table
- * (`HERMES_HOME`, `HERMES_PROFILE`, `HERMES_CONFIG`, `HERMES_CONFIG_DIR`).
- * `bindingEnv` deliberately clears `HERMES_HOME` for a `hermesCredential`
- * binding, so a spawn runs against the default install root plus the explicit
- * `-p <profile>`. The probe clears the same names to guarantee it reads the
- * root a spawn would use; an inherited custom `HERMES_HOME` is an install-level
- * selection that the account model does not own.
+ * - A managed `hermesCredential` spawn clears exactly `bindingEnv`'s
+ *   `HERMES_PROFILE_ENV` table (`HERMES_HOME`, `HERMES_PROFILE`,
+ *   `HERMES_CONFIG`, `HERMES_CONFIG_DIR`), so both read and spawn use the
+ *   default install root plus the explicit `-p <profile>`.
+ * - A legacy scope preserves a custom `HERMES_HOME`/config root, because the
+ *   launch resolver leaves ambient Hermes install selectors untouched. The
+ *   `HERMES_PROFILE` selector is the one exception: the resolved profile is
+ *   passed exactly once as `-p`, so the selector is removed instead of being
+ *   inherited a second time.
+ *
+ * Python's stdio encoding is forced to UTF-8 because Hermes prints `\u2190`.
  */
-function probeEnvFor(baseEnv, platform) {
+function probeEnvForScope(baseEnv, platform, scope) {
   const env = { ...(baseEnv ?? {}) }
-  const cleared = new Set(HERMES_PROFILE_ENV)
-  for (const key of Object.keys(env)) {
-    const name = platform === 'win32' ? key.toUpperCase() : key
-    if (cleared.has(name)) delete env[key]
+  if (scope.managed) {
+    deleteEnvNames(env, HERMES_PROFILE_ENV, platform)
+  } else {
+    deleteEnvNames(env, [PROFILE_SELECTOR_ENV], platform)
   }
   env.PYTHONIOENCODING = 'utf-8'
   env.PYTHONUTF8 = '1'
@@ -158,13 +195,13 @@ function probeEnvFor(baseEnv, platform) {
 /** A CLI JSON/string capture may be the text itself or a process result. */
 function stdoutOf(result) {
   if (typeof result === 'string') return result
-  if (Buffer.isBuffer(result)) return result.toString('utf8')
-  if (result instanceof Uint8Array) return Buffer.from(result).toString('utf8')
+  if (Buffer.isBuffer(result)) return decodeUtf8(result)
+  if (result instanceof Uint8Array) return decodeUtf8(result)
   if (!isPlainObject(result)) throw parseChanged()
   const stdout = result.stdout ?? result.output ?? result.text
   if (typeof stdout === 'string') return stdout
-  if (Buffer.isBuffer(stdout)) return stdout.toString('utf8')
-  if (stdout instanceof Uint8Array) return Buffer.from(stdout).toString('utf8')
+  if (Buffer.isBuffer(stdout)) return decodeUtf8(stdout)
+  if (stdout instanceof Uint8Array) return decodeUtf8(stdout)
   if (stdout === undefined || stdout === null) return ''
   throw parseChanged()
 }
@@ -350,7 +387,9 @@ function parseRow(line, providerId) {
   if (!Number.isSafeInteger(index) || index <= 0) throw parseChanged()
 
   const body = rowMatch[2].trimEnd()
-  const marker = /\s*\u2190\s*$/u
+  // The documented marker is a whitespace-separated trailing arrow. Requiring
+  // the separator keeps `label←`/`source←` text out of the marker grammar.
+  const marker = /[ \t]+\u2190[ \t]*$/u
   if (marker.test(body)) {
     const withoutMarker = body.replace(marker, '').trimEnd()
     try {
@@ -509,15 +548,48 @@ function selectedRawFrom({ route, accounts, selection }) {
   return undefined
 }
 
+/**
+ * Ownership hints for a pool row. A named profile may inherit API-key rows
+ * from the root store, and Hermes exposes no field that proves otherwise, so
+ * those rows are conservatively labelled inherited/read-only. Environment and
+ * config sources also have effects outside the pool (`.env`, endpoint config),
+ * and borrowed external logins are never ours to edit.
+ */
+function readOnlyInfoFor(row, scope) {
+  const namedProfile = scope.profile !== undefined && scope.profile !== null
+  const inherited = namedProfile && row.authType === 'api_key'
+  if (inherited) {
+    return {
+      inherited: true,
+      readOnlyReason: 'This row may be inherited from the root Hermes profile; changes are read-only',
+    }
+  }
+  if (row.sourceKind === 'external') {
+    return {
+      inherited: false,
+      readOnlyReason: 'This credential is borrowed from another tool; changes are read-only',
+    }
+  }
+  if (row.sourceKind === 'env' || row.sourceKind === 'config') {
+    return {
+      inherited: false,
+      readOnlyReason: 'This credential comes from Hermes environment/config; changes are read-only',
+    }
+  }
+  return { inherited: false, readOnlyReason: READ_ONLY_REASON }
+}
+
 /** One row per pooled credential; the id is provider-prefixed and stable. */
-function rowView(row, profile, selected) {
+function rowView(row, scope, selected) {
   const id = `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`
+  const profile = scope.profile ?? null
   const binding = {
     kind: 'hermesCredential',
     providerId: row.providerId,
     entryId: row.entryId,
-    profile: profile ?? null,
+    profile,
   }
+  const ownership = readOnlyInfoFor(row, scope)
   const view = projectAccountView(
     {
       id,
@@ -533,7 +605,7 @@ function rowView(row, profile, selected) {
       statusDetail: row.statusDetail,
       activeScope: PROVIDERS.hermes.activeScope,
       inUseBySessions: 0,
-      readOnlyReason: READ_ONLY_REASON,
+      readOnlyReason: ownership.readOnlyReason,
     },
   )
   if (!view) throw parseChanged()
@@ -548,6 +620,7 @@ function rowView(row, profile, selected) {
     registrySource: REGISTRY_SOURCE,
     state: row.state,
     nextUp: row.nextUp === true,
+    inherited: ownership.inherited,
     binding,
   }
 }
@@ -705,6 +778,7 @@ function addressOf(value) {
  *   profile?: string,
  *   timeoutMs?: number,
  *   now?: () => number,
+ *   platform?: string,
  * }} [options]
  */
 export function createHermesAccounts({
@@ -713,11 +787,11 @@ export function createHermesAccounts({
   profile,
   timeoutMs = TIMEOUT_MS.list,
   now = Date.now,
+  platform = process.platform,
 } = {}) {
   const runner = typeof runCapture === 'function' ? runCapture : undefined
   const baseEnv = isPlainObject(env) ? env : {}
   const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS.list
-  const platform = process.platform
   const factoryProfile = normalizeProfile(profile)
   if (factoryProfile.invalid) throw new TypeError('Hermes profile must be a non-empty, non-flag string')
   // Precedence: route profile > factory profile > valid ambient HERMES_PROFILE
@@ -726,8 +800,80 @@ export function createHermesAccounts({
   const ambientProfile = ambientProfileFrom(baseEnv, platform)
   const fallbackProfile = factoryProfile.profile
     ?? (ambientProfile.invalid ? undefined : ambientProfile.profile)
-  const probeEnv = probeEnvFor(baseEnv, platform)
   const clock = typeof now === 'function' ? now : Date.now
+
+  // Last-good snapshots are keyed by physical profile scope. A parse change
+  // must not refresh checkedAt or synthesize rows; a later good parse replaces
+  // the snapshot (including a genuinely empty list).
+  const lastGoodLists = new Map()
+  const lastGoodStatuses = new Map()
+
+  /**
+   * Resolve the probe scope through the same `accountPaths` helper the launch
+   * resolver uses. A managed credential binding has its own profile/root; a
+   * list or unspecified status follows the route/factory/ambient profile.
+   */
+  function scopeFor(route, account, options = {}) {
+    const managed = account?.binding?.kind === 'hermesCredential'
+    let selectedProfile
+    if (managed) {
+      const bindingProfile = normalizeProfile(account.binding.profile)
+      if (bindingProfile.invalid) {
+        return { invalid: true, message: 'Hermes profile is invalid' }
+      }
+      selectedProfile = bindingProfile.profile
+    } else {
+      const profileResult = profileFrom(route, fallbackProfile)
+      if (profileResult.invalid) {
+        return { invalid: true, message: 'Hermes profile is invalid' }
+      }
+      if (options.forceRoot === true) selectedProfile = undefined
+      else if (options.profileOverride !== undefined) selectedProfile = options.profileOverride
+      else selectedProfile = profileResult.profile
+    }
+
+    // `addressOf` accepts a partial {providerId, entryId, binding} address; the
+    // path resolver expects a trusted row with its provider/id fields present.
+    const pathAccount = managed
+      ? {
+          ...account,
+          id: typeof account.id === 'string' && account.id !== ''
+            ? account.id
+            : `${HERMES_PROVIDER}:${account.binding.providerId}:${account.binding.entryId}`,
+          provider: HERMES_PROVIDER,
+        }
+      : null
+
+    let resolved
+    try {
+      resolved = accountPaths({
+        provider: HERMES_PROVIDER,
+        account: pathAccount,
+        mode: managed ? 'managed' : 'legacy',
+        route,
+        env: baseEnv,
+        platform,
+        overrides: managed || selectedProfile === undefined
+          ? undefined
+          : { profile: selectedProfile },
+      })
+    } catch (error) {
+      return { invalid: true, message: error?.message ?? 'Hermes paths are invalid' }
+    }
+
+    const scope = {
+      managed,
+      // An explicit root address ignores an ambient profile even though the
+      // ambient value still influenced the default path resolution.
+      profile: options.forceRoot === true && !managed
+        ? undefined
+        : resolved.profile ?? undefined,
+      paths: resolved.paths,
+      sources: resolved.sources,
+    }
+    scope.probeEnv = probeEnvForScope(baseEnv, platform, scope)
+    return scope
+  }
 
   /**
    * The host's `runCapture` prepends `route.profile` itself through
@@ -743,7 +889,7 @@ export function createHermesAccounts({
   }
 
   /** Run one `auth list` with a hard wall clock and caller cancellation. */
-  async function runAuthList(route, profileValue, providerId, signal) {
+  async function runAuthList(route, profileValue, providerId, signal, probeEnv) {
     if (!runner) return { kind: 'error', code: ERROR_CODES.CLI_MISSING }
     if (signal?.aborted) return { kind: 'cancelled' }
 
@@ -820,6 +966,32 @@ export function createHermesAccounts({
   }
 
   /**
+   * A parse change with a previous good snapshot returns those rows, the
+   * original checkedAt and an explicit PARSE_CHANGED warning. Selection is
+   * rebuilt from the current request so a stale snapshot cannot freeze it.
+   */
+  function degradedListResult(previous, scope, selectedId) {
+    const accounts = previous.parsed.map((row) => ({
+      ...rowView(row, scope, selectedId === `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`),
+      stale: true,
+    }))
+    return {
+      provider: HERMES_PROVIDER,
+      status: accounts.length > 0 ? 'ok' : 'empty',
+      accounts,
+      groups: groupRows(accounts),
+      warnings: [{
+        code: ERROR_CODES.PARSE_CHANGED,
+        message: 'Hermes auth list output changed; showing the last known accounts',
+      }],
+      errors: [],
+      checkedAt: previous.checkedAt,
+      code: ERROR_CODES.PARSE_CHANGED,
+      stale: true,
+    }
+  }
+
+  /**
    * List every pooled credential in the selected profile. Rows come only from
    * `auth list`; a registry row or an ambient `.env` never synthesizes a row.
    *
@@ -829,12 +1001,18 @@ export function createHermesAccounts({
     const args = listInput(input, extra)
     const checkedAt = clock()
     const route = args.route
-    const profileResult = profileFrom(route, fallbackProfile)
-    if (profileResult.invalid) {
-      return errorResult(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
+    const scope = scopeFor(route, null)
+    if (scope.invalid) {
+      return errorResult(ERROR_CODES.INVALID_INPUT, scope.message, checkedAt)
     }
 
-    const captured = await runAuthList(route, profileResult.profile, undefined, args.signal)
+    const captured = await runAuthList(
+      route,
+      scope.profile,
+      undefined,
+      args.signal,
+      scope.probeEnv,
+    )
     if (captured.kind === 'cancelled') {
       return errorResult(ERROR_CODES.CANCELLED, 'Hermes account listing was cancelled', checkedAt)
     }
@@ -859,19 +1037,30 @@ export function createHermesAccounts({
       return errorResult(ERROR_CODES.SPAWN_FAILED, exitFailureOf(captured.result), checkedAt)
     }
 
+    const selectedId = selectedIdFrom({ route, accounts: args.accounts, selection: args.selection })
+    const cacheKey = profileCacheKey(scope.profile)
     let parsed
     try {
       parsed = parseHermesAuthList(stdoutOf(captured.result))
     } catch {
+      const previous = lastGoodLists.get(cacheKey)
+      if (previous) return degradedListResult(previous, scope, selectedId)
       return errorResult(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
     }
     if (args.signal?.aborted) {
       return errorResult(ERROR_CODES.CANCELLED, 'Hermes account listing was cancelled', checkedAt)
     }
 
-    const selectedId = selectedIdFrom({ route, accounts: args.accounts, selection: args.selection })
+    lastGoodLists.set(cacheKey, { parsed, checkedAt })
+    for (const row of parsed) {
+      lastGoodStatuses.set(
+        statusCacheKey(scope.profile, row.providerId, row.entryId),
+        { row, checkedAt },
+      )
+    }
+
     const accounts = parsed.map((row) =>
-      rowView(row, profileResult.profile, selectedId === `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`),
+      rowView(row, scope, selectedId === `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`),
     )
     const groups = groupRows(accounts)
     return {
@@ -899,6 +1088,17 @@ export function createHermesAccounts({
       error: { code, message: detail },
       ...extra,
     }
+  }
+
+  /** Recover one last-good row from a full-list snapshot. */
+  function statusCacheFromList(previousList, address) {
+    if (!previousList || !Array.isArray(previousList.parsed)) return undefined
+    const row = previousList.parsed.find((candidate) =>
+      candidate.entryId === address.entryId &&
+      (address.providerId === undefined ||
+        candidate.providerId.toLowerCase() === address.providerId.toLowerCase()),
+    )
+    return row ? { row, checkedAt: previousList.checkedAt } : undefined
   }
 
   /**
@@ -932,7 +1132,9 @@ export function createHermesAccounts({
       )
     }
 
-    const profileResult = profileFrom(args.route, fallbackProfile)
+    // An ambient HERMES_PROFILE is superseded by an explicit managed binding;
+    // only a route/factory profile can conflict with the binding's own profile.
+    const profileResult = profileFrom(args.route, factoryProfile.profile)
     if (profileResult.invalid) {
       return statusFailure(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
     }
@@ -963,14 +1165,29 @@ export function createHermesAccounts({
         checkedAt,
       )
     }
-    const profileValue = bindingIsRoot
-      ? undefined
-      : profileResult.profile ?? bindingProfile.profile
+
+    const managedAccount = isPlainObject(args.account) &&
+      args.account.binding?.kind === 'hermesCredential'
+    const scope = scopeFor(args.route, managedAccount ? args.account : null, {
+      forceRoot: !managedAccount && bindingIsRoot,
+      profileOverride: !managedAccount && !bindingIsRoot && address.profileSpecified
+        ? bindingProfile.profile
+        : undefined,
+    })
+    if (scope.invalid) {
+      return statusFailure(ERROR_CODES.INVALID_INPUT, scope.message, checkedAt)
+    }
     const providerFilter = address.providerId === undefined
       ? undefined
       : address.providerId.toLowerCase()
 
-    const captured = await runAuthList(args.route, profileValue, providerFilter, args.signal)
+    const captured = await runAuthList(
+      args.route,
+      scope.profile,
+      providerFilter,
+      args.signal,
+      scope.probeEnv,
+    )
     if (captured.kind === 'cancelled') {
       return statusFailure(ERROR_CODES.CANCELLED, 'Hermes account status was cancelled', checkedAt)
     }
@@ -995,11 +1212,49 @@ export function createHermesAccounts({
       return statusFailure(ERROR_CODES.SPAWN_FAILED, exitFailureOf(captured.result), checkedAt)
     }
 
+    const selectedId = selectedIdFrom({ route: args.route, accounts: args.accounts, selection: args.selection })
+    const selectedFor = (id) => Object.hasOwn(args, 'selected')
+      ? args.selected === true
+      : isPlainObject(args.account) && args.account.selected === true
+        ? true
+        : selectedId === id
+    const addressKey = address.providerId === undefined
+      ? statusCacheKey(scope.profile, '*', address.entryId)
+      : statusCacheKey(scope.profile, address.providerId.toLowerCase(), address.entryId)
+
     let parsed
     try {
       parsed = parseHermesAuthList(stdoutOf(captured.result))
     } catch {
-      return statusFailure(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
+      // Last-good is still secret-free and keeps its original completion time.
+      const previous = lastGoodStatuses.get(addressKey) ??
+        statusCacheFromList(lastGoodLists.get(profileCacheKey(scope.profile)), address)
+      if (!previous) {
+        return statusFailure(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
+      }
+      const previousId = `${HERMES_PROVIDER}:${previous.row.providerId}:${previous.row.entryId}`
+      const previousAccount = {
+        ...rowView(previous.row, scope, selectedFor(previousId)),
+        stale: true,
+      }
+      return {
+        provider: HERMES_PROVIDER,
+        status: previous.row.status,
+        state: previous.row.state,
+        statusDetail: previous.row.statusDetail,
+        detail: previous.row.statusDetail,
+        accountId: previousId,
+        providerId: previous.row.providerId,
+        entryId: previous.row.entryId,
+        checkedAt: previous.checkedAt,
+        account: previousAccount,
+        warnings: [{
+          code: ERROR_CODES.PARSE_CHANGED,
+          message: 'Hermes auth list output changed; showing the last known status',
+        }],
+        code: ERROR_CODES.PARSE_CHANGED,
+        stale: true,
+      }
     }
     if (args.signal?.aborted) {
       return statusFailure(ERROR_CODES.CANCELLED, 'Hermes account status was cancelled', checkedAt)
@@ -1010,6 +1265,7 @@ export function createHermesAccounts({
       (address.providerId === undefined || row.providerId.toLowerCase() === address.providerId.toLowerCase()),
     )
     if (matches.length === 0) {
+      lastGoodStatuses.delete(addressKey)
       return statusFailure(ERROR_CODES.INVALID_INPUT, 'No matching Hermes credential was found', checkedAt)
     }
     if (matches.length > 1) {
@@ -1022,16 +1278,38 @@ export function createHermesAccounts({
 
     const row = matches[0]
     const id = `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`
-    const selectedId = selectedIdFrom({ route: args.route, accounts: args.accounts, selection: args.selection })
-    const selected = Object.hasOwn(args, 'selected')
-      ? args.selected === true
-      : isPlainObject(args.account) && args.account.selected === true
-        ? true
-        : selectedId === id
-    const account = rowView(row, profileValue, selected)
+    const account = rowView(row, scope, selectedFor(id))
     if (!STATUS_VALUES.has(account.status)) {
+      const previous = lastGoodStatuses.get(addressKey)
+      if (previous) {
+        const previousId = `${HERMES_PROVIDER}:${previous.row.providerId}:${previous.row.entryId}`
+        return {
+          provider: HERMES_PROVIDER,
+          status: previous.row.status,
+          state: previous.row.state,
+          statusDetail: previous.row.statusDetail,
+          detail: previous.row.statusDetail,
+          accountId: previousId,
+          providerId: previous.row.providerId,
+          entryId: previous.row.entryId,
+          checkedAt: previous.checkedAt,
+          account: { ...rowView(previous.row, scope, selectedFor(previousId)), stale: true },
+          warnings: [{
+            code: ERROR_CODES.PARSE_CHANGED,
+            message: 'Hermes auth list output changed; showing the last known status',
+          }],
+          code: ERROR_CODES.PARSE_CHANGED,
+          stale: true,
+        }
+      }
       return statusFailure(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
     }
+    lastGoodStatuses.set(
+      statusCacheKey(scope.profile, row.providerId.toLowerCase(), row.entryId),
+      { row, checkedAt },
+    )
+    // A bare-id probe has no provider in its key; keep that alias too.
+    lastGoodStatuses.set(addressKey, { row, checkedAt })
     return {
       provider: HERMES_PROVIDER,
       status: row.status,
