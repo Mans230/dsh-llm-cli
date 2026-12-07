@@ -3,10 +3,11 @@
  * `grok models` runner; it never signs in, starts a turn or touches the real
  * Grok credential store.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, assertEqual } from './_assert.mjs'
+import { projectAccountView } from '../src/accounts/adapter.js'
 import { createGrokAccounts } from '../src/accounts/grok-accounts.js'
 
 const SIGNED_IN = 'You are logged in with grok.com.\n\nDefault model: grok-4.7\n'
@@ -27,6 +28,8 @@ const parseHome = join(root, 'parse')
 const missingHome = join(root, 'missing')
 const badHome = join(root, 'bad')
 const expiredHome = join(root, 'expired')
+const explicitKeyHome = join(root, 'explicit-key')
+const authTypeKeyHome = join(root, 'auth-type-key')
 
 function makeHome(path) {
   mkdirSync(path, { recursive: true })
@@ -94,6 +97,8 @@ try {
   writeAuth(parseHome, authDocument({ email: 'parse@example.com' }))
   makeHome(keyHome)
   makeHome(missingHome)
+  makeHome(explicitKeyHome)
+  makeHome(authTypeKeyHome)
 
   const baseEnv = {
     PATH: 'C:\\bin',
@@ -178,6 +183,68 @@ try {
     assertEqual(fromRegistry.status, 'signed-in', 'statusAccount probes a registry row')
   }
 
+  // M1: explicit API-key profiles short-circuit before `grok models` and
+  // before auth.json. No key is read, echoed or turned into "unreadable".
+  {
+    const calls = []
+    const reads = []
+    const adapter = createGrokAccounts({
+      runCapture: makeRunner(
+        {
+          __default__: SIGNED_IN,
+          [explicitKeyHome]: NOT_AUTHENTICATED,
+          [authTypeKeyHome]: NOT_AUTHENTICATED,
+        },
+        calls,
+      ),
+      readFile: (file) => {
+        reads.push(file)
+        return readFileSync(file, 'utf8')
+      },
+      env: { PATH: 'C:\\bin', USERPROFILE: root, XAI_API_KEY: 'explicit-key-must-not-echo' },
+      platform: process.platform,
+      defaultHome,
+      timeoutMs: 500,
+      now: () => FIXED_NOW,
+    })
+    const explicit = account('grok:explicit', explicitKeyHome, 'Explicit key')
+    explicit.binding.apiKey = true
+    explicit.authType = 'api_key'
+    const authTypeOnly = account('grok:auth-key', authTypeKeyHome, 'Auth type key')
+    authTypeOnly.authType = 'api_key'
+
+    const result = await adapter.listAccounts({
+      route: { id: 'grok' },
+      accounts: [explicit, authTypeOnly],
+    })
+    const byId = Object.fromEntries(result.accounts.map((row) => [row.id, row]))
+    for (const id of ['grok:explicit', 'grok:auth-key']) {
+      assertEqual(byId[id].status, 'api-key', `${id} is an API-key profile`)
+      assertEqual(byId[id].authType, 'api_key', `${id} is typed api_key`)
+      assertEqual(
+        byId[id].statusDetail,
+        'API key profile; key supplied at spawn',
+        `${id} has a non-secret API-key detail`,
+      )
+      assertEqual(byId[id].identity, undefined, `${id} invents no identity`)
+      assertEqual(byId[id].errorCode, undefined, `${id} is not an error`)
+      assertEqual(projectAccountView(byId[id]).status, 'api-key', `${id} projects to api-key`)
+    }
+
+    assertEqual(calls.length, 1, 'only the host default is probed')
+    assertEqual(calls[0].options.env.GROK_HOME, undefined, 'the host default probe has no GROK_HOME')
+    assertEqual(reads.length, 1, 'only the host default auth.json is read')
+    assert(reads[0] === join(defaultHome, 'auth.json'), 'the explicit API-key home auth.json is never read')
+    assert(!JSON.stringify(result).includes('explicit-key-must-not-echo'), 'no API key is echoed')
+
+    const restat = await adapter.statusAccount({
+      route: { id: 'grok' },
+      account: byId['grok:explicit'],
+    })
+    assertEqual(restat.status, 'api-key', 'statusAccount short-circuits an explicit API-key view')
+    assertEqual(calls.length, 1, 'statusAccount does not probe an explicit API-key view')
+  }
+
   // API-key, not-authenticated, parse change, expired, missing and unreadable
   // are distinct states. The not-authenticated fixture has a readable empty
   // auth.json, so it is not conflated with a missing credential file.
@@ -219,8 +286,13 @@ try {
     assertEqual(byId['grok:key'].authType, 'api_key', 'an API-key row is typed api_key')
     assertEqual(byId['grok:key'].identity, undefined, 'an API-key row has no invented identity')
 
-    assertEqual(byId['grok:not-auth'].status, 'not-signed-in', 'a readable empty auth.json plus the not-authenticated line is not-signed-in')
-    assertEqual(byId['grok:not-auth'].identity, undefined, 'not-signed-in has no identity')
+    assertEqual(byId['grok:not-auth'].status, 'signed-out', 'a readable empty auth.json plus the not-authenticated line is signed-out')
+    assertEqual(byId['grok:not-auth'].identity, undefined, 'signed-out has no identity')
+    assertEqual(
+      projectAccountView(byId['grok:not-auth']).status,
+      'signed-out',
+      'projectAccountView keeps signed-out instead of coercing it to unknown',
+    )
 
     assertEqual(byId['grok:parse'].status, 'unknown', 'a parse change fails closed to unknown')
     assertEqual(byId['grok:parse'].errorCode, 'PARSE_CHANGED', 'a parse change is classified')
@@ -229,7 +301,7 @@ try {
     assertEqual(byId['grok:expired'].status, 'expired', 'a past expires_at is expired, not removed')
     assertEqual(byId['grok:expired'].identity.email, 'old@example.com', 'an expired row keeps its identity')
 
-    assertEqual(byId['grok:missing'].status, 'unreadable', 'missing auth.json is distinct from not-signed-in')
+    assertEqual(byId['grok:missing'].status, 'unreadable', 'missing auth.json is distinct from signed-out')
     assertEqual(byId['grok:missing'].statusDetail, 'Grok credential metadata is missing', 'missing is explained')
     assertEqual(byId['grok:bad'].status, 'unreadable', 'unreadable auth.json is unreadable')
     assertEqual(byId['grok:bad'].statusDetail, 'Grok credential metadata is unreadable', 'unreadable is explained')

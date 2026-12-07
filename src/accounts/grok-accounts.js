@@ -26,7 +26,7 @@ const READ_ONLY_REASON = 'Read-only: add, use, remove, and re-auth are not suppo
 const STATUS = Object.freeze({
   signedIn: 'signed-in',
   apiKey: 'api-key',
-  notSignedIn: 'not-signed-in',
+  signedOut: 'signed-out',
   expired: 'expired',
   unreadable: 'unreadable',
   unknown: 'unknown',
@@ -109,7 +109,7 @@ function parseStatusLine(stdout) {
   const loggedIn = /^You are logged in with ([A-Za-z0-9._-]+)\.?$/i.exec(first)
   if (loggedIn) return { kind: 'signed-in', method: loggedIn[1] }
   if (/^You are using XAI_API_KEY\.?$/i.test(first)) return { kind: 'api-key' }
-  if (/^You are not authenticated\.?$/i.test(first)) return { kind: 'not-signed-in' }
+  if (/^You are not authenticated\.?$/i.test(first)) return { kind: 'signed-out' }
   return { kind: 'unknown' }
 }
 
@@ -259,7 +259,7 @@ function outcomeFor(probe, auth, nowValue) {
     }
   }
   return {
-    status: STATUS.notSignedIn,
+    status: STATUS.signedOut,
     statusDetail: 'No stored Grok session',
     authType: 'unknown',
   }
@@ -385,19 +385,31 @@ export function createGrokAccounts({
     bindingKind,
     home,
     authHome,
+    apiKey,
     account,
     route,
     signal,
     checkedAt,
     selected,
   }) {
-    const probeResult = await probe(home, route, signal)
-    const metadataHome = typeof authHome === 'string' && authHome !== '' ? authHome : home
-    const auth =
-      probeResult.kind === 'signed-in' || probeResult.kind === 'not-signed-in'
-        ? await readAuth(metadataHome)
-        : { state: 'not-read' }
-    const outcome = outcomeFor(probeResult, auth, checkedAt)
+    let outcome
+    if (apiKey) {
+      // An explicit API-key profile has no stored session to probe: the key is
+      // supplied at spawn, and reading auth.json would only invent an error.
+      outcome = {
+        status: STATUS.apiKey,
+        statusDetail: 'API key profile; key supplied at spawn',
+        authType: 'api_key',
+      }
+    } else {
+      const probeResult = await probe(home, route, signal)
+      const metadataHome = typeof authHome === 'string' && authHome !== '' ? authHome : home
+      const auth =
+        probeResult.kind === 'signed-in' || probeResult.kind === 'signed-out'
+          ? await readAuth(metadataHome)
+          : { state: 'not-read' }
+      outcome = outcomeFor(probeResult, auth, checkedAt)
+    }
     const row = {
       id,
       provider: PROVIDER,
@@ -445,6 +457,12 @@ export function createGrokAccounts({
     const home = kind === 'grokHome' ? binding?.grokHome : account.grokHome
     if (typeof home !== 'string' || home.trim() === '') return undefined
     return home
+  }
+
+  /** A row that carries its own API-key marker instead of a stored session. */
+  function isExplicitApiKey(account) {
+    if (!isPlainObject(account)) return false
+    return account.binding?.apiKey === true || account.authType === 'api_key'
   }
 
   function registryRows(value) {
@@ -514,6 +532,7 @@ export function createGrokAccounts({
       bindingKind: isDefault ? 'default' : 'grokHome',
       home: isDefault ? undefined : home,
       authHome: isDefault ? hostHome : home,
+      apiKey: isExplicitApiKey(account),
       account,
       selected: account.selected === true,
     }
@@ -537,6 +556,7 @@ export function createGrokAccounts({
         bindingKind: 'default',
         home: undefined,
         authHome: hostHome,
+        apiKey: false,
         account: defaultAccount(),
         selected: false,
       },
@@ -558,6 +578,7 @@ export function createGrokAccounts({
         bindingKind: 'grokHome',
         home,
         authHome: home,
+        apiKey: isExplicitApiKey(account),
         account,
         selected: account.selected === true,
       })
