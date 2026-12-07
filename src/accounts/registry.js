@@ -9,9 +9,18 @@
  * before every read or write. A corrupt file degrades to an empty registry and
  * sets `degraded`, because an empty file is today's single-account behavior.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, normalize, posix, resolve, sep, win32 } from 'node:path'
 import {
   AUTH_TYPES,
   AccountError,
@@ -50,20 +59,82 @@ function digestOf(text) {
   return hash.toString(16)
 }
 
-/** Path comparison is case-insensitive on Windows. */
-function caseFold(value, platform) {
-  return platform === 'win32' ? value.toLowerCase() : value
+/** Path flavour for validation, so a test can pin `platform` on any host. */
+function pathApiFor(platform) {
+  return platform === 'win32' ? win32 : posix
+}
+
+/** Strip the trailing dots and spaces Win32 silently ignores per segment. */
+function stripWin32Segment(segment) {
+  return segment.replace(/[. ]+$/, '')
+}
+
+/**
+ * Comparison key for a Win32 path. Folds case and the trailing dot/space form
+ * Win32 resolves silently. Returns undefined for a spelling with no canonical
+ * counterpart: an alternate data stream (`:`) or a UNC/device/drive-relative
+ * form. An 8.3 short name is rejected separately on the final segment.
+ *
+ * @param {string} value
+ * @returns {string|undefined}
+ */
+function win32ComparisonKey(value) {
+  let text = typeof value === 'string' ? value.trim() : ''
+  if (text.startsWith('\\\\?\\')) text = text.slice(4)
+  const match = /^([A-Za-z]:)(?:[\\/](.*))?$/.exec(text)
+  if (!match) return undefined // UNC/device/drive-relative spellings
+  const drive = match[1].toLowerCase()
+  const rest = match[2] ?? ''
+  if (rest.includes(':')) return undefined // alternate data stream
+  const segments = rest.split(/[\\/]+/).filter((segment) => segment !== '')
+  const folded = []
+  for (const segment of segments) {
+    const stripped = stripWin32Segment(segment)
+    if (stripped === '' || stripped === '.' || stripped === '..') return undefined
+    folded.push(stripped.toLowerCase())
+  }
+  return folded.length === 0 ? `${drive}\\` : `${drive}\\${folded.join('\\')}`
+}
+
+/** Final segment of a path, for the 8.3 short-name check. */
+function finalSegmentOf(value) {
+  const segments = value.split(/[\\/]+/).filter((segment) => segment !== '')
+  return segments.length === 0 ? '' : segments[segments.length - 1]
+}
+
+/** Platform-specific canonical form used only for equality/containment. */
+function canonicalPath(value, platform) {
+  return platform === 'win32' ? win32ComparisonKey(value) : resolve(value)
 }
 
 function samePath(left, right, platform) {
-  return caseFold(resolve(left), platform) === caseFold(resolve(right), platform)
+  const foldedLeft = canonicalPath(left, platform)
+  const foldedRight = canonicalPath(right, platform)
+  return foldedLeft !== undefined && foldedLeft === foldedRight
 }
 
 function isWithin(child, root, platform) {
-  const foldedChild = caseFold(resolve(child), platform)
-  const foldedRoot = caseFold(resolve(root), platform)
-  const prefix = foldedRoot.endsWith(sep) ? foldedRoot : `${foldedRoot}${sep}`
+  const foldedChild = canonicalPath(child, platform)
+  const foldedRoot = canonicalPath(root, platform)
+  if (foldedChild === undefined || foldedRoot === undefined) return false
+  const separator = platform === 'win32' ? '\\' : sep
+  const prefix = foldedRoot.endsWith(separator) ? foldedRoot : `${foldedRoot}${separator}`
   return foldedChild === foldedRoot || foldedChild.startsWith(prefix)
+}
+
+/**
+ * Real path of an existing directory, or undefined when the path is missing or
+ * is not a directory. A file is never followed, so this cannot expose or
+ * resolve into a file that merely happens to sit at the binding path.
+ */
+function realDirectoryPath(value) {
+  try {
+    const stat = statSync(value, { throwIfNoEntry: false })
+    if (!stat || !stat.isDirectory()) return undefined
+    return realpathSync(value)
+  } catch {
+    return undefined
+  }
 }
 
 /** Accept `accountsRoot` or `accountsRoots` as a string or array; keep absolute only. */
@@ -118,23 +189,37 @@ function isPlainObject(value) {
  * `binding.kind: "default"`, which structurally makes "Remove" unable to
  * delete the host default home.
  *
+ * On Win32 the spelling is also folded for case, per-segment trailing dots and
+ * spaces, alternate data streams and 8.3 short names; an existing directory is
+ * re-checked through its real path so a reparse point cannot rename a default
+ * home. POSIX keeps the lexical checks only.
+ *
  * @returns {string|undefined} normalized path, or undefined when rejected
  */
 export function validateBindingPath(value, options = {}) {
   if (typeof value !== 'string') return undefined
   const platform = options.platform ?? process.platform
+  const api = pathApiFor(platform)
   const profileRoot = options.profileRoot ?? defaultProfileRoot()
   const accountsRoots = normalizeRoots(options.accountsRoots ?? options.accountsRoot)
   const trimmed = value.trim()
   if (trimmed === '' || trimmed.includes('\u0000')) return undefined
-  if (!isAbsolute(trimmed)) return undefined
+  if (!api.isAbsolute(trimmed)) return undefined
   // Equality with `normalize` rejects mixed separators, doubled separators and
   // a trailing separator: a path the caller had to clean up is not canonical.
-  if (normalize(trimmed) !== trimmed) return undefined
+  if (api.normalize(trimmed) !== trimmed) return undefined
   if (trimmed.split(/[\\/]+/).includes('..')) return undefined
-  const resolved = resolve(trimmed)
+  // A Win32 spelling that only resolves through an alias (ADS, 8.3 short name)
+  // is refused outright: it names a directory without naming it canonically.
+  // Only the final segment matters for naming the home itself; intermediate
+  // short names are covered by the realpath comparison below.
+  if (platform === 'win32') {
+    if (win32ComparisonKey(trimmed) === undefined) return undefined
+    if (/~\d/.test(finalSegmentOf(trimmed))) return undefined
+  }
+  const resolved = api.resolve(trimmed)
   // A filesystem root (POSIX `/`, Windows `C:\`, UNC share root) has no parent.
-  if (dirname(resolved) === resolved) return undefined
+  if (api.dirname(resolved) === resolved) return undefined
   const roots = [profileRoot, ...accountsRoots].filter((root) => typeof root === 'string' && root !== '')
   let inside = false
   for (const root of roots) {
@@ -143,9 +228,28 @@ export function validateBindingPath(value, options = {}) {
   }
   if (!inside) return undefined
   for (const name of ['.grok', '.codex']) {
-    if (samePath(resolved, join(profileRoot, name), platform)) return undefined
+    if (samePath(resolved, api.join(profileRoot, name), platform)) return undefined
+  }
+  // Win32 also resolves a path through reparse points and case/alias folding
+  // that the lexical checks cannot see. Re-check only when the target exists
+  // as a directory; a file at the path is never followed.
+  if (platform === 'win32') {
+    const real = realDirectoryPath(resolved)
+    if (real !== undefined) {
+      const realProfileRoot = realDirectoryPath(profileRoot)
+      if (realProfileRoot !== undefined && samePath(real, realProfileRoot, platform)) return undefined
+      for (const name of ['.grok', '.codex']) {
+        const realDefault = realDirectoryPath(api.join(profileRoot, name))
+        if (realDefault !== undefined && samePath(real, realDefault, platform)) return undefined
+      }
+    }
   }
   return trimmed
+}
+
+/** `apiKey: true` is the only non-secret flag a home binding may persist. */
+function apiKeyFlag(raw) {
+  return raw.apiKey === true ? { apiKey: true } : {}
 }
 
 function normalizeBinding(raw, context) {
@@ -153,10 +257,10 @@ function normalizeBinding(raw, context) {
   if (!BINDING_KINDS.includes(raw.kind)) return { error: 'unknown-kind' }
   switch (raw.kind) {
     case 'default':
-      return { binding: { kind: 'default' } }
+      return { binding: { kind: 'default', ...apiKeyFlag(raw) } }
     case 'grokHome': {
       const grokHome = validateBindingPath(raw.grokHome, context)
-      return grokHome ? { binding: { kind: 'grokHome', grokHome } } : { error: 'invalid' }
+      return grokHome ? { binding: { kind: 'grokHome', grokHome, ...apiKeyFlag(raw) } } : { error: 'invalid' }
     }
     case 'codexHome': {
       const codexHome = validateBindingPath(raw.codexHome, context)
@@ -226,13 +330,23 @@ function normalizeAccountRow(raw, context) {
   }
 }
 
-function normalizeSelection(raw) {
+/**
+ * Keep only selections that name a persisted row for that provider, or the
+ * synthesized `<provider>:default` route. A hand-edited dangling selection is
+ * removed instead of surviving into spawn resolution.
+ *
+ * @param {unknown} raw
+ * @param {import('./types.js').AccountRow[]} accounts
+ */
+function normalizeSelection(raw, accounts) {
   const selection = {}
   if (!isPlainObject(raw)) return selection
+  const known = new Set(accounts.map((row) => row.id))
   for (const [provider, value] of Object.entries(raw)) {
     if (!isProviderId(provider)) continue
     const id = cleanText(value)
     if (!id || !id.startsWith(`${provider}:`) || id.length === provider.length + 1) continue
+    if (id !== `${provider}:default` && !known.has(id)) continue
     selection[provider] = id
   }
   return selection
@@ -298,7 +412,7 @@ export function normalizeRegistry(raw, options = {}) {
   }
   if (capped) warn('accounts: provider account limit reached; extra rows dropped')
 
-  return { version: REGISTRY_VERSION, accounts, selection: normalizeSelection(raw.selection) }
+  return { version: REGISTRY_VERSION, accounts, selection: normalizeSelection(raw.selection, accounts) }
 }
 
 /**
@@ -353,7 +467,7 @@ export function createAccountRegistry({
   const target = file
   const roots = normalizeRoots(accountsRoots ?? accountsRoot)
   const context = { profileRoot, accountsRoots: roots, platform, nowValue: now(), logger }
-  const lockKey = caseFold(resolve(target), platform)
+  const lockKey = canonicalPath(resolve(target), platform) ?? resolve(target)
 
   /** @type {import('./types.js').AccountRow[]} */
   let accounts = []

@@ -65,6 +65,34 @@ function assertEqualSet(actual, expected, message) {
   const envBefore = JSON.stringify(process.env)
   bindingEnv({ kind: 'grokHome', grokHome: '/home/me/.grok-work' }, { platform: 'linux' })
   assertEqual(JSON.stringify(process.env), envBefore, 'bindingEnv never mutates process.env')
+
+  // A provider/kind mismatch is a caller bug: refuse it instead of silently
+  // clearing or setting another provider's variables.
+  let mismatchThrew = false
+  try {
+    bindingEnv(
+      { kind: 'grokHome', grokHome: 'C:\\Users\\me\\.grok-work' },
+      { provider: 'codex', platform: 'win32' },
+    )
+  } catch (error) {
+    mismatchThrew = error instanceof TypeError && /does not match/.test(error.message)
+  }
+  assert(mismatchThrew, 'bindingEnv rejects a provider/kind mismatch')
+  let unknownProviderThrew = false
+  try {
+    bindingEnv({ kind: 'default' }, { provider: 'nope', platform: 'win32' })
+  } catch (error) {
+    unknownProviderThrew = error instanceof TypeError
+  }
+  assert(unknownProviderThrew, 'bindingEnv rejects an unknown provider')
+  assertEqual(
+    bindingEnv(
+      { kind: 'grokHome', grokHome: 'C:\\Users\\me\\.grok-work' },
+      { provider: 'grok', platform: 'win32' },
+    ).env,
+    { GROK_HOME: 'C:\\Users\\me\\.grok-work' },
+    'a matching provider is accepted',
+  )
 }
 
 // Redaction: headers, known token prefixes, JWT triples, KEY=value pairs,

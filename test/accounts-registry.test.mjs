@@ -4,7 +4,7 @@
  * route-level selection. Uses a real temp directory so the on-disk format is
  * exercised, not just the in-memory map.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, parse, sep } from 'node:path'
 import { assert, assertEqual } from './_assert.mjs'
@@ -165,6 +165,7 @@ try {
       { kind: 'codexHome', codexHome: outside },
       { kind: 'codexHome', codexHome: join(profileRoot, '.codex') },
       { kind: 'codexHome', codexHome: mixed },
+      { kind: 'grokHome', grokHome: homeFor('provider-mismatch') },
     ]
     let index = 0
     for (const binding of badBindings) {
@@ -218,6 +219,55 @@ try {
     assertEqual(validateBindingPath(good, { profileRoot }), good, 'validator returns the canonical path')
     assertEqual(validateBindingPath('nope', { profileRoot }), undefined, 'validator rejects relative paths')
     assertEqual(validateBindingPath(parse(profileRoot).root, { profileRoot }), undefined, 'validator rejects a filesystem root')
+  }
+
+  // Win32 alias spellings that Win32 itself resolves to a host default home are
+  // refused. Pinned to the win32 path flavour so the assertions do not depend on
+  // the host, and a legitimate sibling home must still be accepted.
+  {
+    const winProfile = 'C:\\Users\\me'
+    const winOptions = { platform: 'win32', profileRoot: winProfile }
+    const aliases = [
+      ['trailing dot', 'C:\\Users\\me\\.codex.'],
+      ['trailing space segment', 'C:\\Users\\me .\\.codex'],
+      ['alternate data stream', 'C:\\Users\\me\\.codex:hidden'],
+      ['8.3 short name', 'C:\\Users\\me\\.CODEX~1'],
+      ['grok trailing dot', 'C:\\Users\\me\\.grok.'],
+      ['grok short name', 'C:\\Users\\me\\.GROK~1'],
+    ]
+    for (const [label, alias] of aliases) {
+      assertEqual(validateBindingPath(alias, winOptions), undefined, `the ${label} alias is refused`)
+    }
+    const sibling = 'C:\\Users\\me\\.codex-work'
+    assertEqual(validateBindingPath(sibling, winOptions), sibling, 'a legitimate sibling home is accepted')
+    assertEqual(
+      validateBindingPath('C:\\Users\\me\\homes\\.codex-2', winOptions),
+      'C:\\Users\\me\\homes\\.codex-2',
+      'a sibling home in a subdirectory is accepted',
+    )
+  }
+
+  // A Win32 reparse point that resolves to an existing default home is refused.
+  // Junctions normally need no elevation; skip only if this host forbids them.
+  if (process.platform === 'win32') {
+    const realProfile = join(dir, 'win-profile')
+    const realDefault = join(realProfile, '.codex')
+    mkdirSync(realDefault, { recursive: true })
+    const junction = join(realProfile, '.codex-junction')
+    let created = false
+    try {
+      symlinkSync(realDefault, junction, 'junction')
+      created = true
+    } catch {
+      // The lexical alias checks above are still pinned on such a host.
+    }
+    if (created) {
+      assertEqual(
+        validateBindingPath(junction, { platform: 'win32', profileRoot: realProfile }),
+        undefined,
+        'a reparse point that resolves to a default home is refused',
+      )
+    }
   }
 
   // Unknown binding kinds and unknown fields are dropped by the allowlist;
@@ -311,6 +361,44 @@ try {
     await registry.remove('codex:one')
     assertEqual(registry.selection('codex'), undefined, 'removing the selected row clears selection')
     assertEqual(await registry.remove('codex:missing'), false, 'removing an unknown id returns false')
+  }
+
+  // A hand-edited selection that names no persisted row is dropped on load;
+  // the synthesized default route stays selectable without a row.
+  {
+    const file = fileFor('dangling-selection')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        accounts: [codexAccount('codex:kept')],
+        selection: { codex: 'codex:removed', grok: 'grok:default', omp: 'omp:nope' },
+      }),
+    )
+    const registry = createAccountRegistry({ file, profileRoot })
+    assertEqual(registry.selection('codex'), undefined, 'a dangling selection is cleared on load')
+    assertEqual(registry.selection('grok'), 'grok:default', 'a synthesized default selection survives')
+    assertEqual(registry.selection('omp'), undefined, 'a dangling selection without a default is cleared')
+  }
+
+  // `apiKey: true` is a documented marker honored by bindingEnv, so it must
+  // survive normalize, upsert and a reload instead of being stripped.
+  {
+    const { registry, file } = makeRegistry('api-key')
+    const saved = await registry.upsert({
+      id: 'grok:key',
+      provider: 'grok',
+      label: 'API key',
+      binding: { kind: 'grokHome', grokHome: homeFor('grok-key'), apiKey: true },
+      authType: 'api_key',
+      source: 'manual',
+    })
+    assertEqual(saved.binding.apiKey, true, 'upsert keeps the apiKey marker')
+    assertEqual(JSON.parse(readFileSync(file, 'utf8')).accounts[0].binding.apiKey, true, 'the apiKey marker reaches disk')
+    const reopened = createAccountRegistry({ file, profileRoot })
+    assertEqual(reopened.get('grok:key').binding.apiKey, true, 'the apiKey marker reloads')
+    await registry.upsert({ ...saved, binding: { kind: 'grokHome', grokHome: homeFor('grok-key') } })
+    assertEqual(registry.get('grok:key').binding.apiKey, undefined, 'an omitted marker is not invented')
   }
 
   // Default synthesis is in-memory only and accepts ids or a route map.

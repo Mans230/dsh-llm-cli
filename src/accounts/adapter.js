@@ -51,8 +51,11 @@ function requireAbsolute(value, api) {
  * `clear`. For the default binding nothing is cleared: the turn path must keep
  * today's behavior for the host's existing single sign-in.
  *
+ * When `options.provider` is supplied the binding kind must be one the provider
+ * table allows, so a foreign binding cannot clear or set the wrong variables.
+ *
  * @param {import('./types.js').AccountBinding|undefined} binding
- * @param {{platform?: string, authType?: string, apiKey?: boolean}} [options]
+ * @param {{platform?: string, provider?: string, authType?: string, apiKey?: boolean}} [options]
  * @returns {import('./types.js').BindingEnv}
  */
 export function bindingEnv(binding, options = {}) {
@@ -61,6 +64,12 @@ export function bindingEnv(binding, options = {}) {
   if (!binding || typeof binding !== 'object') return { env, clear }
   const platform = options.platform ?? process.platform
   const api = pathApiFor(platform)
+  if (options.provider !== undefined) {
+    if (!isProviderId(options.provider)) throw new TypeError('unknown account provider')
+    if (!PROVIDERS[options.provider].bindingKinds.includes(binding.kind)) {
+      throw new TypeError('account binding does not match provider')
+    }
+  }
   switch (binding.kind) {
     case 'grokHome': {
       env.GROK_HOME = requireAbsolute(binding.grokHome, api)
