@@ -116,6 +116,12 @@ function makeReact(overrides = {}) {
       ]
     },
     useEffect: (fn) => { effects.push(fn) },
+    // The shared accounts hook uses memo/callback/id primitives. The stub has
+    // no scheduler, so identity is enough and it must never reach RealReact
+    // (which would require a renderer on this plain function call).
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useId: () => 'client-test',
     useRef: (initial) => {
       const key = slot++
       if (!cells.has(key)) cells.set(key, { current: initial })
