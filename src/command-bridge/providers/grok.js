@@ -23,6 +23,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { applyAccountLaunch } from '../../accounts/launch.js'
 import { sanitizeCommandInput } from '../safety.js'
 import { createSessionMap } from '../session-map.js'
 
@@ -717,12 +718,13 @@ export function resolveGrokBinary({
 }
 
 /** Best-effort `grok --version`; the ACP frames do not carry it. */
-function readGrokVersion(bin, binArgs = []) {
+function readGrokVersion(bin, binArgs = [], env) {
   try {
     const result = spawnSync(bin, [...binArgs, '--version'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5_000,
+      ...(env && typeof env === 'object' ? { env } : {}),
     })
     const text = String(result.stdout || result.stderr || '')
     const match = text.match(/grok\s+([0-9][^\s(]*)/i) || text.match(/(\d+\.\d+\.\d+(?:[-+][^\s]+)?)/)
@@ -814,7 +816,7 @@ export function createGrokCatalogLoader(options = {}) {
   if (!Array.isArray(binArgs) || binArgs.some((arg) => typeof arg !== 'string')) {
     throw new TypeError('Grok catalog: binArgs must be an array of strings')
   }
-  const readVersion = options.readVersion ?? (() => readGrokVersion(bin, binArgs))
+  const readVersion = options.readVersion ?? ((callEnv) => readGrokVersion(bin, binArgs, callEnv))
   const args = [...binArgs, ...GROK_ACP_ARGS]
 
   return async function grokLoadCatalog(providerOrSignal, maybeSignal, maybeContext) {
@@ -826,6 +828,11 @@ export function createGrokCatalogLoader(options = {}) {
     if (signal?.aborted) throw abortError(signal)
 
     const cwd = firstString(context?.cwd) || process.cwd()
+    // A bridge resolves one account per operation; the factory env is only the
+    // legacy base, never a mount-time credential snapshot.
+    const callEnv = context?.env && typeof context.env === 'object' && !Array.isArray(context.env)
+      ? context.env
+      : env
     let child
     let timer
     let onAbort
@@ -833,7 +840,7 @@ export function createGrokCatalogLoader(options = {}) {
     try {
       child = spawnProcess(bin, args, {
         cwd,
-        env,
+        env: callEnv,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         // A POSIX process group lets the default kill reach descendants.
@@ -865,7 +872,7 @@ export function createGrokCatalogLoader(options = {}) {
           versionRead = true
           if (typeof readVersion === 'function') {
             try {
-              const detected = readVersion()
+              const detected = readVersion(callEnv)
               if (typeof detected === 'string' && detected.trim().length > 0) {
                 version = detected.trim()
               }
@@ -2035,18 +2042,52 @@ export function createGrokPtyRunner({
 }
 
 /**
- * Build the provider bridge. `sessions` and `pty` are injectable so tests never
+ * Normalize the common shapes a bridge resolver may return. WP35 owns the
+ * facade; this adapter accepts either the frozen `{resolved,context,account}`
+ * result or a bare `LaunchContext`.
+ */
+function normalizeLaunchValue(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { context: null, resolved: null, account: null }
+  }
+  if (value.context && typeof value.context === 'object' && !Array.isArray(value.context)) {
+    return {
+      context: value.context,
+      resolved: value.resolved ?? null,
+      account: value.account ?? null,
+    }
+  }
+  if (value.launchContext && typeof value.launchContext === 'object') {
+    return {
+      context: value.launchContext,
+      resolved: value.resolved ?? null,
+      account: value.account ?? null,
+    }
+  }
+  if (typeof value.mode === 'string' && value.envDelta && typeof value.envDelta === 'object') {
+    return { context: value, resolved: null, account: null }
+  }
+  return { context: null, resolved: null, account: null }
+}
+
+/**
+ * Create the provider bridge. `sessions` and `pty` are injectable so tests never
  * touch the real session file or terminal service.
+ *
+ * `resolveLaunch` is the WP35 per-operation seam: it receives
+ * `{provider, agent, dshSessionId, cwd, command, signal}` and returns a trusted
+ * launch context. Without it the bridge preserves the legacy ambient launch
+ * byte-for-byte (D.5) and keeps the factory env unchanged.
  *
  * @param {object} [options]
  */
 export function createGrokBridge(options = {}) {
-  const env = options.env ?? process.env
+  const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawnProcess ?? options.spawn ?? spawn
   const killTree = options.killTree ?? defaultKillTree
   const bin = resolveGrokBinary({
     bin: options.bin,
-    env,
+    env: baseEnv,
     platform: options.platform,
     home: options.home,
     exists: options.exists,
@@ -2055,6 +2096,17 @@ export function createGrokBridge(options = {}) {
   if (!Array.isArray(binArgs) || binArgs.some((arg) => typeof arg !== 'string')) {
     throw new TypeError('Grok bridge: binArgs must be an array of strings')
   }
+  const resolveLaunchOption = typeof options.resolveLaunch === 'function'
+    ? options.resolveLaunch
+    : typeof options.launchResolver === 'function'
+      ? options.launchResolver
+      : options.launch && typeof options.launch.resolve === 'function'
+        ? (input) => (typeof input.dshSessionId === 'string' && input.dshSessionId !== ''
+          ? options.launch.resolve(input)
+          : typeof options.launch.resolveSelection === 'function'
+            ? options.launch.resolveSelection(input)
+            : options.launch.resolve(input))
+        : undefined
 
   const provider = GROK_PROVIDER
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_TIMEOUT_MS
@@ -2082,9 +2134,87 @@ export function createGrokBridge(options = {}) {
     binArgs,
     timeoutMs: handshakeTimeoutMs,
     now,
-    env,
+    env: baseEnv,
   })
   const locks = new Map()
+
+  function legacyLaunch() {
+    return {
+      context: null,
+      resolved: null,
+      account: null,
+      env: baseEnv,
+      bin,
+      binArgs: [...binArgs],
+      managed: false,
+    }
+  }
+
+  /**
+   * Resolve one operation's trusted launch context and fold it once into an env
+   * and argv prefix. The returned env is always a copy; the caller's base env,
+   * process.env and another concurrent operation are never mutated.
+   */
+  async function resolveOperationLaunch(input = {}) {
+    if (typeof resolveLaunchOption !== 'function') return legacyLaunch()
+    const value = await resolveLaunchOption({
+      provider,
+      agent: input.agent,
+      dshSessionId: input.dshSessionId,
+      cwd: input.cwd,
+      command: input.command,
+      route: input.route,
+      signal: input.signal,
+    })
+    const normalized = normalizeLaunchValue(value)
+    const context = normalized.context
+    if (!context) return legacyLaunch()
+    if (context.mode !== 'legacy' && context.mode !== 'managed') {
+      throw new Error('Grok bridge: the launch context has an unknown mode')
+    }
+
+    const applied = applyAccountLaunch({ bin, binArgs }, [], { env: baseEnv }, context)
+    const appliedRoute = applied.route && typeof applied.route === 'object'
+      ? applied.route
+      : undefined
+    const effectiveBin = typeof appliedRoute?.bin === 'string' && appliedRoute.bin !== ''
+      ? appliedRoute.bin
+      : bin
+    const routePrefix = Array.isArray(appliedRoute?.binArgs) ? appliedRoute.binArgs : binArgs
+    return {
+      context,
+      resolved: normalized.resolved,
+      account: normalized.account,
+      env: applied.options?.env ?? baseEnv,
+      bin: effectiveBin,
+      binArgs: [...routePrefix, ...(Array.isArray(applied.args) ? applied.args : [])],
+      managed: context.mode === 'managed' || context.accountId !== null && context.accountId !== undefined,
+    }
+  }
+
+  /** Managed PTY has no verified env/argv transport in this package. */
+  function assertPtySupportsLaunch(launch, commandName) {
+    if (!launch.managed) return
+    const capable = options.managedPty === true &&
+      (pty?.accountScoped === true || typeof pty?.runWithContext === 'function')
+    if (capable) return
+    const error = new Error(
+      `Grok command "/${commandName}" needs a PTY with a verified managed-account env/argv contract; managed PTY is not supported`,
+    )
+    error.code = 'NOT_SUPPORTED'
+    throw error
+  }
+
+  function launchForInput(input = {}, dshSessionId, cwd) {
+    return resolveOperationLaunch({
+      agent: input.agent,
+      dshSessionId,
+      cwd: cwd ?? firstString(agentCwd(input.agent), input.cwd) ?? process.cwd(),
+      command: input.command,
+      route: input.route,
+      signal: input.signal,
+    })
+  }
 
   /**
    * A command already succeeded; a C3 write failure must become a warning so
@@ -2099,7 +2229,8 @@ export function createGrokBridge(options = {}) {
     }
   }
 
-  async function ensureSessionInternal({ agent, signal, dshSessionId, cwd }) {
+  async function ensureSessionInternal({ agent, signal, dshSessionId, cwd, launch }) {
+    const operation = launch ?? legacyLaunch()
     const existing = sessions.get(dshSessionId, provider)
     if (existing && typeof existing.cliSessionId === 'string' && existing.cliSessionId !== '') {
       if (typeof existing.cwd === 'string' && existing.cwd !== '') return { ...existing }
@@ -2120,9 +2251,9 @@ export function createGrokBridge(options = {}) {
       selectPrompt: undefined,
       spawnProcess,
       killTree,
-      bin,
-      binArgs,
-      env,
+      bin: operation.bin,
+      binArgs: operation.binArgs,
+      env: operation.env,
       signal,
       handshakeTimeoutMs,
       promptTimeoutMs,
@@ -2148,12 +2279,17 @@ export function createGrokBridge(options = {}) {
   async function ensureSession(input = {}) {
     const selected = normalizeProvider(input.provider)
     const dshSessionId = resolveDshSessionId(input)
-    return serializeBySession(locks, `${selected}:${dshSessionId}`, () => ensureSessionInternal({
-      agent: input.agent,
-      signal: input.signal,
-      dshSessionId,
-      cwd: input.cwd,
-    }))
+    return serializeBySession(locks, `${selected}:${dshSessionId}`, async () => {
+      const cwd = firstString(agentCwd(input.agent), input.cwd) || process.cwd()
+      const launch = await launchForInput(input, dshSessionId, cwd)
+      return ensureSessionInternal({
+        agent: input.agent,
+        signal: input.signal,
+        dshSessionId,
+        cwd,
+        launch,
+      })
+    })
   }
 
   async function runCommand(input = {}) {
@@ -2178,9 +2314,12 @@ export function createGrokBridge(options = {}) {
       const acpInteractive = resolveAcpInteractive(name)
       if (acpInteractive !== undefined) return interactiveResult(acpInteractive.name)
 
+      const launch = await launchForInput(input, dshSessionId)
+
       const docs = resolveDocsOnly(name)
       if (docs !== undefined && !GATED_DOCS_ONLY.has(docs.name)) {
         if (docs.execution === 'interactive') return interactiveResult(docs.name)
+        assertPtySupportsLaunch(launch, docs.name)
         if (!pty || typeof pty.run !== 'function') {
           throw new Error(
             `Grok command "/${docs.name}" needs the PTY runner, which is not configured`,
@@ -2191,6 +2330,7 @@ export function createGrokBridge(options = {}) {
           signal,
           dshSessionId,
           cwd: input.cwd,
+          launch,
         })
         const result = await runDocsOnlyCommand({
           entry: docs,
@@ -2200,7 +2340,7 @@ export function createGrokBridge(options = {}) {
           signal,
           pty,
           terminalType,
-          bin,
+          bin: launch.bin,
           timeoutMs: ptyTimeoutMs,
         })
         return attachWarning(result, refreshMapping(ref))
@@ -2211,6 +2351,7 @@ export function createGrokBridge(options = {}) {
         signal,
         dshSessionId,
         cwd: input.cwd,
+        launch,
       })
 
       let outcome
@@ -2222,9 +2363,9 @@ export function createGrokBridge(options = {}) {
           selectPrompt: (state) => chooseAdvertised(state, name, args),
           spawnProcess,
           killTree,
-          bin,
-          binArgs,
-          env,
+          bin: launch.bin,
+          binArgs: launch.binArgs,
+          env: launch.env,
           signal,
           handshakeTimeoutMs,
           promptTimeoutMs,
@@ -2247,6 +2388,7 @@ export function createGrokBridge(options = {}) {
         return attachWarning(interactiveResult(outcome.command.name), mappingWarning)
       }
       if (outcome.kind === 'docs-only') {
+        assertPtySupportsLaunch(launch, outcome.command.name)
         const result = await runDocsOnlyCommand({
           entry: outcome.command,
           ref,
@@ -2255,7 +2397,7 @@ export function createGrokBridge(options = {}) {
           signal,
           pty,
           terminalType,
-          bin,
+          bin: launch.bin,
           timeoutMs: ptyTimeoutMs,
         })
         return attachWarning(result, mappingWarning)
@@ -2269,7 +2411,24 @@ export function createGrokBridge(options = {}) {
     catalogScope,
     catalogKey,
     async loadCatalog(selectedProvider, signal, context) {
-      return mergeDocsOnlyCatalog(await loader(selectedProvider, signal, context))
+      const callContext = context && typeof context === 'object' && !Array.isArray(context)
+        ? context
+        : {}
+      const dshSessionId = firstString(
+        callContext.sessionId,
+        dshSessionIdFromAgent(callContext.agent),
+      )
+      const launch = await resolveOperationLaunch({
+        agent: callContext.agent,
+        dshSessionId,
+        cwd: callContext.cwd,
+        route: callContext.route,
+        signal,
+      })
+      return mergeDocsOnlyCatalog(await loader(selectedProvider, signal, {
+        ...callContext,
+        env: launch.env,
+      }))
     },
     ensureSession,
     runCommand,
