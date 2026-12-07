@@ -32,6 +32,16 @@ export interface CommandCatalog {
   version?: string
 }
 
+export interface AccountBinding {
+  /** Managed registry row id, or null only for an operational legacy binding. */
+  accountId: string | null
+  /** Opaque binding fingerprint; never a path, profile, label or secret. */
+  bindingKey: string
+  /** Store generation at commit time; profile-global providers compare it. */
+  generation: number
+  proof: 'legacy' | 'home' | 'profile' | 'global' | 'provider-managed'
+}
+
 export interface CliSessionRef {
   dshSessionId: string
   provider: string
@@ -39,6 +49,11 @@ export interface CliSessionRef {
   replayThroughSeq: number
   /** Fingerprint of the transcript through `replayThroughSeq`; detects rewrites. */
   replayDigest?: string
+  /**
+   * Additive accounts 0.8.8 field. Persist only non-secret binding identity at
+   * the same commit point as the CLI session id/watermark; old refs omit it.
+   */
+  accountBinding?: AccountBinding
   updatedAt: number
 }
 
