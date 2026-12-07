@@ -15,6 +15,9 @@
  */
 import { createHash } from 'node:crypto'
 import { projectAccountView, redactAccountText } from './adapter.js'
+import { accountPaths } from './paths.js'
+import { scopeKeyOf } from './launch.js'
+import { TRANSPORT_LIMITS } from './transport.js'
 import { ACCOUNT_STATUS, ERROR_CODES, PROVIDERS, TIMEOUT_MS } from './types.js'
 
 const PROVIDER = 'opencode'
@@ -31,6 +34,14 @@ const READ_ONLY_REASON = 'OpenCode account changes are not supported by this rea
 const ACTIVE_TTL_MS = 5_000
 const AUTH_LIST_ARGS = Object.freeze(['auth', 'list', '--format', 'json'])
 const CREDENTIAL_ROUTE = '/api/credential'
+/**
+ * The credential route carries full secret material. A private server should
+ * return a tiny array, so a body past the transport's 1 MiB HTTP cap is refused
+ * instead of buffered. This matches WP13's `TRANSPORT_LIMITS.httpBytes`.
+ */
+const MAX_ACTIVE_BODY_BYTES = TRANSPORT_LIMITS.httpBytes
+const PAYLOAD_TOO_LARGE = 'PAYLOAD_TOO_LARGE'
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 
 /** Methods OpenCode's `auth list` can report for a credential connection. */
 const METHOD_LABELS = Object.freeze({
@@ -397,6 +408,249 @@ function headerMap(server, password) {
   return headers
 }
 
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return undefined
+}
+
+/** Extract trusted config/data roots from a lease, scope, path or options bag. */
+function rootsOf(...sources) {
+  let configRoot
+  let dataRoot
+  for (const source of sources) {
+    if (!isPlainObject(source)) continue
+    configRoot ??= firstString(
+      source.configRoot,
+      source.paths?.configRoot,
+    )
+    dataRoot ??= firstString(
+      source.dataRoot,
+      source.paths?.dataRoot,
+    )
+    if (configRoot && dataRoot) break
+  }
+  return configRoot || dataRoot ? { configRoot, dataRoot } : undefined
+}
+
+/**
+ * A private-server lease may prove which physical store it serves. WP34 adds
+ * the proof to the manager lease; this adapter only trusts an explicit
+ * `scopeKey`, `scope` object, or config+data roots. A URL alone is never proof.
+ */
+function leaseScopeOf(...sources) {
+  for (const source of sources) {
+    if (!isPlainObject(source)) continue
+    const scope = isPlainObject(source.scope) ? source.scope : undefined
+    const scopeKey = firstString(source.scopeKey, scope?.scopeKey)
+    const roots = rootsOf(scope, source)
+    if (scopeKey || roots) {
+      return {
+        scopeKey,
+        configRoot: roots?.configRoot,
+        dataRoot: roots?.dataRoot,
+      }
+    }
+  }
+  return undefined
+}
+
+/** Resolve the store the CLI rows came from, using WP08 as the single source. */
+function storeScopeOf(args, context) {
+  const scope = isPlainObject(args.scope) ? args.scope : undefined
+  const explicitKey = firstString(args.scopeKey, scope?.scopeKey, context.scopeKey)
+  const roots = rootsOf(scope, args, context)
+  if (explicitKey && roots?.configRoot && roots?.dataRoot) {
+    return { scopeKey: explicitKey, configRoot: roots.configRoot, dataRoot: roots.dataRoot }
+  }
+  try {
+    const resolved = accountPaths({
+      provider: PROVIDER,
+      mode: 'legacy',
+      env: args.env ?? args.baseEnv ?? context.env,
+      platform: args.platform ?? context.platform,
+      homeDir: args.homeDir ?? context.homeDir,
+      route: args.route ?? context.route,
+      config: args.config ?? context.config,
+      paths: args.paths ?? context.paths,
+      overrides: args.overrides ?? context.overrides,
+    })
+    return {
+      scopeKey: explicitKey ?? resolved.scopeKey,
+      configRoot: roots?.configRoot ?? resolved.paths.configRoot,
+      dataRoot: roots?.dataRoot ?? resolved.paths.dataRoot,
+    }
+  } catch {
+    if (explicitKey || roots) {
+      return { scopeKey: explicitKey, configRoot: roots?.configRoot, dataRoot: roots?.dataRoot }
+    }
+    return undefined
+  }
+}
+
+function pathKey(value, platform) {
+  if (typeof value !== 'string' || value === '') return undefined
+  let text = value.replace(/\\/g, '/')
+  while (text.length > 1 && text.endsWith('/')) text = text.slice(0, -1)
+  return platform === 'win32' ? text.toLowerCase() : text
+}
+
+function keyFromRoots(roots, platform) {
+  if (!roots?.configRoot || !roots?.dataRoot) return undefined
+  try {
+    return scopeKeyOf(null, {
+      provider: PROVIDER,
+      platform,
+      paths: { configRoot: roots.configRoot, dataRoot: roots.dataRoot },
+    })
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Same-store verdict. `unknown` means the caller supplied no scope proof at all
+ * (legacy handles keep working); `mismatch` must suppress the active flags so a
+ * borrowed/server URL cannot mark another profile's credential active.
+ */
+function scopeVerdict(serverScope, storeScope, platform) {
+  if (!serverScope || !storeScope) return 'unknown'
+  const serverKey = serverScope.scopeKey ?? keyFromRoots(serverScope, platform)
+  const storeKey = storeScope.scopeKey ?? keyFromRoots(storeScope, platform)
+  if (serverKey && storeKey) return serverKey === storeKey ? 'match' : 'mismatch'
+  const serverConfig = pathKey(serverScope.configRoot, platform)
+  const serverData = pathKey(serverScope.dataRoot, platform)
+  const storeConfig = pathKey(storeScope.configRoot, platform)
+  const storeData = pathKey(storeScope.dataRoot, platform)
+  if (serverConfig && serverData && storeConfig && storeData) {
+    return serverConfig === storeConfig && serverData === storeData ? 'match' : 'mismatch'
+  }
+  return 'unknown'
+}
+
+/** The projected active map is cached per physical store, never globally. */
+function activeCacheKey(storeScope, platform) {
+  const key = storeScope?.scopeKey ?? keyFromRoots(storeScope, platform)
+  if (key) return `scope:${key}`
+  const configRoot = pathKey(storeScope?.configRoot, platform)
+  const dataRoot = pathKey(storeScope?.dataRoot, platform)
+  if (configRoot || dataRoot) return `roots:${configRoot ?? ''}\u0000${dataRoot ?? ''}`
+  return 'unknown'
+}
+
+/**
+ * Resolve `/api/credential` against a loopback private server only. A caller
+ * cannot point the secret-bearing read at an arbitrary remote URL, and embedded
+ * credentials, queries and fragments are refused.
+ */
+function credentialUrl(baseUrl) {
+  if (!baseUrl) return { url: CREDENTIAL_ROUTE }
+  let parsed
+  try {
+    parsed = new URL(CREDENTIAL_ROUTE, baseUrl)
+  } catch {
+    return { code: ERROR_CODES.INVALID_INPUT }
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return { code: ERROR_CODES.INVALID_INPUT }
+  }
+  if (!LOOPBACK_HOSTS.has(parsed.hostname)) return { code: ERROR_CODES.INVALID_INPUT }
+  return { url: parsed.toString() }
+}
+
+function cancelReader(reader) {
+  if (!reader) return
+  try {
+    Promise.resolve(reader.cancel?.()).catch(() => {})
+  } catch {
+    // The stream may already be closed.
+  }
+}
+
+/**
+ * Read the credential body under the same interrupt/deadline as the request and
+ * hard-cap it at 1 MiB. Every branch returns a projection envelope; the raw
+ * secret-bearing object only lives inside this call.
+ */
+async function readActiveBody(response, interrupt, cancelledMarker, timeoutMarker) {
+  try {
+    const declared = Number(response?.headers?.get?.('content-length'))
+    if (Number.isFinite(declared) && declared > MAX_ACTIVE_BODY_BYTES) {
+      cancelReader(response?.body?.getReader?.())
+      return { code: PAYLOAD_TOO_LARGE }
+    }
+  } catch {
+    // Header access is best-effort; the stream reader still enforces the cap.
+  }
+
+  const reader = response?.body?.getReader?.()
+  if (reader) {
+    const decoder = new TextDecoder()
+    let size = 0
+    let text = ''
+    try {
+      for (;;) {
+        const outcome = await Promise.race([reader.read(), interrupt])
+        if (outcome === cancelledMarker) {
+          cancelReader(reader)
+          return { cancelled: true }
+        }
+        if (outcome === timeoutMarker) {
+          cancelReader(reader)
+          return { timedOut: true }
+        }
+        if (!outcome || typeof outcome !== 'object') return { code: ERROR_CODES.PARSE_CHANGED }
+        if (outcome.done) break
+        const chunk = outcome.value
+        size += chunk?.byteLength ?? (typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : 0)
+        if (size > MAX_ACTIVE_BODY_BYTES) {
+          cancelReader(reader)
+          return { code: PAYLOAD_TOO_LARGE }
+        }
+        text += decoder.decode(chunk, { stream: true })
+      }
+      text += decoder.decode()
+    } finally {
+      try {
+        reader.releaseLock?.()
+      } catch {
+        // A pending read may already have released the lock.
+      }
+    }
+    return { text }
+  }
+
+  if (typeof response?.text === 'function') {
+    const value = await Promise.race([Promise.resolve().then(() => response.text()), interrupt])
+    if (value === cancelledMarker) return { cancelled: true }
+    if (value === timeoutMarker) return { timedOut: true }
+    const text = String(value ?? '')
+    if (Buffer.byteLength(text, 'utf8') > MAX_ACTIVE_BODY_BYTES) {
+      return { code: PAYLOAD_TOO_LARGE }
+    }
+    return { text }
+  }
+
+  if (typeof response?.json === 'function') {
+    const value = await Promise.race([Promise.resolve().then(() => response.json()), interrupt])
+    if (value === cancelledMarker) return { cancelled: true }
+    if (value === timeoutMarker) return { timedOut: true }
+    // A parsed object cannot be re-measured without reading every property
+    // (including secret getters), so the stream/text paths and Content-Length
+    // carry the cap. Only the projected id/active fields are read from this.
+    return { value }
+  }
+
+  return { value: response }
+}
+
 /**
  * Create a read-only adapter on the S0 account contract.
  *
@@ -407,6 +661,12 @@ function headerMap(server, password) {
  *   env?: Record<string, string|undefined>,
  *   timeoutMs?: number,
  *   server?: object|string,
+ *   platform?: string,
+ *   homeDir?: string,
+ *   config?: object,
+ *   paths?: object,
+ *   overrides?: object,
+ *   scopeKey?: string,
  *   now?: () => number,
  * }} [options]
  */
@@ -417,12 +677,30 @@ export function createOpencodeAccounts({
   env = process.env,
   timeoutMs = TIMEOUT_MS.list,
   server,
+  platform = process.platform,
+  homeDir,
+  config,
+  paths,
+  overrides,
+  scopeKey,
   now = Date.now,
 } = {}) {
   const runner = typeof runCapture === 'function' ? runCapture : undefined
   const baseEnv = isPlainObject(env) ? env : {}
+  const factoryPlatform = typeof platform === 'string' && platform !== '' ? platform : process.platform
   const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS.list
   const serverHandle = serverHandleOf(server)
+  const serverScope = leaseScopeOf(server, serverHandle)
+  const factoryScope = {
+    env: baseEnv,
+    platform: factoryPlatform,
+    homeDir,
+    route: factoryRoute,
+    config,
+    paths,
+    overrides,
+    scopeKey,
+  }
   const serverBaseUrl = baseUrlOf(serverHandle)
   const fetchImpl = typeof serverHandle?.fetch === 'function'
     ? serverHandle.fetch.bind(serverHandle)
@@ -439,8 +717,9 @@ export function createOpencodeAccounts({
       ? baseEnv.OPENCODE_PASSWORD
       : undefined
   /**
-   * Only the projected `credentialId -> active` map is cached. The raw
-   * `/api/credential` body (which carries secrets) is never kept.
+   * Only the projected `credentialId -> active` map is cached. The cache is
+   * scoped to one physical store; the raw `/api/credential` body (which carries
+   * secrets) is never kept.
    */
   let activeCache
 
@@ -453,11 +732,17 @@ export function createOpencodeAccounts({
     if (signal?.aborted) return { kind: 'cancelled' }
 
     const controller = new AbortController()
+    const CANCELLED = Symbol('cancelled')
     let timedOut = false
     let cancelled = false
+    let interruptResolve
+    const interrupt = new Promise((resolve) => {
+      interruptResolve = resolve
+    })
     const onAbort = () => {
       cancelled = true
       controller.abort()
+      interruptResolve(CANCELLED)
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -484,9 +769,12 @@ export function createOpencodeAccounts({
     work.catch(() => {})
 
     try {
-      const result = await Promise.race([work, timeoutPromise])
+      // The abort interrupt is part of the race, not just a signal forwarded to
+      // the runner: a capture that ignores its child signal must still stop
+      // immediately instead of waiting for the wall-clock deadline.
+      const result = await Promise.race([work, timeoutPromise, interrupt])
       // Cancellation wins even when a timeout and an abort land together.
-      if (cancelled || signal?.aborted) return { kind: 'cancelled' }
+      if (result === CANCELLED || cancelled || signal?.aborted) return { kind: 'cancelled' }
       if (result && result.timeout) return { kind: 'timeout' }
       return { kind: 'ok', result }
     } catch (error) {
@@ -504,24 +792,51 @@ export function createOpencodeAccounts({
     }
   }
 
-  /** Fetch and immediately project the active flag; the raw body never escapes. */
-  async function readActiveFlags(signal) {
+  /**
+   * Fetch and immediately project the active flag; the raw body never escapes.
+   * The read is only attempted on an authenticated lease that is proven (or at
+   * least not disproven) to serve the same config+data store as the CLI rows.
+   */
+  async function readActiveFlags(signal, args = {}) {
     // A bound `fetch` can be supplied without a handle; an explicit handle
     // without a fetch implementation is simply skipped.
     if (!fetchImpl || (serverHandle === undefined && typeof fetchOption !== 'function' && typeof server !== 'function')) {
       return { skipped: true }
     }
     if (signal?.aborted) return { code: ERROR_CODES.CANCELLED }
-    if (activeCache && now() - activeCache.at < ACTIVE_TTL_MS) return { active: activeCache.map }
+
+    const storeScope = storeScopeOf(args, factoryScope)
+    if (scopeVerdict(serverScope, storeScope, factoryPlatform) === 'mismatch') {
+      // A URL is not proof of a store. Never let a server from another profile
+      // mark a row active; the CLI rows remain the base.
+      return { code: ERROR_CODES.CONFLICT }
+    }
+
+    const headers = headerMap(serverHandle, serverPassword)
+    // An authenticated private server is required for the secret-bearing read.
+    // A bare injected fetch function remains a legacy test seam with no auth.
+    const requiresAuth = typeof server === 'string'
+      || (isPlainObject(serverHandle) && serverBaseUrl !== undefined)
+    if (requiresAuth && (typeof headers.authorization !== 'string' || headers.authorization === '')) {
+      return { code: ERROR_CODES.AUTH_FAILED }
+    }
+
+    const cacheKey = activeCacheKey(storeScope, factoryPlatform)
+    if (
+      activeCache &&
+      activeCache.key === cacheKey &&
+      now() - activeCache.at < ACTIVE_TTL_MS
+    ) {
+      return { active: activeCache.map }
+    }
+
     // A malformed configured base URL is a config problem, not a reason to
     // reject the whole listing: degrade to a warning. Parsing here also keeps
     // any embedded credential out of a thrown TypeError.
-    let url
-    try {
-      url = serverBaseUrl ? new URL(CREDENTIAL_ROUTE, serverBaseUrl).toString() : CREDENTIAL_ROUTE
-    } catch {
-      return { code: ERROR_CODES.INVALID_INPUT }
-    }
+    const target = credentialUrl(serverBaseUrl)
+    if (target.code) return { code: target.code }
+    const url = target.url
+
     const controller = new AbortController()
     const TIMEOUT = Symbol('timeout')
     const CANCELLED = Symbol('cancelled')
@@ -550,8 +865,11 @@ export function createOpencodeAccounts({
       }
       return fetchImpl(url, {
         method: 'GET',
-        headers: headerMap(serverHandle, serverPassword),
+        headers,
         signal: controller.signal,
+        redirect: 'error',
+        cache: 'no-store',
+        credentials: 'omit',
       })
     })
     work.catch(() => {})
@@ -565,18 +883,24 @@ export function createOpencodeAccounts({
         return { code: status === 401 || status === 403 ? ERROR_CODES.AUTH_FAILED : ERROR_CODES.SPAWN_FAILED }
       }
       // The body read is part of the bounded read. A server can send headers
-      // and then stall the body forever, so it must race the same interrupt.
-      const bodyWork = Promise.resolve().then(async () => {
-        if (typeof response?.json === 'function') return await response.json()
-        if (typeof response?.text === 'function') return JSON.parse(await response.text())
-        return response
-      })
-      bodyWork.catch(() => {})
-      const payload = await Promise.race([bodyWork, interrupt])
-      if (cancelled || signal?.aborted || payload === CANCELLED) return { code: ERROR_CODES.CANCELLED }
-      if (payload === TIMEOUT) return { code: ERROR_CODES.TIMEOUT }
+      // and then stall the body forever, so it must race the same interrupt and
+      // obey the 1 MiB cap.
+      const body = await readActiveBody(response, interrupt, CANCELLED, TIMEOUT)
+      if (cancelled || signal?.aborted || body.cancelled) return { code: ERROR_CODES.CANCELLED }
+      if (body.timedOut) return { code: ERROR_CODES.TIMEOUT }
+      if (body.code) return { code: body.code }
+      let payload
+      if (Object.hasOwn(body, 'value')) {
+        payload = body.value
+      } else {
+        try {
+          payload = JSON.parse(String(body.text ?? '').replace(/^\uFEFF/, ''))
+        } catch {
+          throw parseChanged()
+        }
+      }
       const map = activeById(payload)
-      activeCache = { at: now(), map }
+      activeCache = { key: cacheKey, at: now(), map }
       return { active: map }
     } catch (error) {
       if (cancelled || signal?.aborted || error?.name === 'AbortError') return { code: ERROR_CODES.CANCELLED }
@@ -708,12 +1032,14 @@ export function createOpencodeAccounts({
       ...selectedIdsFrom(args.selection),
     ])
     let activeMap
-    const active = await readActiveFlags(args.signal)
+    const active = await readActiveFlags(args.signal, args)
     if (active.code === ERROR_CODES.CANCELLED) {
       return errorResult(ERROR_CODES.CANCELLED, 'OpenCode account listing was cancelled', checkedAt)
     }
     if (active.code) {
-      warnings.push(redactAccountText(`${active.code}: the active OpenCode credential could not be read`))
+      warnings.push(redactAccountText(
+        `the active OpenCode credential could not be read (${active.code})`,
+      ))
     } else if (active.active) {
       activeMap = active.active
     }
