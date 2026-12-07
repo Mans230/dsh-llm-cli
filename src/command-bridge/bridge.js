@@ -215,6 +215,9 @@ function createUserQuestionConfirm(userQuestions) {
  * @param {number} [options.catalogTimeoutMs] bound on one catalog load; a load
  *   that takes longer is aborted and logged. `0` disables the bound.
  * @param {number} [options.ptyTimeoutMs] default timeout for `bridge.pty`.
+ * @param {object} [options.ptyAccountTransport] explicit host proof of an
+ *   env/argv-capable PTY seam. Without a proof (or a host-declared
+ *   `accountSpawnCapabilities`), a managed `bridge.pty` call fails closed.
  * @param {number} [options.providerDrainTimeoutMs] bound on waiting for spawns
  *   and commands during provider removal/replacement and global disposal.
  * @param {(input: {provider: string, agent: unknown, sessionId: string,
@@ -232,6 +235,7 @@ export function createCommandBridge({
   catalogCache,
   catalogTimeoutMs = DEFAULT_CATALOG_TIMEOUT_MS,
   ptyTimeoutMs = DEFAULT_PTY_TIMEOUT_MS,
+  ptyAccountTransport,
   providerDrainTimeoutMs = DEFAULT_PROVIDER_DRAIN_TIMEOUT_MS,
   resolveLaunch,
 } = {}) {
@@ -913,6 +917,17 @@ export function createCommandBridge({
     if (typeof terminals.list === 'function') {
       facade.list = (agent) => terminals.list(agent)
     }
+    // A verified account seam is a host capability, never inferred from the
+    // existing `spawn` signature. Forward it read-only so a provider runner
+    // can negotiate instead of silently spawning with the wrong account.
+    if (terminals.accountSpawnCapabilities !== undefined) {
+      Object.defineProperty(facade, 'accountSpawnCapabilities', {
+        value: terminals.accountSpawnCapabilities,
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      })
+    }
     terminalFacades.set(key, facade)
     return facade
   }
@@ -1176,7 +1191,11 @@ export function createCommandBridge({
    * The bridge-owned generic runner. The generic contract (spawn, one send,
    * close) is unchanged; only its terminal service is now the owning facade.
    */
-  const pty = createPtyRunner({ terminals: terminalServiceFor('command'), timeoutMs: ptyTimeoutMs })
+  const pty = createPtyRunner({
+    terminals: terminalServiceFor('command'),
+    timeoutMs: ptyTimeoutMs,
+    accountTransport: ptyAccountTransport,
+  })
 
   // A hot reload can apply the plugin while agents already exist. Reuse the
   // same attach path; none of this starts a PTY, and an empty registry (the

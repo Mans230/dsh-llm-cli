@@ -5,7 +5,15 @@
  * awaited close. The send result supplies the viewport text; the runner never
  * exposes a session it did not close, including on timeout, cancellation, or a
  * send failure.
+ *
+ * Account launches are capability-gated. The shipping terminal contract only
+ * accepts `{type,cwd}`, so a managed account (which needs an env/argv delta)
+ * must never spawn through it. A host integration that really applies those
+ * fields declares `accountSpawnCapabilities` (or the runner is constructed with
+ * an approved `accountTransport`); only then is the applied context forwarded.
  */
+import { applyAccountLaunch } from '../accounts/launch.js'
+import { AccountError, ERROR_CODES } from '../accounts/types.js'
 
 /** Maximum number of viewport characters returned to the caller. */
 const MAX_TEXT = 12000
@@ -35,27 +43,91 @@ function statusOf(result, signal) {
   return undefined
 }
 
+const NOT_SUPPORTED_PTY = 'managed account PTY requires a verified terminal env/argv transport'
+
+/**
+ * Normalize an explicit capability proof. Anything less than a non-empty
+ * `proof` plus at least one supported seam is the unproven shipping contract,
+ * not a partial opt-in.
+ */
+function accountTransportOf(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  if (typeof value.proof !== 'string' || value.proof.trim() === '') return undefined
+  const env = value.env === true
+  const argv = value.argv === true
+  if (!env && !argv) return undefined
+  return Object.freeze({ env, argv, proof: value.proof })
+}
+
+/**
+ * Materialize the spawn request for one run.
+ *
+ * Legacy/no launch returns the exact `{type,cwd}` request. A managed launch is
+ * applied once through WP07's applier, but only when the host proved every seam
+ * the launch actually needs. The caller's env is copied; `process.env` and the
+ * shared base object are never mutated.
+ */
+function spawnRequestFor(spec, transport) {
+  const request = { type: spec.type, cwd: spec.cwd }
+  const launch = spec.launch
+  if (launch === undefined || launch === null) return request
+  if (typeof launch !== 'object' || Array.isArray(launch)) {
+    throw new AccountError(ERROR_CODES.INVALID_INPUT, 'invalid account launch context')
+  }
+  if (launch.mode === 'legacy') return request
+  if (launch.mode !== 'managed') {
+    throw new AccountError(ERROR_CODES.INVALID_INPUT, 'invalid account launch mode')
+  }
+  const envDelta = launch.envDelta
+  if (!envDelta || typeof envDelta !== 'object' || Array.isArray(envDelta)) {
+    throw new AccountError(ERROR_CODES.INVALID_INPUT, 'invalid account launch environment')
+  }
+  const needsEnv = Object.keys(envDelta.env ?? {}).length > 0
+    || (Array.isArray(envDelta.clear) && envDelta.clear.length > 0)
+  const needsArgv = Array.isArray(launch.argsPrefix) && launch.argsPrefix.length > 0
+  // A managed context with no env/argv delta has no per-process account seam
+  // (for example a profile-global activation); it must not run as a PTY.
+  if (!needsEnv && !needsArgv) {
+    throw new AccountError(ERROR_CODES.NOT_SUPPORTED, NOT_SUPPORTED_PTY)
+  }
+  if (transport === undefined || (needsEnv && !transport.env) || (needsArgv && !transport.argv)) {
+    throw new AccountError(ERROR_CODES.NOT_SUPPORTED, NOT_SUPPORTED_PTY)
+  }
+
+  const baseOptions = spec.baseEnv === undefined ? {} : { env: spec.baseEnv }
+  const applied = applyAccountLaunch(null, [], baseOptions, launch)
+  if (needsEnv) request.env = applied.options.env
+  if (needsArgv) request.args = applied.args
+  return request
+}
+
 /**
  * Build a runner bound to one terminal service.
- * @param {{ terminals: object, timeoutMs?: number }} [options]
+ * @param {{ terminals: object, timeoutMs?: number, accountTransport?: object }} [options]
  * @returns {{ run(agent: unknown, spec: object): Promise<{ text: string, needsInput: boolean, status?: string }> }}
  */
-export function createPtyRunner({ terminals, timeoutMs = 120000 } = {}) {
+export function createPtyRunner({ terminals, timeoutMs = 120000, accountTransport } = {}) {
   if (terminals === undefined || terminals === null) {
     throw new TypeError('createPtyRunner requires a terminals service')
   }
+  const transport = accountTransportOf(accountTransport)
+    ?? accountTransportOf(terminals.accountSpawnCapabilities)
 
   return {
     /**
      * Run one command in a fresh PTY session.
      * @param {unknown} agent exact terminal owner
      * @param {{ type: string, cwd?: string, text: string, submit?: boolean, signal?: AbortSignal, timeoutMs?: number,
+     *   launch?: object, baseEnv?: object,
      *   ownTerminalSession?: (id: string) => (() => void), closeTerminalSession?: (id: string, reason: string) => Promise<boolean> }} spec
      * @returns {Promise<{ text: string, needsInput: boolean, status?: 'completed' | 'cancelled' | 'timeout' }>}
      */
     async run(agent, spec) {
       const { type, cwd, text, submit = true, signal } = spec
       const deadlineMs = spec.timeoutMs ?? timeoutMs
+      // Negotiate and materialize the spawn request before creating a session:
+      // an unprovable managed PTY must fail closed with no host side effect.
+      const request = spawnRequestFor(spec, transport)
       // Additive ownership hooks for injected runners. The bridge facade owns
       // by default; a caller that supplied these hooks is responsible for
       // recording the session and closing it through the same path.
@@ -64,7 +136,7 @@ export function createPtyRunner({ terminals, timeoutMs = 120000 } = {}) {
 
       // A spawn failure has no session to clean up: the terminal service owns
       // rollback of unpublished setup, so the error propagates unchanged.
-      const { sessionId } = await terminals.spawn(agent, { type, cwd }, signal)
+      const { sessionId } = await terminals.spawn(agent, request, signal)
 
       let release
       if (own !== undefined) {
@@ -90,49 +162,56 @@ export function createPtyRunner({ terminals, timeoutMs = 120000 } = {}) {
       let killFailure
 
       try {
-        const operation = terminals.startSend(agent, sessionId, { text, submit, signal })
-        const deadline = new Promise((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true
-            killReason = 'command timeout'
-            try {
-              operation.cancel()
-            } catch {
-              // The send may have settled as the timer fired; the close below
-              // is still the authoritative cleanup.
-            }
-            resolve(TIMEOUT)
-          }, deadlineMs)
-        })
-        const cancelled = new Promise((resolve) => {
-          if (signal === undefined) return
-          if (signal.aborted) {
-            resolve(ABORTED)
-            return
-          }
-          onAbort = () => {
-            // The terminal service's send already receives this signal and
-            // interrupts its foreground command; the runner only needs to stop
-            // waiting and let the close below reclaim the session.
-            resolve(ABORTED)
-          }
-          signal.addEventListener('abort', onAbort, { once: true })
-        })
-
-        const settled = await Promise.race([operation.done, deadline, cancelled])
-
-        if (settled === TIMEOUT || timedOut) {
-          // The viewport is unavailable until the process tree is closed, and
-          // the caller asked for a bounded answer rather than a hang.
-          outcome = { text: '', needsInput: false, status: 'timeout' }
-        } else if (settled === ABORTED) {
+        // A teardown can win the race with a slow spawn. In that case the
+        // session exists but must never receive the foreground send.
+        if (signal?.aborted === true) {
+          killReason = 'command aborted'
           outcome = { text: '', needsInput: false, status: 'cancelled' }
         } else {
-          if (settled.waitReason === 'timeout') killReason = 'command timeout'
-          outcome = {
-            text: boundText(settled.viewport),
-            needsInput: settled.waitReason === 'stdin_read',
-            status: statusOf(settled, signal),
+          const operation = terminals.startSend(agent, sessionId, { text, submit, signal })
+          const deadline = new Promise((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true
+              killReason = 'command timeout'
+              try {
+                operation.cancel()
+              } catch {
+                // The send may have settled as the timer fired; the close below
+                // is still the authoritative cleanup.
+              }
+              resolve(TIMEOUT)
+            }, deadlineMs)
+          })
+          const cancelled = new Promise((resolve) => {
+            if (signal === undefined) return
+            if (signal.aborted) {
+              resolve(ABORTED)
+              return
+            }
+            onAbort = () => {
+              // The terminal service's send already receives this signal and
+              // interrupts its foreground command; the runner only needs to stop
+              // waiting and let the close below reclaim the session.
+              resolve(ABORTED)
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+          })
+
+          const settled = await Promise.race([operation.done, deadline, cancelled])
+
+          if (settled === TIMEOUT || timedOut) {
+            // The viewport is unavailable until the process tree is closed, and
+            // the caller asked for a bounded answer rather than a hang.
+            outcome = { text: '', needsInput: false, status: 'timeout' }
+          } else if (settled === ABORTED) {
+            outcome = { text: '', needsInput: false, status: 'cancelled' }
+          } else {
+            if (settled.waitReason === 'timeout') killReason = 'command timeout'
+            outcome = {
+              text: boundText(settled.viewport),
+              needsInput: settled.waitReason === 'stdin_read',
+              status: statusOf(settled, signal),
+            }
           }
         }
       } catch (error) {
