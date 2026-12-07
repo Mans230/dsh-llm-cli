@@ -195,6 +195,13 @@ function assertEqualSet(actual, expected, message) {
   assertEqual(redactAccountText('  plain   status  '), 'plain status', 'plain text is normalized, not mangled')
   assertEqual(redactAccountText('x'.repeat(400)).length, 300, 'the default cap is 300 characters')
   assertEqual(redactAccountText('x'.repeat(400), { maxLength: 10 }), 'xxxxxxxxxx', 'the cap is configurable')
+
+  // Primary display labels keep the account email but still lose secrets.
+  const display = redactAccountText('work-seat owner@example.com sk-live-abcdef123456', {
+    keepEmails: true,
+  })
+  assert(display.includes('owner@example.com'), 'keepEmails preserves the display email')
+  assert(!display.includes('sk-live-abcdef123456'), 'keepEmails still scrubs credential-shaped text')
 }
 
 // AccountView projection: allowlist only. A home path, credential id, userId

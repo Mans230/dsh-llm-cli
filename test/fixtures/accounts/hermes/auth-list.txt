@@ -1,0 +1,14 @@
+note: diagnostic sk-ant-api03-manual-fake refresh_token=fixture-secret must never surface
+
+anthropic (4 credentials):
+  #1  work-seat            api_key id=8f03ee priority=0 manual ←
+  #2  ANTHROPIC_API_KEY    api_key id=4bb9c1 priority=1 env:ANTHROPIC_API_KEY
+  #3  Claude Max           oauth   id=7a2b1c priority=2 device_code rate-limited usage_limit (429) (42m 3s left)
+  #4  old-login            oauth   id=9c4d2e priority=3 device_code auth failed invalid_grant (re-auth may be required)
+
+openai-codex (2 credentials):
+  #1  Personal Max         oauth   id=a1b2c3 priority=0 device_code ←
+  #2  Work Seat            oauth   id=d4e5f6 priority=1 device_code signed out invalid_grant (left rotation; sign in again)
+
+opencode-go (1 credentials):
+  #1  OPENCODE_GO_API_KEY  api_key id=fc87d9 priority=0 env:OPENCODE_GO_API_KEY

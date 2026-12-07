@@ -153,17 +153,24 @@ const REDACTION_RULES = [
   ],
   // Hyphenated device codes.
   [/\b[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8}){1,2}\b/g, REDACTED],
-  // Identity PII is not needed in an error or warning line.
-  [/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '<email>'],
 ]
+
+/**
+ * Identity PII is not needed in an error or warning line. Primary display
+ * labels are the documented exception: an OMP account label *is* the account
+ * email, so `keepEmails` skips this rule while still applying every
+ * secret-shaped rule above.
+ */
+const EMAIL_REDACTION_RULE = [/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '<email>']
 
 /**
  * Scrub one error/warning/detail line. Removes ANSI noise, bearer/basic
  * headers, `sk-`/JWT tokens, `KEY=value` assignments, server passwords and
- * email addresses; collapses whitespace and caps the result.
+ * (unless `keepEmails` is set) email addresses; collapses whitespace and caps
+ * the result.
  *
  * @param {unknown} value
- * @param {{maxLength?: number}} [options]
+ * @param {{maxLength?: number, keepEmails?: boolean}} [options]
  * @returns {string}
  */
 export function redactAccountText(value, options = {}) {
@@ -171,6 +178,7 @@ export function redactAccountText(value, options = {}) {
   if (value === undefined || value === null) return ''
   let text = String(value)
   for (const [pattern, replacement] of REDACTION_RULES) text = text.replace(pattern, replacement)
+  if (options.keepEmails !== true) text = text.replace(...EMAIL_REDACTION_RULE)
   text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
   return text.length > maxLength ? text.slice(0, maxLength) : text
 }
