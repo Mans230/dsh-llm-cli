@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "revision": "rev-fixture-degraded-1",
+  "generatedAt": 1765017600000,
+  "remote": false,
+  "canManage": true,
+  "canEnterSecrets": true,
+  "actionToken": "",
+  "registry": {
+    "degraded": true,
+    "code": "REGISTRY_DEGRADED"
+  },
+  "providers": [
+    {
+      "id": "codex",
+      "installed": true,
+      "status": "error",
+      "checkedAt": 1765017000000,
+      "stale": true,
+      "capabilities": {
+        "list": true,
+        "add": false,
+        "use": false,
+        "remove": false,
+        "reAuth": false,
+        "deleteData": false
+      },
+      "accounts": [
+        {
+          "id": "codex:fixture-saved",
+          "provider": "codex",
+          "label": "Saved status (fixture)",
+          "linkIds": [],
+          "authType": "unknown",
+          "status": "unknown",
+          "statusDetail": "Showing saved status because the probe did not finish.",
+          "bindingKind": "unknown",
+          "activeScope": "none",
+          "selected": false,
+          "activeKnown": false,
+          "nextUp": false,
+          "inUseBySessions": 0,
+          "checkedAt": 1765017000000,
+          "stale": true,
+          "actions": {
+            "add": false,
+            "use": false,
+            "remove": false,
+            "reAuth": false,
+            "deleteData": false,
+            "rename": false
+          }
+        }
+      ],
+      "notes": [],
+      "errors": [
+        {
+          "code": "TIMEOUT",
+          "message": "The saved status is shown because the probe did not finish."
+        }
+      ],
+      "pending": []
+    }
+  ]
+}
