@@ -130,12 +130,16 @@ function assertNoSecrets(value, message) {
   assertEqual(host.selected, false, 'only one row is selected')
   assertEqual(work.statusDetail, 'Signed in with ChatGPT', 'the status detail is a fixed safe phrase')
 
-  const defaultCall = calls.find((call) => call.env.CODEX_HOME === undefined)
+  // WP15: the default row probes the actual inherited ambient home, not a
+  // cleared default, so its status cannot disagree with a legacy launch.
+  const defaultCall = calls.find((call) => call.env.CODEX_HOME === AMBIENT_CODEX_HOME)
   const homeCall = calls.find((call) => call.env.CODEX_HOME === WORK_HOME)
   assert(defaultCall && homeCall, 'each row got its own probe')
-  assert(
-    Object.keys(defaultCall.env).every((key) => key.toUpperCase() !== 'CODEX_HOME'),
-    'the default probe unsets ambient CODEX_HOME',
+  assertEqual(calls.length, 2, 'each row is probed exactly once')
+  assertEqual(
+    Object.keys(defaultCall.env).filter((key) => key.toUpperCase() === 'CODEX_HOME'),
+    ['CODEX_HOME'],
+    'the default probe inherits the ambient home once and drops case variants',
   )
   assertEqual(homeCall.args, ['login', 'status'], 'the probe is exactly codex login status')
   assertEqual(
@@ -360,7 +364,7 @@ function assertNoSecrets(value, message) {
   assertEqual(result.accounts.length, 2, 'the duplicate home plus the default are listed')
   assertEqual(result.accounts.map((row) => row.id), ['codex:default', 'codex:first'], 'the first duplicate wins')
   assertEqual(
-    calls.filter((call) => call.env.CODEX_HOME !== undefined).length,
+    calls.filter((call) => call.env.CODEX_HOME === WORK_HOME).length,
     1,
     'the duplicate home is probed once',
   )
