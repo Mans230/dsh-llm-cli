@@ -3,19 +3,24 @@
  *
  * Codex has no multi-account store: one credential belongs to one `CODEX_HOME`.
  * This adapter therefore lists one row per registry binding (plus the host
- * default), probes each with `codex login status`, and optionally asks an
- * injected `accountRead(home)` for display-only identity. It never reads or
- * writes `auth.json`, never touches the OS keyring, and never returns raw CLI
- * output or credential material.
+ * default), probes each with `codex login status`, and reads display-only
+ * identity through a bounded `codex app-server` process started on the *same*
+ * effective home (WP08 `accountPaths`). It never reads or writes `auth.json`,
+ * never touches the OS keyring, and never returns raw CLI output or credential
+ * material.
  *
- * The injected `runCapture` uses the same signature as the host's existing
+ * The status `runCapture` uses the same signature as the host's existing
  * helper: `(route, args, { env, signal, timeoutMs })` resolving to
  * `{ code, stdout, stderr }`. Passing `signal` is what lets the runner kill the
- * child process on cancellation.
+ * child process on cancellation. Identity uses WP13's bounded JSON-lines RPC;
+ * an injected `accountRead(home, options)` is still accepted for tests/hosts
+ * that already own the app-server.
  */
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 import { projectAccountView, redactAccountText } from './adapter.js'
+import { accountPaths } from './paths.js'
+import { createRpc } from './transport.js'
 import {
   AccountError,
   ERROR_CODES,
@@ -25,6 +30,13 @@ import {
 export const CODEX_PROVIDER = 'codex'
 export const CODEX_DEFAULT_ACCOUNT_ID = 'codex:default'
 export const CODEX_STATUS_ARGS = Object.freeze(['login', 'status'])
+export const CODEX_APP_SERVER_ARGS = Object.freeze(['app-server', '--listen', 'stdio://'])
+export const CODEX_ACCOUNT_METHODS = Object.freeze(['initialize', 'account/read'])
+
+// Codex 0.172.0's ClientInfo.version is required (no serde default), so this
+// fallback must always carry a non-empty value. It is only a protocol-valid
+// placeholder: WP31 must pass the actual host/plugin version via `clientInfo`.
+const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-llm-cli', version: '0.0.0' })
 
 const DEFAULT_LABEL = 'Host default'
 const MAX_STATUS_OUTPUT = 64 * 1024
@@ -82,26 +94,51 @@ function childEnvFor(baseEnv, platform, binding) {
   return env
 }
 
-function validateBinding(binding, api) {
-  if (!isPlainObject(binding)) return 'Codex account binding is invalid'
-  if (binding.kind === 'default') return null
-  if (binding.kind !== 'codexHome') return 'Codex account binding is not supported'
-  const value = binding.codexHome
-  if (typeof value !== 'string' || value.trim() === '' || !api.isAbsolute(value)) {
-    return 'Codex home path must be absolute'
+/**
+ * Accept either a profile root (`~`) or the Codex home itself (`~/.codex`).
+ * When the caller names the Codex home, remember the exact spelling so the
+ * default path keeps the caller's case instead of the platform default name.
+ */
+function homeContext(home, api, platform) {
+  if (typeof home !== 'string' || home.trim() === '') {
+    return { homeDir: undefined, codexHome: undefined }
   }
-  return null
-}
-
-function resolveDefaultHome(home, api, platform) {
-  if (typeof home !== 'string' || home.trim() === '') return undefined
   const value = home.trim()
-  // Accept either a profile root (`~`) or the Codex home itself (`~/.codex`).
   const basename = api.basename(value)
   const isCodexHome = platform === 'win32'
     ? basename.toLowerCase() === '.codex'
     : basename === '.codex'
-  return isCodexHome ? value : api.join(value, '.codex')
+  if (!isCodexHome) return { homeDir: value, codexHome: undefined }
+  return { homeDir: api.dirname(value), codexHome: value }
+}
+
+/** Canonical comparison key: normalized, no trailing separator, case-folded on Windows. */
+function pathKey(value, api, platform) {
+  let text = api.normalize(value)
+  const root = api.parse(text).root
+  while (text.length > root.length && (text.endsWith('/') || text.endsWith('\\'))) {
+    text = text.slice(0, -1)
+  }
+  return platform === 'win32' ? text.toLowerCase() : text
+}
+
+/**
+ * When the caller supplies a trusted profile root, it is the default-user root
+ * instead of whatever `USERPROFILE`/`HOME` happens to be in the base env. The
+ * base env itself is never mutated; this copy is only used to resolve paths.
+ */
+function resolutionEnv(baseEnv, platform, hasHomeDir) {
+  if (!hasHomeDir) return baseEnv
+  const env = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    const upper = key.toUpperCase()
+    const isUserRoot = platform === 'win32'
+      ? upper === 'USERPROFILE' || upper === 'HOME'
+      : key === 'HOME' || key === 'USERPROFILE'
+    if (isUserRoot) continue
+    env[key] = value
+  }
+  return env
 }
 
 /** Strip ANSI before matching so a coloured status line still parses. */
@@ -148,6 +185,9 @@ function parseLoginStatus(result) {
 function pickIdentity(value) {
   if (!isPlainObject(value)) return undefined
   const source = isPlainObject(value.account) ? value.account : value
+  // An API key (and Bedrock/GCP credential) has no email/plan/workspace. Never
+  // invent identity from a stray field in an unknown response.
+  if (source.type === 'apiKey') return undefined
   const identity = {}
   if (typeof source.email === 'string' && source.email.trim() !== '') identity.email = source.email
   if (typeof source.planType === 'string' && source.planType.trim() !== '') identity.planType = source.planType
@@ -218,13 +258,19 @@ function selectedIdFrom({ route, accounts, selection }) {
  *   env?: Record<string, string|undefined>, base environment for probes
  *   platform?: string,
  *   home?: string, profile root (`~`) or the default Codex home (`~/.codex`)
+ *   config?: object, trusted host config (`providers.codex.home`, ...)
+ *   clientInfo?: {name: string, version: string}, app-server initialize client.
+ *     Codex requires a non-empty version; the default `0.0.0` is a placeholder
+ *     and WP31 must pass the actual host/plugin version.
+ *   appServerArgs?: string[], default `app-server --listen stdio://`
  *   timeoutMs?: number,
  *   now?: () => number, epoch-millisecond clock for `checkedAt`
  * }} options
  *
  * `readFile` is accepted for factory symmetry only. The adapter never reads a
- * credential file (`auth.json`) or the OS keyring; identity comes solely from
- * the injected, optional `accountRead`.
+ * credential file (`auth.json`) or the OS keyring. Identity comes from the
+ * injected optional `accountRead`, otherwise from a bounded app-server process
+ * started on the effective home resolved by WP08 `accountPaths`.
  */
 export function createCodexAccounts({
   runCapture,
@@ -233,22 +279,76 @@ export function createCodexAccounts({
   env = process.env,
   platform = process.platform,
   home = homedir(),
+  config,
+  clientInfo,
+  appServerArgs = CODEX_APP_SERVER_ARGS,
   timeoutMs = STATUS_TIMEOUT_MS,
   now = Date.now,
 } = {}) {
   if (typeof runCapture !== 'function') throw new TypeError('createCodexAccounts requires runCapture')
   void readFile // Accepted for symmetry; auth-store reads are deliberately forbidden.
+  if (!Array.isArray(appServerArgs) || appServerArgs.some((arg) => typeof arg !== 'string')) {
+    throw new TypeError('createCodexAccounts appServerArgs must be an array of strings')
+  }
 
   const api = pathApiFor(platform)
   const baseEnv = isPlainObject(env) ? env : {}
   const limit = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : STATUS_TIMEOUT_MS
-  const defaultHome = resolveDefaultHome(home, api, platform)
+  const { homeDir, codexHome } = homeContext(home, api, platform)
+  const resolveEnv = resolutionEnv(baseEnv, platform, Boolean(homeDir))
+  const initializeClientInfo = isPlainObject(clientInfo)
+    ? { ...clientInfo }
+    : { ...DEFAULT_CLIENT_INFO }
+  const appServerCommand = [...appServerArgs]
   /**
    * A projected row deliberately drops `binding`; keep the locator only in
    * memory so a row returned by `listAccounts` can be re-probed by
    * `statusAccount` without exposing a home path.
    */
   const accountByView = new WeakMap()
+
+  function isManagedAccount(account) {
+    return account?.binding?.kind === 'codexHome'
+  }
+
+  function isDefaultAccount(account) {
+    return !account || account?.binding?.kind === 'default'
+  }
+
+  /**
+   * Resolve the actual home a launch would use. A managed row binds its own
+   * home; the synthesized default inherits route/config/ambient/home context.
+   * This is the one place status and identity agree on the path.
+   */
+  function resolveCodexHome(account, route) {
+    if (!isManagedAccount(account) && !isDefaultAccount(account)) {
+      throw new AccountError(ERROR_CODES.INVALID_INPUT, 'Codex account binding is not supported')
+    }
+    const managed = isManagedAccount(account)
+    const resolved = accountPaths({
+      provider: CODEX_PROVIDER,
+      account: managed ? account : null,
+      mode: managed ? 'managed' : 'legacy',
+      route,
+      config,
+      env: resolveEnv,
+      platform,
+      homeDir,
+    })
+    let effectiveHome = resolved.paths.home
+    // Preserve the caller's exact spelling when they named the default Codex
+    // home and no route/config/ambient selector overrode it. Paths remain
+    // case-insensitively equal to what `accountPaths` returned.
+    if (
+      !managed &&
+      codexHome !== undefined &&
+      resolved.sources.home?.kind === 'default' &&
+      pathKey(effectiveHome, api, platform) === pathKey(codexHome, api, platform)
+    ) {
+      effectiveHome = codexHome
+    }
+    return { home: effectiveHome, warnings: resolved.warnings }
+  }
 
   /** Run one injected operation with a child signal and a hard wall clock. */
   async function withDeadline(start, callerSignal) {
@@ -297,11 +397,45 @@ export function createCodexAccounts({
     }
   }
 
-  async function readIdentity(homePath, signal) {
-    if (typeof accountRead !== 'function' || typeof homePath !== 'string' || homePath === '') return undefined
+  /**
+   * One bounded app-server per home. The transport is newline-delimited
+   * JSON-RPC and allowlists only the two read methods, so this path cannot
+   * start a turn, read quota, or invoke an arbitrary method.
+   */
+  async function readIdentityOverTransport(homePath, route, options = {}) {
+    const args = isPlainObject(route) && Array.isArray(route.appServerArgs)
+      ? route.appServerArgs
+      : appServerCommand
+    const session = createRpc({
+      route,
+      args,
+      env: childEnvFor(baseEnv, platform, { kind: 'codexHome', codexHome: homePath }),
+      methods: CODEX_ACCOUNT_METHODS,
+      timeoutMs: limit,
+      platform,
+    })
+    try {
+      await session.rpc('initialize', { clientInfo: initializeClientInfo }, {
+        signal: options.signal,
+        timeoutMs: limit,
+      })
+      return await session.rpc('account/read', { refreshToken: false }, {
+        signal: options.signal,
+        timeoutMs: limit,
+      })
+    } finally {
+      await session.close()
+    }
+  }
+
+  async function readIdentity(homePath, route, signal) {
+    if (typeof homePath !== 'string' || homePath === '') return undefined
+    const reader = typeof accountRead === 'function'
+      ? (home, options) => accountRead(home, options)
+      : (home, options) => readIdentityOverTransport(home, route, options)
     try {
       const value = await withDeadline(
-        (childSignal) => accountRead(homePath, { signal: childSignal, timeoutMs: limit }),
+        (childSignal) => reader(homePath, { signal: childSignal, timeoutMs: limit }),
         signal,
       )
       return pickIdentity(value)
@@ -314,12 +448,20 @@ export function createCodexAccounts({
   }
 
   async function probeAccount(account, route, signal) {
-    const bindingError = validateBinding(account?.binding, api)
-    if (bindingError) {
-      return { status: 'unreadable', code: ERROR_CODES.INVALID_INPUT, detail: bindingError, authType: account?.authType }
+    let context
+    try {
+      context = resolveCodexHome(account, route)
+    } catch (error) {
+      return {
+        status: 'unreadable',
+        code: ERROR_CODES.INVALID_INPUT,
+        detail: error instanceof AccountError ? error.message : 'Codex account paths could not be resolved',
+        authType: account?.authType,
+        pathWarnings: [],
+      }
     }
 
-    const probeEnv = childEnvFor(baseEnv, platform, account.binding)
+    const probeEnv = childEnvFor(baseEnv, platform, { kind: 'codexHome', codexHome: context.home })
     let result
     try {
       result = await withDeadline(
@@ -339,6 +481,7 @@ export function createCodexAccounts({
         code,
         detail: code === ERROR_CODES.TIMEOUT ? 'Codex status check timed out' : 'Codex status check could not start',
         authType: account?.authType,
+        pathWarnings: context.warnings,
       }
     }
 
@@ -347,11 +490,11 @@ export function createCodexAccounts({
     let identity
     // API-key credentials have no email/plan/workspace identity in Codex
     // (research §2), so an app-server account read is pointless for that row.
+    // It also has no ChatGPT quota; this adapter advertises quota:false.
     if (parsed.status === 'signed-in') {
-      const homePath = account.binding.kind === 'codexHome' ? account.binding.codexHome : defaultHome
-      identity = await readIdentity(homePath, signal)
+      identity = await readIdentity(context.home, route, signal)
     }
-    return { ...parsed, authType, identity }
+    return { ...parsed, authType, identity, pathWarnings: context.warnings }
   }
 
   function viewFor(account, probe, selected) {
@@ -410,9 +553,16 @@ export function createCodexAccounts({
     }
 
     const selectedId = selectedIdFrom({ route, accounts, selection })
+    const pathWarningKeys = new Set()
     const results = await Promise.all(
       registered.map(async (account) => {
         const probe = await probeAccount(account, route, signal)
+        for (const warning of probe.pathWarnings ?? []) {
+          const key = `${warning.code}:${warning.message}`
+          if (pathWarningKeys.has(key)) continue
+          pathWarningKeys.add(key)
+          warnings.push(redactAccountText(`${warning.code}: ${warning.message}`))
+        }
         if (probe.code) {
           errors.push({ id: account.id, code: probe.code })
           warnings.push(redactAccountText(`${probe.code}: ${probe.detail}`))
