@@ -14,16 +14,21 @@
  * request or credential-store read happens here.
  */
 import { createHash } from 'node:crypto'
-import { redactAccountText } from './adapter.js'
-import { ERROR_CODES, PROVIDERS, TIMEOUT_MS } from './types.js'
+import { projectAccountView, redactAccountText } from './adapter.js'
+import { ACCOUNT_STATUS, ERROR_CODES, PROVIDERS, TIMEOUT_MS } from './types.js'
 
 const PROVIDER = 'opencode'
+/** Internal credential-store state; mapped to `ACCOUNT_STATUS` at the boundary. */
 const STATUS = Object.freeze({
   stored: 'stored',
   needsSignIn: 'needs-sign-in',
   unknown: 'unknown',
 })
+const STATUS_VALUES = new Set(Object.values(STATUS))
+const ACCOUNT_STATUS_VALUES = new Set(ACCOUNT_STATUS)
 const READ_ONLY_REASON = 'OpenCode account changes are not supported by this read-only adapter'
+/** Short cache for the active map only; the secret-bearing body is never stored. */
+const ACTIVE_TTL_MS = 5_000
 const AUTH_LIST_ARGS = Object.freeze(['auth', 'list', '--format', 'json'])
 const CREDENTIAL_ROUTE = '/api/credential'
 
@@ -101,10 +106,27 @@ function statusOf(type, connection) {
   return STATUS.unknown
 }
 
-function statusDetailOf(status) {
-  if (status === STATUS.needsSignIn) return 'Needs sign-in'
-  if (status === STATUS.unknown) return 'Unknown credential status'
-  return undefined
+/**
+ * Project the adapter's store state onto the S0 account vocabulary. A stored
+ * API-key row is `api-key`; every other stored credential (OAuth, environment
+ * or external) is `signed-in`. A row that needs sign-in is `signed-out`.
+ */
+function accountStatusOf(status, authType) {
+  if (status === STATUS.needsSignIn) return 'signed-out'
+  if (status === STATUS.stored) return authType === 'api_key' ? 'api-key' : 'signed-in'
+  return 'unknown'
+}
+
+function statusDetailOf(status, existing) {
+  if (status === 'signed-out') return existing ?? 'Needs sign-in'
+  if (status === 'unknown') return existing ?? 'Unknown credential status'
+  return existing
+}
+
+/** Accept either an adapter row's S0 status or a caller's raw store state. */
+function normalizedAccountStatus(value, authType) {
+  if (STATUS_VALUES.has(value)) return accountStatusOf(value, authType)
+  return ACCOUNT_STATUS_VALUES.has(value) ? value : 'unknown'
 }
 
 /** Parse-change sentinel; the caller turns this into `PARSE_CHANGED`. */
@@ -163,9 +185,12 @@ function parseAuthList(text) {
           : []
         const name = cleanText(rawConnection.name)
         if (name) names.push(name)
-        const uniqueNames = [...new Set(names)].slice(0, 20)
-        const occurrence = envOccurrences.get(uniqueNames.join(',')) ?? 0
-        envOccurrences.set(uniqueNames.join(','), occurrence + 1)
+        // Sort before hashing and occurrence counting so a reordered names list
+        // does not produce a different row id.
+        const uniqueNames = [...new Set(names)].sort().slice(0, 20)
+        const occurrenceKey = uniqueNames.join('\u0000')
+        const occurrence = envOccurrences.get(occurrenceKey) ?? 0
+        envOccurrences.set(occurrenceKey, occurrence + 1)
         connections.push({
           type,
           credentialId: envCredentialId(integrationId, uniqueNames, occurrence),
@@ -232,7 +257,10 @@ function activeById(payload) {
     const id = cleanText(entry.id)
     if (!id) throw parseChanged()
     // `active` is a boolean flag, nothing else from the credential body is read.
-    active.set(id, entry.active === true)
+    // A missing flag is left unknown; a non-boolean active is a parse change.
+    if (!Object.hasOwn(entry, 'active')) continue
+    if (typeof entry.active !== 'boolean') throw parseChanged()
+    active.set(id, entry.active)
   }
   return active
 }
@@ -410,6 +438,11 @@ export function createOpencodeAccounts({
     : typeof baseEnv.OPENCODE_PASSWORD === 'string' && baseEnv.OPENCODE_PASSWORD !== ''
       ? baseEnv.OPENCODE_PASSWORD
       : undefined
+  /**
+   * Only the projected `credentialId -> active` map is cached. The raw
+   * `/api/credential` body (which carries secrets) is never kept.
+   */
+  let activeCache
 
   /**
    * Run the injected capture with a hard wall clock and a child AbortSignal. The
@@ -452,8 +485,9 @@ export function createOpencodeAccounts({
 
     try {
       const result = await Promise.race([work, timeoutPromise])
-      if (result && result.timeout) return { kind: 'timeout' }
+      // Cancellation wins even when a timeout and an abort land together.
       if (cancelled || signal?.aborted) return { kind: 'cancelled' }
+      if (result && result.timeout) return { kind: 'timeout' }
       return { kind: 'ok', result }
     } catch (error) {
       if (cancelled || signal?.aborted || error?.name === 'AbortError') return { kind: 'cancelled' }
@@ -478,6 +512,7 @@ export function createOpencodeAccounts({
       return { skipped: true }
     }
     if (signal?.aborted) return { code: ERROR_CODES.CANCELLED }
+    if (activeCache && now() - activeCache.at < ACTIVE_TTL_MS) return { active: activeCache.map }
     const controller = new AbortController()
     let timedOut = false
     let cancelled = false
@@ -510,8 +545,9 @@ export function createOpencodeAccounts({
     work.catch(() => {})
     try {
       const response = await Promise.race([work, timeoutPromise])
-      if (response && response.timeout) return { code: ERROR_CODES.TIMEOUT }
+      // Cancellation wins even when a timeout and an abort land together.
       if (cancelled || signal?.aborted) return { code: ERROR_CODES.CANCELLED }
+      if (response && response.timeout) return { code: ERROR_CODES.TIMEOUT }
       const status = typeof response?.status === 'number' ? response.status : undefined
       if (response?.ok === false || (status !== undefined && status >= 400)) {
         return { code: status === 401 || status === 403 ? ERROR_CODES.AUTH_FAILED : ERROR_CODES.SPAWN_FAILED }
@@ -520,7 +556,9 @@ export function createOpencodeAccounts({
       if (typeof response?.json === 'function') payload = await response.json()
       else if (typeof response?.text === 'function') payload = JSON.parse(await response.text())
       else payload = response
-      return { active: activeById(payload) }
+      const map = activeById(payload)
+      activeCache = { at: now(), map }
+      return { active: map }
     } catch (error) {
       if (cancelled || signal?.aborted || error?.name === 'AbortError') return { code: ERROR_CODES.CANCELLED }
       if (timedOut) return { code: ERROR_CODES.TIMEOUT }
@@ -534,12 +572,13 @@ export function createOpencodeAccounts({
   function rowFor(integration, connection, activeMap, selectedIds) {
     const isEnv = connection.type === 'env'
     const id = `${PROVIDER}:${connection.credentialId}`
+    const status = accountStatusOf(connection.status, connection.authType)
     const row = {
       id,
       provider: PROVIDER,
       label: connection.label,
       authType: connection.authType,
-      status: connection.status,
+      status,
       bindingKind: isEnv ? 'unknown' : 'opencodeCredential',
       activeScope: PROVIDERS.opencode.activeScope,
       selected: false,
@@ -560,7 +599,7 @@ export function createOpencodeAccounts({
         credentialId: connection.credentialId,
       }
     }
-    const detail = statusDetailOf(connection.status)
+    const detail = statusDetailOf(status)
     if (detail) row.statusDetail = detail
 
     let active = connection.active
@@ -670,7 +709,7 @@ export function createOpencodeAccounts({
       warnings,
       errors: [],
       checkedAt,
-      code: ERROR_CODES.OK,
+      code: accounts.length > 0 ? ERROR_CODES.OK : ERROR_CODES.EMPTY,
     }
   }
 
@@ -707,10 +746,10 @@ export function createOpencodeAccounts({
   }
 
   /**
-   * Report one row's status in the small read-only vocabulary. Callers may pass
-   * a row from `listAccounts`, a registry row, an id, or a cached `accounts`
-   * array. An expired OAuth token is not inferred; only an explicit
-   * `needs_auth` status can produce `needs-sign-in`.
+   * Report one row's status in the S0 `ACCOUNT_STATUS` vocabulary. Callers may
+   * pass a row from `listAccounts`, a registry row, an id, or a cached
+   * `accounts` array. An expired OAuth token is not inferred; only an explicit
+   * `needs_auth` status can produce `signed-out`.
    *
    * @param {{route?: object|string, account?: object|string, accountId?: string, accounts?: object|object[], signal?: AbortSignal}} [input]
    */
@@ -720,7 +759,8 @@ export function createOpencodeAccounts({
     let account = resolveAccount(args)
     let code
 
-    const suppliedStatus = account && typeof account.status === 'string' && Object.values(STATUS).includes(account.status)
+    const suppliedStatus = account && typeof account.status === 'string'
+      && (STATUS_VALUES.has(account.status) || ACCOUNT_STATUS_VALUES.has(account.status))
       ? account.status
       : undefined
     if (!suppliedStatus) {
@@ -732,7 +772,7 @@ export function createOpencodeAccounts({
       if (listed.status === 'error') {
         return {
           provider: PROVIDER,
-          status: STATUS.unknown,
+          status: 'unknown',
           statusDetail: 'OpenCode credential status is unknown',
           detail: 'OpenCode credential status is unknown',
           accountId: account?.id,
@@ -753,7 +793,7 @@ export function createOpencodeAccounts({
     if (!account) {
       return {
         provider: PROVIDER,
-        status: STATUS.unknown,
+        status: 'unknown',
         statusDetail: 'No matching OpenCode credential was found',
         detail: 'No matching OpenCode credential was found',
         checkedAt,
@@ -761,21 +801,30 @@ export function createOpencodeAccounts({
       }
     }
 
-    const status = Object.values(STATUS).includes(account.status) ? account.status : STATUS.unknown
-    const detail = statusDetailOf(status) ?? account.statusDetail ?? ''
-    if (status === STATUS.unknown && !account.statusDetail && account.method) {
+    const status = normalizedAccountStatus(account.status, account.authType)
+    const detail = redactAccountText(statusDetailOf(status, account.statusDetail) ?? '')
+    if (status === 'unknown' && !account.statusDetail && account.method) {
       code = ERROR_CODES.PARSE_CHANGED
     }
+    const projected = projectAccountView(account, {
+      selected: account.selected === true,
+      status,
+      statusDetail: detail,
+      activeScope: account.activeScope,
+      inUseBySessions: account.inUseBySessions,
+      readOnlyReason: account.readOnlyReason,
+    })
     return {
       provider: PROVIDER,
       status,
-      statusDetail: detail,
+      ...(detail !== '' ? { statusDetail: detail } : {}),
       detail,
       accountId: account.id,
       credentialId: account.credentialId,
       checkedAt,
       ...(code ? { code, error: { code, message: 'OpenCode credential status is unknown' } } : {}),
-      account,
+      // Never echo the caller's raw row: only the AccountView allowlist crosses.
+      ...(projected ? { account: projected } : {}),
     }
   }
 
