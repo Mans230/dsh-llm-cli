@@ -4,6 +4,29 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Provider links: each CLI signs in and out with its own commands, and its
+  account surface lists the links it supports. Codex plan and Claude plan are
+  the default links where supported; Hermes adds Nous Portal, and OpenCode adds
+  OpenCode Go / Go Plus.
+- Per-link sign-out that removes only the selected link's credential, never
+  another link's.
+- Optional provider routes: OpenCode, OMP, and Hermes run with no provider link
+  and report "No provider linked — free/configured models" instead of "Signed
+  out".
+- Per-link live quota with a short cache. An unavailable probe keeps the link
+  in place with a note rather than hiding it.
+- The five CLI account research docs and the provider-links design doc under
+  `docs/superpowers/specs/`.
+
+### Changed
+
+- README documents provider links and sign-out. The implementation lands in the
+  stacked feature PRs that follow this documentation base.
+
 ## [0.8.7]
 
 ### Added

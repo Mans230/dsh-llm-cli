@@ -7,7 +7,7 @@ import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { SignInManager, buildTools, providerLinks } from '../index.js'
+import { SignInManager, buildTools, createProviderSignoutConfirm, providerLinks } from '../index.js'
 import { mount } from './_harness.mjs'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
 
@@ -99,13 +99,86 @@ let unknownLink
 try { multi.routeFor('omp', 'not-a-link') } catch (error) { unknownLink = error.message }
 assertMatch(unknownLink ?? '', /no provider link "not-a-link"/, 'an unknown link fails clearly')
 
-// 4. The tool surface exposes sign-out per link.
+// 4. The tool surface exposes sign-out per link, but only behind host approval.
 const tools = buildTools(manager)
 const signoutTool = tools.find((tool) => tool.name === 'provider_signout')
 assert(signoutTool, 'provider_signout is registered')
-const toolResult = await signoutTool.execute({ provider: 'grok', link: 'grok-plan' })
-assertMatch(toolResult, /Logged out|Signed out/i, 'the sign-out tool runs the link command')
 assert(tools.some((tool) => tool.name === 'provider_signin' && tool.parameters.properties.link), 'sign-in accepts a link id')
+
+const agent = { session: { header: { origin: 'root' } } }
+const signal = new AbortController().signal
+const signoutCalls = []
+const fakeManager = {
+  async signOut(provider, link) {
+    signoutCalls.push({ provider, link })
+    return { output: 'Logged out.' }
+  },
+}
+const signoutToolWith = (confirm) =>
+  buildTools(fakeManager, confirm).find((tool) => tool.name === 'provider_signout')
+const runSignout = (confirm, options = {}) =>
+  signoutToolWith(confirm).execute(
+    { provider: 'grok', link: 'grok-plan' },
+    { agent: options.agent ?? agent, signal },
+  )
+
+// Approved: the real user-question adapter selects the approve label once.
+const asks = []
+const userQuestions = {
+  async ask(request) {
+    asks.push(request)
+    return { answers: [{ id: request.questions[0].id, selected: ['Sign out'] }] }
+  },
+}
+const approved = await runSignout(createProviderSignoutConfirm(userQuestions))
+assertMatch(approved, /Logged out/i, 'an approved sign-out runs the link command')
+assertEqual(signoutCalls.length, 1, 'an approved sign-out removes the credential once')
+assertEqual(signoutCalls[0].link, 'grok-plan', 'the approved sign-out keeps the requested link')
+assertEqual(asks.length, 1, 'the tool asks one approval question')
+assertEqual(asks[0].agent, agent, 'the question is routed to the invoking agent')
+assertEqual(asks[0].signal, signal, 'the tool forwards the execution signal')
+assertEqual(asks[0].questions[0].intent.kind, 'approval', 'the question is an approval card')
+assertEqual(asks[0].questions[0].intent.approve, 'Sign out', 'the approve label is explicit')
+
+// Rejected: no signOut call, and the model gets an actionable cancellation.
+const rejected = await runSignout(createProviderSignoutConfirm({
+  async ask(request) {
+    return { answers: [{ id: request.questions[0].id, selected: ['Cancel'] }] }
+  },
+}))
+assertMatch(rejected, /Sign-out cancelled/i, 'a rejected sign-out explains the cancellation')
+assertMatch(rejected, /ask the user to approve/i, 'the refusal tells the model how to proceed')
+assertEqual(signoutCalls.length, 1, 'a rejected sign-out removes nothing')
+
+// A subagent caller is refused before the question is ever asked.
+const subagentAsks = []
+const subagent = { session: { header: { origin: 'subagent' } } }
+const subagentResult = await runSignout(createProviderSignoutConfirm({
+  async ask(request) {
+    subagentAsks.push(request)
+    return { answers: [{ id: request.questions[0].id, selected: ['Sign out'] }] }
+  },
+}), { agent: subagent })
+assertMatch(subagentResult, /Sign-out cancelled/i, 'a subagent sign-out is refused')
+assertEqual(subagentAsks.length, 0, 'a subagent never reaches the approval UI')
+assertEqual(signoutCalls.length, 1, 'a subagent sign-out removes nothing')
+
+// A host without the user-question service refuses rather than removing anything.
+const missingService = await runSignout(createProviderSignoutConfirm(undefined))
+assertMatch(missingService, /Sign-out cancelled/i, 'a missing userQuestions service fails closed')
+assertEqual(signoutCalls.length, 1, 'a missing service removes nothing')
+
+// A throwing approval backend fails closed.
+const throwing = await runSignout(createProviderSignoutConfirm({
+  async ask() { throw new Error('approval unavailable') },
+}))
+assertMatch(throwing, /Sign-out cancelled/i, 'a failing approval request fails closed')
+assertEqual(signoutCalls.length, 1, 'a failing approval request removes nothing')
+
+// A human who never answers fails closed too.
+const timedOut = await runSignout(createProviderSignoutConfirm({ ask: () => new Promise(() => {}) }, 10))
+assertMatch(timedOut, /Sign-out cancelled/i, 'a timed-out approval fails closed')
+assertEqual(signoutCalls.length, 1, 'a timed-out approval removes nothing')
 
 // 5. Route facts expose the link and keep the free/optional contract.
 const mounted = mount({
@@ -147,4 +220,49 @@ assertEqual(linked.status, 200, 'the setup link action is accepted')
 assertEqual(JSON.parse(linked.body).signedIn, true, 'an already signed-in link is reused')
 const unlinked = await call(action, { method: 'POST', token: view.actionToken, body: JSON.stringify({ provider: 'grok', action: 'unlink', link: 'grok-plan' }) })
 assertEqual(unlinked.status, 400, 'an unknown route cannot be unlinked')
+// 7. Route facts never copy link argv. An owner can put a flag/secret in a
+// route override; `/llm-cli/usage.json` readers must not see it.
+const routeSecret = 'route-override-secret-9d1f'
+const secretMount = mount({
+  dashboardToken: 's'.repeat(32),
+  providers: {
+    grok: false,
+    codex: false,
+    omp: false,
+    hermes: false,
+    opencode: {
+      bin: process.execPath,
+      statusArgs: ['-e', "console.log('OpenCode  Personal  stored')"],
+      readModels: () => [],
+      links: [{
+        id: 'secret-link',
+        label: 'Secret link',
+        provider: 'opencode',
+        kind: 'api-key',
+        default: true,
+        note: 'A test link with a secret argv.',
+        quota: 'opencode',
+        loginArgs: ['auth', 'login', 'opencode', '--token', routeSecret],
+        statusArgs: ['auth', 'list', '--token', routeSecret],
+      }],
+    },
+  },
+})
+const secretFacts = await secretMount.adapter.routeFacts()
+const secretRoute = secretFacts.find((route) => route.id === 'opencode')
+assertEqual(secretRoute.links?.[0]?.id, 'secret-link', 'route facts still expose the safe link fields')
+assert(!('loginArgs' in secretRoute.links[0]) && !('statusArgs' in secretRoute.links[0]), 'route facts omit link argv entirely')
+assert(!JSON.stringify(secretFacts).includes(routeSecret), 'route facts never echo a secret-bearing override')
+const usageJson = secretMount.webRoutes.find((route) => route.path === '/llm-cli/usage.json')
+assert(usageJson, 'the usage.json route is registered')
+const usageResponse = { status: 0, body: '', writeHead(code) { this.status = code }, end(value) { this.body = String(value) } }
+await usageJson.handler({
+  url: '/llm-cli/usage.json',
+  method: 'GET',
+  headers: {},
+  socket: { remoteAddress: '127.0.0.1' },
+}, usageResponse)
+assertEqual(usageResponse.status, 200, 'usage.json renders for a local reader')
+assert(!usageResponse.body.includes(routeSecret), 'usage.json never echoes a secret-bearing override')
+
 console.log('ok  provider-links.test')

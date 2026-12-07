@@ -41,6 +41,7 @@
     "LICENSE",
     "dist",
     "src/command-bridge",
+    "src/provider-quota.js",
     "THIRD-PARTY-NOTICES.md"
   ],
   "scripts": {
