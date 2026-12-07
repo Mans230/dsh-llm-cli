@@ -4,9 +4,9 @@
  * route-level selection. Uses a real temp directory so the on-disk format is
  * exercised, not just the in-memory map.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, parse, sep } from 'node:path'
+import { basename, dirname, join, parse, sep } from 'node:path'
 import { assert, assertEqual } from './_assert.mjs'
 import { createAccountRegistry, normalizeRegistry, validateBindingPath } from '../src/accounts/registry.js'
 
@@ -104,6 +104,22 @@ try {
     )
   }
 
+  // B2: the real merge case — two instances constructed before the file exists,
+  // with no intervening read between the first write and the second mutation.
+  // Dropping the load-before-write in mutate() must fail this.
+  {
+    const file = fileFor('siblings-no-read')
+    const first = createAccountRegistry({ file, profileRoot, now: () => 10 })
+    const second = createAccountRegistry({ file, profileRoot, now: () => 20 })
+    await first.upsert(codexAccount('codex:no-read-first'))
+    await second.upsert(codexAccount('codex:no-read-second'))
+    assertEqual(
+      first.list().map((row) => row.id),
+      ['codex:no-read-first', 'codex:no-read-second'],
+      'a mutation reloads before writing, so neither sibling clobbers the other',
+    )
+  }
+
   // Concurrent mutations in one process are serialized, not lost.
   {
     const { registry } = makeRegistry('mutex')
@@ -117,18 +133,81 @@ try {
     assertEqual(registry.list().length, 8, 'every concurrent upsert survives')
   }
 
-  // Corrupt JSON degrades to empty, flags degraded, and repairs on next write.
+  // B1: a corrupt registry is read-only. Reads are empty + degraded, mutations
+  // refuse, and the original bytes are untouched until reset() quarantines it.
   {
     const file = fileFor('corrupt')
-    writeFileSync(file, '{"accounts": [ this is not json')
+    const original = '{"accounts": [ this is not json'
+    writeFileSync(file, original)
     const warnings = []
     const registry = createAccountRegistry({ file, profileRoot, logger: { warn: (message) => warnings.push(message) } })
     assertEqual(registry.degraded, true, 'corrupt parse sets degraded')
+    assertEqual(registry.degradedReason, 'corrupt', 'the corrupt reason is reported')
     assertEqual(registry.list(), [], 'corrupt parse serves an empty registry')
-    assert(warnings.some((message) => message.includes('empty registry')), 'corrupt parse warns without values')
-    await registry.upsert(codexAccount('codex:repaired'))
-    assertEqual(registry.degraded, false, 'a successful write clears degraded')
-    assertEqual(JSON.parse(readFileSync(file, 'utf8')).accounts.length, 1, 'the repaired file is valid v1')
+    assert(warnings.some((message) => message.includes('corrupt')), 'corrupt parse warns without values')
+    await assertCode(
+      'REGISTRY_DEGRADED',
+      () => registry.upsert(codexAccount('codex:blocked')),
+      'upsert refuses a degraded registry',
+    )
+    await assertCode(
+      'REGISTRY_DEGRADED',
+      () => registry.remove('codex:absent'),
+      'remove refuses a degraded registry',
+    )
+    assertEqual(readFileSync(file, 'utf8'), original, 'a refused mutation leaves the corrupt bytes unchanged')
+
+    const result = await registry.reset()
+    assertEqual(result.quarantined, true, 'reset quarantines the corrupt file')
+    assertEqual(registry.degraded, false, 'reset clears degraded')
+    assertEqual(registry.list(), [], 'reset starts from an empty registry')
+    const quarantines = readdirSync(dir).filter((name) => name.startsWith(`${basename(file)}.corrupt-`))
+    assertEqual(quarantines.length, 1, 'exactly one quarantine sibling exists')
+    assertEqual(readFileSync(join(dir, quarantines[0]), 'utf8'), original, 'the quarantine keeps the original bytes')
+    await registry.upsert(codexAccount('codex:after-reset'))
+    assertEqual(JSON.parse(readFileSync(file, 'utf8')).accounts.length, 1, 'a post-reset write is valid v1')
+  }
+
+  // A future-version file is refused on write, not silently downgraded.
+  {
+    const file = fileFor('future')
+    const original = JSON.stringify({ version: 2, accounts: [], selection: {} })
+    writeFileSync(file, original)
+    const registry = createAccountRegistry({ file, profileRoot })
+    assertEqual(registry.degraded, true, 'unknown schema version sets degraded')
+    assertEqual(registry.degradedReason, 'version', 'the version reason is reported')
+    assertEqual(registry.list(), [], 'unknown schema version serves empty')
+    await assertCode(
+      'REGISTRY_DEGRADED',
+      () => registry.upsert(codexAccount('codex:blocked')),
+      'a future-version registry refuses writes',
+    )
+    await assertCode(
+      'REGISTRY_DEGRADED',
+      () => registry.remove('codex:absent'),
+      'a future-version registry refuses a no-op removal too',
+    )
+    assertEqual(readFileSync(file, 'utf8'), original, 'the future-version bytes are untouched')
+    const result = await registry.reset()
+    assertEqual(result.quarantined, true, 'reset can quarantine a future-version file')
+    assertEqual(JSON.parse(readFileSync(file, 'utf8')).version, 1, 'reset writes a fresh v1')
+  }
+
+  // Unreadable is not missing: a directory at the registry path degrades and is
+  // never overwritten by a later write.
+  {
+    const file = fileFor('unreadable')
+    mkdirSync(file)
+    const registry = createAccountRegistry({ file, profileRoot })
+    assertEqual(registry.degraded, true, 'an unreadable path sets degraded')
+    assertEqual(registry.degradedReason, 'unreadable', 'the unreadable reason is reported')
+    assertEqual(registry.list(), [], 'an unreadable path serves an empty registry')
+    await assertCode(
+      'REGISTRY_DEGRADED',
+      () => registry.remove('codex:absent'),
+      'an unreadable registry refuses mutations',
+    )
+    assert(statSync(file).isDirectory(), 'the unreadable path is not replaced by a file')
   }
 
   // External corruption after a valid load is observed through reads.
@@ -141,13 +220,24 @@ try {
     assertEqual(registry.degraded, true, 'external corruption sets degraded')
   }
 
-  // Unsupported future schema degrades instead of being rewritten.
+  // External deletion is observed and is not resurrected by a read.
   {
-    const file = fileFor('future')
-    writeFileSync(file, JSON.stringify({ version: 2, accounts: [] }))
+    const { registry, file } = makeRegistry('external-delete')
+    await registry.upsert(codexAccount('codex:deleted'))
+    await registry.select('codex', 'codex:deleted')
+    rmSync(file)
+    assertEqual(registry.list(), [], 'a sibling deletion is observed by list')
+    assertEqual(registry.get('codex:deleted'), undefined, 'a sibling deletion is observed by get')
+    assertEqual(registry.selection('codex'), undefined, 'a sibling deletion is observed by selection')
+    assert(!existsSync(file), 'a read does not recreate a deleted registry')
+  }
+
+  // The constructor does not create a missing registry file.
+  {
+    const file = fileFor('no-create')
     const registry = createAccountRegistry({ file, profileRoot })
-    assertEqual(registry.degraded, true, 'unknown schema version sets degraded')
-    assertEqual(registry.list(), [], 'unknown schema version serves empty')
+    assertEqual(registry.list(), [], 'a missing registry is empty')
+    assert(!existsSync(file), 'constructing a registry does not write')
   }
 
   // Binding paths: traversal, relative, roots, profile root, default homes and
@@ -164,6 +254,8 @@ try {
       { kind: 'codexHome', codexHome: parse(profileRoot).root },
       { kind: 'codexHome', codexHome: outside },
       { kind: 'codexHome', codexHome: join(profileRoot, '.codex') },
+      { kind: 'codexHome', codexHome: join(profileRoot, '.codex', 'work') },
+      { kind: 'codexHome', codexHome: join(profileRoot, '.codex', 'sessions', '2026') },
       { kind: 'codexHome', codexHome: mixed },
       { kind: 'grokHome', grokHome: homeFor('provider-mismatch') },
     ]
@@ -192,6 +284,18 @@ try {
     await registry.upsert(codexAccount('codex:good'))
     assertEqual(registry.get('codex:good').binding.kind, 'codexHome', 'a profile-inside home is accepted')
 
+    // Provider/id prefix and provider/binding-kind mismatches are refused.
+    await assertCode(
+      'INVALID_INPUT',
+      () => registry.upsert({ ...codexAccount('codex:wrong'), id: 'grok:wrong' }),
+      'an id from another provider is refused',
+    )
+    await assertCode(
+      'INVALID_INPUT',
+      () => registry.upsert({ ...codexAccount('codex:wrong-kind'), binding: { kind: 'grokHome', grokHome: homeFor('wrong-kind') } }),
+      'a binding kind from another provider is refused',
+    )
+
     // An explicit accountsRoot allowlist accepts an outside-profile home.
     const allowedRoot = join(dir, 'allowed-root')
     mkdirSync(allowedRoot, { recursive: true })
@@ -219,6 +323,16 @@ try {
     assertEqual(validateBindingPath(good, { profileRoot }), good, 'validator returns the canonical path')
     assertEqual(validateBindingPath('nope', { profileRoot }), undefined, 'validator rejects relative paths')
     assertEqual(validateBindingPath(parse(profileRoot).root, { profileRoot }), undefined, 'validator rejects a filesystem root')
+    assertEqual(
+      validateBindingPath(join(profileRoot, '.codex', 'work'), { profileRoot }),
+      undefined,
+      'validator rejects a binding under the host default home',
+    )
+    assertEqual(
+      validateBindingPath(join(profileRoot, '.grok', 'sessions'), { profileRoot }),
+      undefined,
+      'validator rejects a binding under the grok default home',
+    )
   }
 
   // Win32 alias spellings that Win32 itself resolves to a host default home are
@@ -244,6 +358,16 @@ try {
       validateBindingPath('C:\\Users\\me\\homes\\.codex-2', winOptions),
       'C:\\Users\\me\\homes\\.codex-2',
       'a sibling home in a subdirectory is accepted',
+    )
+    assertEqual(
+      validateBindingPath('C:\\Users\\me\\homes~1\\.codex-work', winOptions),
+      'C:\\Users\\me\\homes~1\\.codex-work',
+      'an intermediate ~<digit> segment is not treated as a final short name',
+    )
+    assertEqual(
+      validateBindingPath('C:\\Users\\me\\.codex-work~1', winOptions),
+      undefined,
+      'a final ~<digit> short-name segment is refused',
     )
   }
 
@@ -363,6 +487,46 @@ try {
     assertEqual(await registry.remove('codex:missing'), false, 'removing an unknown id returns false')
   }
 
+  // M4: a no-op removal does not rewrite the file; updatedAt never goes back.
+  {
+    const { registry, file } = makeRegistry('no-op-remove')
+    await registry.upsert(codexAccount('codex:keep'))
+    const before = readFileSync(file, 'utf8')
+    assertEqual(await registry.remove('codex:absent'), false, 'an unknown removal returns false')
+    assertEqual(readFileSync(file, 'utf8'), before, 'a no-op removal leaves the bytes untouched')
+
+    const first = registry.get('codex:keep')
+    const updated = await registry.upsert({ ...codexAccount('codex:keep'), updatedAt: 5 })
+    assertEqual(updated.updatedAt, first.updatedAt, 'a stale caller updatedAt cannot move the clock backwards')
+    assert(updated.updatedAt >= 1000, 'updatedAt stays at the later value')
+  }
+
+  // The reserved `:default` id cannot be persisted, so list + synthesis cannot
+  // produce duplicate default rows.
+  {
+    const { registry } = makeRegistry('reserved-default')
+    await assertCode(
+      'INVALID_INPUT',
+      () => registry.upsert(codexAccount('codex:default')),
+      'a persisted reserved default id is refused',
+    )
+    assertEqual(registry.list(), [], 'the reserved id was not added')
+    const defaults = registry.synthesizeDefaults(['codex'])
+    assertEqual(defaults.map((row) => row.id), ['codex:default'], 'only synthesis may emit the default id')
+  }
+
+  // A fixed `.tmp` sentinel is unrelated to the unique per-writer temp name.
+  {
+    const { registry, file } = makeRegistry('unique-temp')
+    const sentinel = `${file}.tmp`
+    writeFileSync(sentinel, 'sentinel')
+    await registry.upsert(codexAccount('codex:temp'))
+    assertEqual(readFileSync(sentinel, 'utf8'), 'sentinel', 'a pre-existing fixed-name temp is not touched')
+    const temps = readdirSync(dir).filter((name) => name.startsWith(`${basename(file)}.`) && name.endsWith('.tmp'))
+    assertEqual(temps, [`${basename(file)}.tmp`], 'the writer leaves only the planted sentinel')
+    assertEqual(JSON.parse(readFileSync(file, 'utf8')).accounts.length, 1, 'the target file is valid')
+  }
+
   // A hand-edited selection that names no persisted row is dropped on load;
   // the synthesized default route stays selectable without a row.
   {
@@ -379,6 +543,47 @@ try {
     assertEqual(registry.selection('codex'), undefined, 'a dangling selection is cleared on load')
     assertEqual(registry.selection('grok'), 'grok:default', 'a synthesized default selection survives')
     assertEqual(registry.selection('omp'), undefined, 'a dangling selection without a default is cleared')
+  }
+
+  // M8: a selection naming a row dropped by the cap or an invalid binding is
+  // reconciled away on load, never left as a ghost id.
+  {
+    const file = fileFor('selection-cap')
+    const rows = []
+    for (let index = 0; index < 65; index += 1) {
+      rows.push(codexAccount(`codex:selcap${index}`, {
+        binding: { kind: 'codexHome', codexHome: homeFor(`selcap${index}`) },
+      }))
+    }
+    writeFileSync(file, JSON.stringify({ version: 1, accounts: rows, selection: { codex: 'codex:selcap64' } }))
+    const registry = createAccountRegistry({ file, profileRoot })
+    assertEqual(registry.list('codex').length, 64, 'the cap keeps the first 64 rows')
+    assertEqual(registry.selection('codex'), undefined, 'a selection of a cap-dropped row is cleared')
+  }
+  {
+    const file = fileFor('selection-invalid')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        accounts: [
+          {
+            id: 'codex:invalid',
+            provider: 'codex',
+            label: 'Invalid',
+            binding: { kind: 'mystery' },
+            authType: 'oauth',
+            createdAt: 1,
+            updatedAt: 1,
+            source: 'manual',
+          },
+        ],
+        selection: { codex: 'codex:invalid' },
+      }),
+    )
+    const registry = createAccountRegistry({ file, profileRoot })
+    assertEqual(registry.list(), [], 'the invalid binding row is dropped')
+    assertEqual(registry.selection('codex'), undefined, 'a selection of an invalid-binding row is cleared')
   }
 
   // `apiKey: true` is a documented marker honored by bindingEnv, so it must
@@ -414,6 +619,31 @@ try {
 
     const viaMap = registry.synthesizeDefaults({ codex: {}, grok: false, omp: {} })
     assertEqual(viaMap.map((row) => row.id), ['codex:default', 'omp:default'], 'a route map excludes disabled routes')
+
+    // Providers that already have an explicit row get no synthesized default;
+    // null/false/disabled routes and null array entries are disabled.
+    await registry.upsert(codexAccount('codex:explicit'))
+    assertEqual(
+      registry.synthesizeDefaults(['codex', 'grok']).map((row) => row.id),
+      ['grok:default'],
+      'a provider with explicit rows does not also synthesize a default',
+    )
+    assertEqual(
+      registry.synthesizeDefaults({ codex: {}, grok: null, omp: false, hermes: { enabled: false } }).map((row) => row.id),
+      [],
+      'null/false/disabled routes are excluded',
+    )
+    assertEqual(
+      registry.synthesizeDefaults(['grok', null, false]).map((row) => row.id),
+      ['grok:default'],
+      'null/false array entries are disabled',
+    )
+    const merged = [...registry.list('codex'), ...registry.synthesizeDefaults(['codex'])]
+    assertEqual(
+      merged.filter((row) => row.id === 'codex:default').length,
+      0,
+      'list plus synthesis never duplicates a default for a provider with rows',
+    )
   }
 
   // Version-absent files migrate to the v1 envelope idempotently.

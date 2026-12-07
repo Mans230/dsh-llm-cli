@@ -9,6 +9,7 @@
  * before every read or write. A corrupt file degrades to an empty registry and
  * sets `degraded`, because an empty file is today's single-account behavior.
  */
+import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -16,6 +17,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -215,7 +217,8 @@ export function validateBindingPath(value, options = {}) {
   // short names are covered by the realpath comparison below.
   if (platform === 'win32') {
     if (win32ComparisonKey(trimmed) === undefined) return undefined
-    if (/~\d/.test(finalSegmentOf(trimmed))) return undefined
+    // Tail-anchored on the final segment: an 8.3 short name ends in `~<digit>`.
+    if (/~\d+$/.test(finalSegmentOf(trimmed))) return undefined
   }
   const resolved = api.resolve(trimmed)
   // A filesystem root (POSIX `/`, Windows `C:\`, UNC share root) has no parent.
@@ -228,7 +231,12 @@ export function validateBindingPath(value, options = {}) {
   }
   if (!inside) return undefined
   for (const name of ['.grok', '.codex']) {
-    if (samePath(resolved, api.join(profileRoot, name), platform)) return undefined
+    const defaultHome = api.join(profileRoot, name)
+    if (samePath(resolved, defaultHome, platform)) return undefined
+    // A binding *under* the default home is also the host default's data
+    // (`~/.codex/sessions`), so it must not be representable as a separate
+    // removable account either.
+    if (isWithin(resolved, defaultHome, platform)) return undefined
   }
   // Win32 also resolves a path through reparse points and case/alias folding
   // that the lexical checks cannot see. Re-check only when the target exists
@@ -240,7 +248,9 @@ export function validateBindingPath(value, options = {}) {
       if (realProfileRoot !== undefined && samePath(real, realProfileRoot, platform)) return undefined
       for (const name of ['.grok', '.codex']) {
         const realDefault = realDirectoryPath(api.join(profileRoot, name))
-        if (realDefault !== undefined && samePath(real, realDefault, platform)) return undefined
+        if (realDefault === undefined) continue
+        if (samePath(real, realDefault, platform)) return undefined
+        if (isWithin(real, realDefault, platform)) return undefined
       }
     }
   }
@@ -308,6 +318,9 @@ function normalizeAccountRow(raw, context) {
   const provider = raw.provider
   const prefix = `${provider}:`
   if (!id.startsWith(prefix) || id.length === prefix.length) return { error: 'invalid' }
+  // `<provider>:default` is synthesized in memory, never persisted. Allowing it
+  // would duplicate the default row on every list+defaults merge.
+  if (id.endsWith(':default')) return { error: 'reserved' }
   const label = cleanLabel(raw.label)
   if (!label) return { error: 'invalid' }
   const bindingResult = normalizeBinding(raw.binding, context)
@@ -346,7 +359,8 @@ function normalizeSelection(raw, accounts) {
     if (!isProviderId(provider)) continue
     const id = cleanText(value)
     if (!id || !id.startsWith(`${provider}:`) || id.length === provider.length + 1) continue
-    if (id !== `${provider}:default` && !known.has(id)) continue
+    const isDefault = id === `${provider}:default`
+    if (!isDefault && !known.has(id)) continue
     selection[provider] = id
   }
   return selection
@@ -474,6 +488,8 @@ export function createAccountRegistry({
   /** @type {Partial<Record<string, string>>} */
   let selection = {}
   let degraded = false
+  /** @type {'corrupt'|'shape'|'version'|'unreadable'|null} */
+  let degradedReason = null
   let migrationNeeded = false
   /** @type {string|undefined} */
   let signature
@@ -481,10 +497,13 @@ export function createAccountRegistry({
   const statBase = () => {
     try {
       const stat = statSync(target, { bigint: true, throwIfNoEntry: false })
-      if (!stat) return { key: 'missing', size: 0n }
-      return { key: `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`, size: stat.size }
-    } catch {
-      return { key: 'missing', size: 0n }
+      if (!stat) return { key: 'missing', size: 0n, unavailable: true }
+      return { key: `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`, size: stat.size, unavailable: false }
+    } catch (error) {
+      // ENOENT is a normal empty registry; EACCES/EBUSY/EISDIR mean the file is
+      // there but unreadable and must never be treated as safe to overwrite.
+      if (error?.code === 'ENOENT') return { key: 'missing', size: 0n, unavailable: true }
+      return { key: 'unreadable', size: 0n, unavailable: true }
     }
   }
 
@@ -496,7 +515,7 @@ export function createAccountRegistry({
 
   const currentSignature = () => {
     const base = statBase()
-    if (base.key === 'missing') return 'missing'
+    if (base.unavailable) return base.key
     try {
       return signatureOf(base, readFileSync(target, 'utf8'))
     } catch {
@@ -509,19 +528,28 @@ export function createAccountRegistry({
     accounts: accounts.map(cloneRow),
     selection: { ...selection },
     degraded,
+    degradedReason,
   })
 
   const load = () => {
     degraded = false
+    degradedReason = null
     migrationNeeded = false
     const base = statBase()
     let text
     try {
       text = readFileSync(target, 'utf8')
-    } catch {
+    } catch (error) {
       accounts = []
       selection = {}
       signature = base.key
+      // ENOENT is today's empty-registry behavior. Anything else is a file we
+      // must not overwrite: degrade read-only until an explicit reset().
+      if (error?.code !== 'ENOENT') {
+        degraded = true
+        degradedReason = 'unreadable'
+        logger?.warn?.('accounts: registry is unreadable; using an empty registry')
+      }
       return snapshot()
     }
     // Sign before parsing so a corrupt file is not re-read on every get().
@@ -533,13 +561,15 @@ export function createAccountRegistry({
       accounts = []
       selection = {}
       degraded = true
-      logger?.warn?.('accounts: registry unreadable; using an empty registry')
+      degradedReason = 'corrupt'
+      logger?.warn?.('accounts: registry is corrupt; using an empty registry')
       return snapshot()
     }
     if (!isPlainObject(parsed)) {
       accounts = []
       selection = {}
       degraded = true
+      degradedReason = 'shape'
       logger?.warn?.('accounts: registry is not an object; using an empty registry')
       return snapshot()
     }
@@ -547,6 +577,7 @@ export function createAccountRegistry({
       accounts = []
       selection = {}
       degraded = true
+      degradedReason = 'version'
       logger?.warn?.('accounts: unsupported registry version; using an empty registry')
       return snapshot()
     }
@@ -580,18 +611,30 @@ export function createAccountRegistry({
       selection: { ...selection },
     }
     const text = `${JSON.stringify(payload, null, 2)}\n`
-    const temp = `${target}.tmp`
-    writeFileSync(temp, text, { mode: 0o600 })
+    // A unique temp per writer: two processes must never write the same temp
+    // path, even though the final rename is last-write-wins.
+    const temp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
     try {
-      chmodSync(temp, 0o600)
-    } catch {
-      // Best effort on platforms without POSIX modes.
+      writeFileSync(temp, text, { mode: 0o600 })
+      try {
+        chmodSync(temp, 0o600)
+      } catch {
+        // Best effort on platforms without POSIX modes.
+      }
+      renameSync(temp, target)
+    } catch (error) {
+      try {
+        rmSync(temp, { force: true })
+      } catch {
+        // The rename may already have consumed the temp file.
+      }
+      throw error
     }
-    renameSync(temp, target)
     const base = statBase()
     signature = base.key === 'missing' ? 'unknown' : signatureOf(base, text)
     // A successful save replaced whatever was on disk with a valid document.
     degraded = false
+    degradedReason = null
   }
 
   const reloadIfChanged = () => {
@@ -603,9 +646,18 @@ export function createAccountRegistry({
   const mutate = (fn) =>
     withRegistryLock(lockKey, () => {
       load()
-      const result = fn()
-      save()
-      return result
+      // A corrupt, future-version or unreadable file is read-only. Writing the
+      // normalized empty state over it would silently destroy every mapping;
+      // the caller must reset() (quarantine) first.
+      if (degraded) {
+        throw new AccountError(
+          ERROR_CODES.REGISTRY_DEGRADED,
+          'account registry is degraded; reset it before mutating',
+        )
+      }
+      const outcome = fn()
+      if (outcome.changed) save()
+      return outcome.value
     })
 
   const validateId = (id) => {
@@ -624,9 +676,48 @@ export function createAccountRegistry({
     /** Absolute registry path (host-only information; never send remotely). */
     file: target,
 
-    /** True after a parse/version failure degraded the registry to empty. */
+    /** True after a parse/version/unreadable failure degraded the registry. */
     get degraded() {
       return degraded
+    },
+
+    /** Reason for the degraded state, or null when the registry is healthy. */
+    get degradedReason() {
+      return degradedReason
+    },
+
+    /**
+     * Quarantine the current file (if any) and start from an empty v1 registry.
+     * The only way out of a degraded/read-only state; explicit by design.
+     *
+     * @returns {Promise<{ok: true, quarantined: boolean}>}
+     */
+    async reset() {
+      return withRegistryLock(lockKey, () => {
+        load()
+        let quarantined = false
+        if (existsSync(target)) {
+          const quarantine = `${target}.corrupt-${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
+          try {
+            renameSync(target, quarantine)
+            quarantined = true
+          } catch (error) {
+            throw new AccountError(
+              ERROR_CODES.REGISTRY_DEGRADED,
+              'could not quarantine the degraded registry',
+              { cause: error },
+            )
+          }
+        }
+        accounts = []
+        selection = {}
+        degraded = false
+        degradedReason = null
+        migrationNeeded = false
+        signature = 'missing'
+        save()
+        return { ok: true, quarantined }
+      })
     },
 
     /** Re-read from disk and return the full snapshot. */
@@ -665,8 +756,13 @@ export function createAccountRegistry({
       if (typeof account.label === 'string' && account.label.length > MAX_LABEL_LENGTH) {
         throw new AccountError(ERROR_CODES.INVALID_INPUT, 'account label is too long')
       }
+      // `<provider>:default` is synthesized, never persisted.
+      if (typeof account.id === 'string' && account.id.endsWith(':default')) {
+        throw new AccountError(ERROR_CODES.INVALID_INPUT, 'reserved account id')
+      }
       return mutate(() => {
-        const normalized = normalizeAccountRow(account, { ...context, nowValue: now() })
+        const nowValue = now()
+        const normalized = normalizeAccountRow(account, { ...context, nowValue })
         if (!normalized.row) {
           throw new AccountError(ERROR_CODES.INVALID_INPUT, 'invalid account row')
         }
@@ -676,10 +772,13 @@ export function createAccountRegistry({
         if (!existing && accounts.filter((row) => row.provider === next.provider).length >= MAX_ACCOUNTS_PER_PROVIDER) {
           throw new AccountError(ERROR_CODES.INVALID_INPUT, 'account limit reached for provider')
         }
+        const requestedUpdatedAt =
+          typeof account.updatedAt === 'number' && Number.isFinite(account.updatedAt) ? account.updatedAt : 0
         const merged = {
           ...next,
           createdAt: existing ? existing.createdAt : next.createdAt,
-          updatedAt: typeof account.updatedAt === 'number' && Number.isFinite(account.updatedAt) ? account.updatedAt : now(),
+          // Never let a caller-supplied stale value move the clock backwards.
+          updatedAt: Math.max(nowValue, existing ? existing.updatedAt : 0, requestedUpdatedAt),
           lastUsedAt:
             typeof account.lastUsedAt === 'number' && Number.isFinite(account.lastUsedAt)
               ? account.lastUsedAt
@@ -691,7 +790,7 @@ export function createAccountRegistry({
         }
         if (index >= 0) accounts[index] = merged
         else accounts.push(merged)
-        return cloneRow(merged)
+        return { changed: true, value: cloneRow(merged) }
       })
     },
 
@@ -706,10 +805,10 @@ export function createAccountRegistry({
       if (!text) throw new AccountError(ERROR_CODES.INVALID_INPUT, 'invalid account id')
       return mutate(() => {
         const index = accounts.findIndex((row) => row.id === text)
-        if (index < 0) return false
+        if (index < 0) return { changed: false, value: false }
         const [removed] = accounts.splice(index, 1)
         if (selection[removed.provider] === removed.id) delete selection[removed.provider]
-        return true
+        return { changed: true, value: true }
       })
     },
 
@@ -728,8 +827,9 @@ export function createAccountRegistry({
       }
       return mutate(() => {
         if (id === null || id === undefined || id === '') {
+          if (selection[provider] === undefined) return { changed: false, value: null }
           delete selection[provider]
-          return null
+          return { changed: true, value: null }
         }
         const text = validateId(id)
         if (!text || !text.startsWith(`${provider}:`)) {
@@ -739,8 +839,9 @@ export function createAccountRegistry({
         if (!isDefault && !accounts.some((row) => row.id === text)) {
           throw new AccountError(ERROR_CODES.INVALID_INPUT, 'unknown account for provider')
         }
+        if (selection[provider] === text) return { changed: false, value: text }
         selection[provider] = text
-        return text
+        return { changed: true, value: text }
       })
     },
 
@@ -757,25 +858,35 @@ export function createAccountRegistry({
     },
 
     /**
-     * In-memory default rows for routes that have no explicit registry row
-     * ("the pre-existing single sign-in"). Never written to disk; selecting one
-     * is what pins it.
+     * In-memory default rows for enabled routes that have no explicit registry
+     * row ("the pre-existing single sign-in"). Never written to disk; selecting
+     * one is what pins it. A `null`/`false`/`{enabled:false}` route is disabled.
      *
-     * @param {Array<string|{provider?: string, id?: string}>|Record<string, unknown>} routes
+     * @param {Array<string|{provider?: string, id?: string, enabled?: boolean}|null|false>|Record<string, unknown>} routes
      * @returns {import('./types.js').AccountRow[]}
      */
     synthesizeDefaults(routes) {
+      reloadIfChanged()
+      const explicitProviders = new Set(accounts.map((row) => row.provider))
       let ids = []
       if (Array.isArray(routes)) {
-        ids = routes.map((route) => (typeof route === 'string' ? route : route?.provider ?? route?.id))
+        ids = routes
+          .filter((route) => route !== null && route !== undefined && route !== false)
+          .filter((route) => !(route && typeof route === 'object' && route.enabled === false))
+          .map((route) => (typeof route === 'string' ? route : route?.provider ?? route?.id))
       } else if (isPlainObject(routes)) {
-        ids = Object.keys(routes).filter((key) => routes[key] !== false && routes[key] !== undefined)
+        ids = Object.keys(routes).filter((key) => {
+          const value = routes[key]
+          if (value === false || value === null || value === undefined) return false
+          if (value && typeof value === 'object' && value.enabled === false) return false
+          return true
+        })
       }
       const stamp = now()
       const seen = new Set()
       const rows = []
       for (const id of ids) {
-        if (!isProviderId(id) || seen.has(id)) continue
+        if (!isProviderId(id) || seen.has(id) || explicitProviders.has(id)) continue
         seen.add(id)
         rows.push({
           id: `${id}:default`,

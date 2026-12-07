@@ -83,6 +83,7 @@ export const ERROR_CODES = Object.freeze({
   CONFLICT: 'CONFLICT',
   POLICY_BLOCKED: 'POLICY_BLOCKED',
   INVALID_INPUT: 'INVALID_INPUT',
+  REGISTRY_DEGRADED: 'REGISTRY_DEGRADED',
 })
 
 /** HTTP mapping used by the future accounts endpoint. */
@@ -100,6 +101,7 @@ export const ERROR_HTTP_STATUS = Object.freeze({
   CONFLICT: 409,
   POLICY_BLOCKED: 200,
   INVALID_INPUT: 400,
+  REGISTRY_DEGRADED: 409,
 })
 
 /** Bounded waits, each inherited from an existing CLI convention. */
@@ -341,7 +343,7 @@ export function isAccountError(error) {
  * @property {string} [statusDetail]
  * @property {{email?: string, planType?: string, workspaceName?: string, principalType?: string}} [identity]
  * @property {Record<string, unknown>} [quota]
- * @property {BindingKind} bindingKind
+ * @property {BindingKind|'unknown'} bindingKind
  * @property {ActiveScope} activeScope
  * @property {boolean} selected
  * @property {number} inUseBySessions
@@ -352,6 +354,7 @@ export function isAccountError(error) {
  * @typedef {Object} BindingEnv
  * @property {Record<string, string>} env environment variables to add
  * @property {string[]} clear environment variable names to remove
+ * @property {string[]} args explicit argv prefix for profile-scoped bindings
  */
 
 /**

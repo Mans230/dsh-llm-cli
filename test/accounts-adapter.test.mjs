@@ -4,7 +4,15 @@
  * filesystem access.
  */
 import { assert, assertEqual } from './_assert.mjs'
-import { GROK_API_KEY_ENV, bindingEnv, projectAccountView, redactAccountText } from '../src/accounts/adapter.js'
+import {
+  AMBIENT_PROFILE_ENV,
+  GROK_API_KEY_ENV,
+  HERMES_PROFILE_ENV,
+  OMP_PROFILE_ENV,
+  bindingEnv,
+  projectAccountView,
+  redactAccountText,
+} from '../src/accounts/adapter.js'
 
 function assertEqualSet(actual, expected, message) {
   assertEqual([...actual].sort(), [...expected].sort(), message)
@@ -13,8 +21,12 @@ function assertEqualSet(actual, expected, message) {
 // The binding env table from the design: only home bindings touch env, and a
 // Grok home clears ambient API-key variables unless it is an API-key account.
 {
-  assertEqual(bindingEnv(undefined), { env: {}, clear: [] }, 'a missing binding is a no-op')
-  assertEqual(bindingEnv({ kind: 'default' }), { env: {}, clear: [] }, 'the default binding adds nothing')
+  assertEqual(bindingEnv(undefined), { env: {}, clear: [], args: [] }, 'a missing binding is a no-op')
+  assertEqual(
+    bindingEnv({ kind: 'default' }),
+    { env: {}, clear: [...AMBIENT_PROFILE_ENV], args: [] },
+    'the default binding clears ambient profile selectors and adds nothing',
+  )
 
   const grok = bindingEnv(
     { kind: 'grokHome', grokHome: 'C:\\Users\\me\\.grok-work' },
@@ -45,14 +57,42 @@ function assertEqualSet(actual, expected, message) {
 
   assertEqual(
     bindingEnv({ kind: 'codexHome', codexHome: 'C:\\Users\\me\\.codex-work' }, { platform: 'win32' }),
-    { env: { CODEX_HOME: 'C:\\Users\\me\\.codex-work' }, clear: [] },
+    { env: { CODEX_HOME: 'C:\\Users\\me\\.codex-work' }, clear: [], args: [] },
     'codexHome sets CODEX_HOME only',
   )
 
-  for (const kind of ['ompCredential', 'opencodeCredential', 'hermesCredential']) {
-    assertEqual(bindingEnv({ kind }), { env: {}, clear: [] }, `${kind} is a no-op at spawn`)
-  }
-  assertEqual(bindingEnv({ kind: 'unknown-kind' }), { env: {}, clear: [] }, 'an unknown binding is a safe no-op')
+  // Credential bindings must not inherit another account's profile selector;
+  // the profile travels as an explicit argv prefix, not a guessed env name.
+  const ompProfile = bindingEnv(
+    { kind: 'ompCredential', providerId: 'openai-codex', credentialId: 7, profile: 'work' },
+    { provider: 'omp' },
+  )
+  assertEqual(ompProfile.env, {}, 'an OMP profile is not written into env')
+  assertEqual(ompProfile.clear, [OMP_PROFILE_ENV], 'an OMP binding clears ambient OMP_PROFILE')
+  assertEqual(ompProfile.args, ['--profile', 'work'], 'an OMP profile is an explicit argv prefix')
+  assert(!JSON.stringify(ompProfile.env).includes('work'), 'the profile name never leaks into env')
+
+  const ompRoot = bindingEnv(
+    { kind: 'ompCredential', providerId: 'openai-codex', credentialId: 7, profile: null },
+    { provider: 'omp' },
+  )
+  assertEqual(ompRoot.args, [], 'a root OMP profile adds no args')
+  assertEqual(ompRoot.clear, [OMP_PROFILE_ENV], 'a root OMP profile still clears the ambient selector')
+
+  const hermesProfile = bindingEnv(
+    { kind: 'hermesCredential', providerId: 'openai-codex', entryId: '8f03ee', profile: 'work' },
+    { provider: 'hermes' },
+  )
+  assertEqual(hermesProfile.env, {}, 'a Hermes profile is not written into env')
+  assertEqualSet(hermesProfile.clear, HERMES_PROFILE_ENV, 'a Hermes binding clears ambient profile selectors')
+  assertEqual(hermesProfile.args, ['-p', 'work'], 'a Hermes profile is an explicit -p prefix')
+
+  assertEqual(
+    bindingEnv({ kind: 'opencodeCredential', integrationId: 'openai', credentialId: 'cred_1' }),
+    { env: {}, clear: [], args: [] },
+    'an OpenCode credential is a spawn no-op',
+  )
+  assertEqual(bindingEnv({ kind: 'unknown-kind' }), { env: {}, clear: [], args: [] }, 'an unknown binding is a safe no-op')
 
   let threw = false
   try {
@@ -96,7 +136,8 @@ function assertEqualSet(actual, expected, message) {
 }
 
 // Redaction: headers, known token prefixes, JWT triples, KEY=value pairs,
-// server passwords and email PII all disappear from one line.
+// space-form values, JSON/single-quoted secret fields, device codes and email
+// PII all disappear from one line.
 {
   const raw = [
     '\u001b[31mAuthorization: Bearer sk-live-abcdef123456\u001b[0m',
@@ -106,6 +147,16 @@ function assertEqualSet(actual, expected, message) {
     'server password hunter2',
     'contact alice@example.com',
     '{"refresh_token":"json-secret-value","ok":1}',
+    'bare sk-bare-abcdef123456 token',
+    'bare eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJiYXJlIn0.QUJDREVGR0hJSktMTU5PUA',
+    'bare Bearer bare-bearer-token-123',
+    '{"clientSecret":"camel-client-secret"}',
+    '{"client_secret":"snake-client-secret"}',
+    "{'api_key': 'single-quoted-secret'}",
+    '{"api_key":"ab\\"escaped-tail"}',
+    'device token ABCDEF123456 shown',
+    'password hunter3',
+    'device code ABCD-EFGH',
   ].join('\n')
   const out = redactAccountText(raw)
   for (const marker of [
@@ -116,6 +167,16 @@ function assertEqualSet(actual, expected, message) {
     'hunter2',
     'alice@example.com',
     'json-secret-value',
+    'sk-bare-abcdef123456',
+    'QUJDREVGR0hJSktMTU5PUA',
+    'bare-bearer-token-123',
+    'camel-client-secret',
+    'snake-client-secret',
+    'single-quoted-secret',
+    'escaped-tail',
+    'ABCDEF123456',
+    'hunter3',
+    'ABCD-EFGH',
   ]) {
     assert(!out.includes(marker), `redaction removes ${marker}`)
   }
@@ -123,6 +184,11 @@ function assertEqualSet(actual, expected, message) {
   assert(!out.includes('\u001b'), 'redaction removes ANSI escapes')
   assert(!/[\r\n\t]/.test(out), 'redaction collapses newlines and tabs')
   assert(out.length <= 300, 'redaction caps the line length')
+
+  // Space-form token values are now scrubbed, not preserved.
+  const detail = redactAccountText('Active in this session (token abc123)')
+  assert(!detail.includes('abc123'), 'a space-form token value is redacted')
+  assert(detail.includes('Active in this session'), 'the surrounding status copy survives')
 
   assertEqual(redactAccountText(undefined), '', 'undefined becomes an empty line')
   assertEqual(redactAccountText(null), '', 'null becomes an empty line')
@@ -157,7 +223,12 @@ function assertEqualSet(actual, expected, message) {
       access: 'secret-access',
       used: 10,
       limit: 100,
-      nested: { key: 'drop-me', ok: true },
+      inputTokens: 5,
+      outputTokens: 6,
+      tokensUsed: 11,
+      accessTier: 'pro',
+      refreshedAt: 123,
+      nested: { key: 'drop-me', ok: true, inputTokens: 2 },
     },
     extra: 'drop me',
   }
@@ -191,8 +262,17 @@ function assertEqualSet(actual, expected, message) {
   )
   assertEqual(
     view.quota,
-    { used: 10, limit: 100, nested: { ok: true } },
-    'quota drops value/access/key fields, including nested ones',
+    {
+      used: 10,
+      limit: 100,
+      inputTokens: 5,
+      outputTokens: 6,
+      tokensUsed: 11,
+      accessTier: 'pro',
+      refreshedAt: 123,
+      nested: { ok: true, inputTokens: 2 },
+    },
+    'quota drops only secret-named keys and keeps token/tier/timestamp fields',
   )
   const serialized = JSON.stringify(view)
   for (const marker of ['codex-work', 'cred_should_not_survive', 'sk-account-secret', 'user-should-not-survive', 'sk-quota-secret', 'drop-me']) {
@@ -228,14 +308,14 @@ function assertEqualSet(actual, expected, message) {
     },
     {
       status: 'signed-in',
-      statusDetail: 'Active in this session (token abc123)',
+      statusDetail: 'Active in this session (account 7)',
       activeScope: 'session-sticky',
       readOnlyReason: 'OMP picks an account per session',
     },
   )
   assertEqual(omp.bindingKind, 'ompCredential', 'an OMP credential projects its kind only')
   assertEqual(omp.activeScope, 'session-sticky', 'an explicit scope override is honored')
-  assertEqual(omp.statusDetail, 'Active in this session (token abc123)', 'plain status detail survives')
+  assertEqual(omp.statusDetail, 'Active in this session (account 7)', 'plain status detail survives')
   assertEqual(omp.readOnlyReason, 'OMP picks an account per session', 'the read-only reason is carried')
   assertEqual(omp.provider, 'omp', 'provider is carried')
 
@@ -243,6 +323,31 @@ function assertEqualSet(actual, expected, message) {
   assertEqual(missingId, undefined, 'a row without a valid id is not projected')
   const unknownProvider = projectAccountView({ id: 'bogus:one', provider: 'bogus', label: 'x' })
   assertEqual(unknownProvider, undefined, 'a row with an unknown provider is not projected')
+  const foreignId = projectAccountView({ id: 'grok:one', provider: 'codex', label: 'x' })
+  assertEqual(foreignId, undefined, 'an id from another provider is not projected')
+
+  const unknownBinding = projectAccountView({
+    id: 'codex:odd',
+    provider: 'codex',
+    label: 'Odd',
+    binding: { kind: 'mystery' },
+    authType: 'oauth',
+  })
+  assertEqual(unknownBinding.bindingKind, 'unknown', 'an unknown binding kind is not mislabeled as default')
+
+  const remote = projectAccountView(
+    {
+      id: 'codex:work',
+      provider: 'codex',
+      label: 'Work',
+      binding: { kind: 'codexHome', codexHome: 'C:\\Users\\me\\.codex-work' },
+      authType: 'oauth',
+      identity: { email: 'alice@example.com', planType: 'pro' },
+    },
+    { remote: true },
+  )
+  assertEqual(remote.identity, undefined, 'a remote projection omits identity PII')
+  assert(!JSON.stringify(remote).includes('alice@example.com'), 'a remote view never carries an email')
 }
 
 console.log('accounts adapter PASS')

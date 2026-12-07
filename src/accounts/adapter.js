@@ -25,6 +25,20 @@ export const GROK_API_KEY_ENV = Object.freeze([
   'GROK_DEPLOYMENT_KEY',
 ])
 
+/** OMP's profile selector; a credential binding must not inherit it. */
+export const OMP_PROFILE_ENV = 'OMP_PROFILE'
+
+/** Hermes profile/config selectors; a credential binding must not inherit them. */
+export const HERMES_PROFILE_ENV = Object.freeze([
+  'HERMES_HOME',
+  'HERMES_PROFILE',
+  'HERMES_CONFIG',
+  'HERMES_CONFIG_DIR',
+])
+
+/** Ambient per-account selectors cleared by the `default` binding. */
+export const AMBIENT_PROFILE_ENV = Object.freeze([OMP_PROFILE_ENV, ...HERMES_PROFILE_ENV])
+
 const REDACTED = '<redacted>'
 
 /** Path flavour for a defensive absolute-path check inside `bindingEnv`. */
@@ -45,14 +59,15 @@ function requireAbsolute(value, api) {
  * - `grokHome`: sets `GROK_HOME` and clears ambient API-key variables, unless
  *   the row is an explicit API-key account (`authType: 'api_key'`).
  * - `codexHome`: sets `CODEX_HOME`.
- * - credential bindings and `default`: no environment change.
+ * - `ompCredential`: clears ambient `OMP_PROFILE` and returns the explicit
+ *   `--profile <name>` argv prefix when the binding carries a profile.
+ * - `hermesCredential`: clears ambient Hermes home/profile selectors and returns
+ *   the explicit `-p <name>` argv prefix when the binding carries a profile.
+ * - `default`: adds nothing but clears the ambient per-account profile
+ *   selectors so the host's single sign-in cannot inherit another account.
  *
- * The caller merges `env` after its normal base env and deletes every name in
- * `clear`. For the default binding nothing is cleared: the turn path must keep
- * today's behavior for the host's existing single sign-in.
- *
- * When `options.provider` is supplied the binding kind must be one the provider
- * table allows, so a foreign binding cannot clear or set the wrong variables.
+ * The caller merges `env` after its normal base env, deletes every name in
+ * `clear`, and prepends `args` to the CLI argv.
  *
  * @param {import('./types.js').AccountBinding|undefined} binding
  * @param {{platform?: string, provider?: string, authType?: string, apiKey?: boolean}} [options]
@@ -61,7 +76,8 @@ function requireAbsolute(value, api) {
 export function bindingEnv(binding, options = {}) {
   const env = {}
   const clear = []
-  if (!binding || typeof binding !== 'object') return { env, clear }
+  const args = []
+  if (!binding || typeof binding !== 'object') return { env, clear, args }
   const platform = options.platform ?? process.platform
   const api = pathApiFor(platform)
   if (options.provider !== undefined) {
@@ -80,17 +96,25 @@ export function bindingEnv(binding, options = {}) {
     case 'codexHome':
       env.CODEX_HOME = requireAbsolute(binding.codexHome, api)
       break
-    case 'default':
     case 'ompCredential':
-    case 'opencodeCredential':
+      clear.push(OMP_PROFILE_ENV)
+      if (typeof binding.profile === 'string' && binding.profile !== '') args.push('--profile', binding.profile)
+      break
     case 'hermesCredential':
+      clear.push(...HERMES_PROFILE_ENV)
+      if (typeof binding.profile === 'string' && binding.profile !== '') args.push('-p', binding.profile)
+      break
+    case 'default':
+      clear.push(...AMBIENT_PROFILE_ENV)
+      break
+    case 'opencodeCredential':
       break
     default:
       // Unknown bindings are dropped by the registry; a stray one is a no-op
-      // rather than an inherited-env change.
+      // rather than an inherited-env change or an argv injection.
       break
   }
-  return { env, clear: [...new Set(clear)] }
+  return { env, clear: [...new Set(clear)], args }
 }
 
 // Ordered so a value is scrubbed before a broader assignment rule can leave
@@ -99,9 +123,18 @@ const REDACTION_RULES = [
   // ANSI escapes from a CLI that colours status output.
   [/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, ''],
   [/\u001b\[[0-9;?]*[ -/]*[@-~]/g, ''],
-  // JSON fields whose value is a secret. `value` covers OpenCode's
-  // `/api/credential` payload if it ever reaches this boundary.
-  [/("(?:api[_-]?key|key|token|access_token|refresh_token|secret|password|credential|value)"\s*:\s*)"[^"]*"/gi, `$1"${REDACTED}"`],
+  // Double-quoted JSON fields whose value is a secret. The value pattern
+  // consumes escaped quotes, so a trailing `\" leaked` cannot survive.
+  // `value` covers OpenCode's `/api/credential` payload.
+  [
+    /("(?:api[_-]?key|key|token|access_token|refresh_token|client[_-]?secret|secret|password|credential|value)"\s*:\s*)"(?:\\.|[^"\\])*"/gi,
+    `$1"${REDACTED}"`,
+  ],
+  // The same shape with single quotes (Python/CLI dicts).
+  [
+    /('(?:api[_-]?key|key|token|access_token|refresh_token|client[_-]?secret|secret|password|credential|value)'\s*:\s*)'(?:\\.|[^'\\])*'/gi,
+    `$1'${REDACTED}'`,
+  ],
   // Header-shaped values.
   [/\b(?:proxy-)?authorization\s*[:=]\s*(?:basic|bearer)?\s*\S+/gi, `authorization ${REDACTED}`],
   [/\b(?:basic|bearer)\s+[A-Za-z0-9+/=._~-]+/gi, REDACTED],
@@ -112,6 +145,14 @@ const REDACTION_RULES = [
   [/\b[A-Za-z0-9_]*(?:API_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_]*\s*[:=]\s*\S+/gi, REDACTED],
   [/\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)\s*[:=]\s*\S+/gi, REDACTED],
   [/\bserver password\s+\S+/gi, `server password ${REDACTED}`],
+  // Space-form device/token/password values (`device token ABC123 shown`).
+  // Requiring a digit keeps ordinary prose from being swallowed.
+  [
+    /\b(?:device\s+)?(?:token|password|passwd|secret|api[_-]?key)\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{4,}\b/gi,
+    REDACTED,
+  ],
+  // Hyphenated device codes.
+  [/\b[A-Z0-9]{4,8}(?:-[A-Z0-9]{4,8}){1,2}\b/g, REDACTED],
   // Identity PII is not needed in an error or warning line.
   [/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '<email>'],
 ]
@@ -166,8 +207,33 @@ function projectIdentity(value) {
   return Object.keys(identity).length > 0 ? identity : undefined
 }
 
-/** Keys that must never survive a quota projection, even nested. */
-const QUOTA_SECRET_KEY = /(?:secret|token|password|passwd|credential|api[_-]?key|authorization|cookie|value|refresh|access)/i
+/** Exact secret-named quota keys, plus camel/snake token/secret suffixes. */
+const QUOTA_SECRET_KEYS = new Set([
+  'value',
+  'key',
+  'token',
+  'secret',
+  'password',
+  'passwd',
+  'credential',
+  'apikey',
+  'access',
+  'refresh',
+  'authorization',
+  'cookie',
+  'refreshtoken',
+  'accesstoken',
+  'clientsecret',
+  'authtoken',
+])
+
+function isQuotaSecretKey(key) {
+  const normalized = String(key).replace(/[_-]/g, '').toLowerCase()
+  if (QUOTA_SECRET_KEYS.has(normalized)) return true
+  // `inputTokens`/`tokensUsed`/`accessTier`/`refreshedAt` all survive; only
+  // names that literally end in a secret noun are dropped.
+  return /(?:token|secret|password|credential)$/.test(normalized)
+}
 
 /** Bounded, secret-free copy of adapter-supplied quota data. */
 function projectQuota(value, depth = 0) {
@@ -184,7 +250,7 @@ function projectQuota(value, depth = 0) {
   if (!value || typeof value !== 'object') return undefined
   const projected = {}
   for (const [key, child] of Object.entries(value)) {
-    if (QUOTA_SECRET_KEY.test(key) || key.toLowerCase() === 'key') continue
+    if (isQuotaSecretKey(key)) continue
     const next = projectQuota(child, depth + 1)
     if (next !== undefined) projected[key] = next
   }
@@ -206,6 +272,7 @@ function projectQuota(value, depth = 0) {
  *   activeScope?: string,
  *   inUseBySessions?: number,
  *   readOnlyReason?: string,
+ *   remote?: boolean,
  * }} [extra]
  * @returns {import('./types.js').AccountView|undefined}
  */
@@ -214,9 +281,9 @@ export function projectAccountView(account, extra = {}) {
   const provider = isProviderId(account.provider) ? account.provider : undefined
   if (!provider) return undefined
   const id = typeof account.id === 'string' ? account.id.trim() : ''
-  if (id === '' || id.length > 200) return undefined
+  if (id === '' || id.length > 200 || !id.startsWith(`${provider}:`)) return undefined
   const label = cleanLabel(account.label) ?? id
-  const bindingKind = BINDING_KINDS.includes(account.binding?.kind) ? account.binding.kind : 'default'
+  const bindingKind = BINDING_KINDS.includes(account.binding?.kind) ? account.binding.kind : 'unknown'
   const status = ACCOUNT_STATUS.includes(extra.status)
     ? extra.status
     : ACCOUNT_STATUS.includes(account.status)
@@ -225,7 +292,8 @@ export function projectAccountView(account, extra = {}) {
   const activeScope = ACTIVE_SCOPES.includes(extra.activeScope)
     ? extra.activeScope
     : PROVIDERS[provider].activeScope ?? 'none'
-  const identity = projectIdentity(extra.identity ?? account.identity)
+  // Identity is host-only by contract; a remote projection must omit it.
+  const identity = extra.remote === true ? undefined : projectIdentity(extra.identity ?? account.identity)
   const quota = projectQuota(extra.quota ?? account.quota)
   const statusDetail = redactAccountText(extra.statusDetail ?? account.statusDetail)
   const readOnlyReason = redactAccountText(extra.readOnlyReason)
