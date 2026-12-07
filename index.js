@@ -49,7 +49,12 @@ import { fileURLToPath } from 'node:url'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from './refresh.js'
 import { acquireSessionLock } from './src/command-bridge/session-lock.js'
 import { createOmpSessions, defaultOmpSessionRoot } from './src/command-bridge/providers/omp-session.js'
-import { createCodexSessions, isMissingCodexThreadError } from './src/command-bridge/providers/codex-session.js'
+import {
+  createCodexSessions,
+  isMissingCodexThreadError,
+  normalizeCodexBinding,
+  sameCodexBinding,
+} from './src/command-bridge/providers/codex-session.js'
 import { createOmpBridge, createOmpCatalogLoader } from './src/command-bridge/providers/omp.js'
 import { createGrokBridge } from './src/command-bridge/providers/grok.js'
 import {
@@ -61,6 +66,7 @@ import { createOpencodeServerManager } from './src/command-bridge/opencode-serve
 import {
   createCodexBridge,
   createCodexProtocolClient,
+  dshSessionIdFromAgent,
 } from './src/command-bridge/providers/codex.js'
 import { createSessionMap, defaultSessionMapFile } from './src/command-bridge/session-map.js'
 import { createCommandBridge, setCommandBridge } from './src/command-bridge/bridge.js'
@@ -3664,6 +3670,33 @@ function stderrDetail(provider, stderr) {
   return text.trim().replace(/\s+/g, ' ').slice(0, 500)
 }
 
+/** Project one resolved session binding to the four durable identity fields. */
+function resolvedAccountBinding(resolved, provider = 'codex') {
+  if (!resolved || typeof resolved !== 'object') return undefined
+  if (resolved.kind === 'conflict') return undefined
+  if (resolved.kind === 'legacy') {
+    return {
+      accountId: null,
+      bindingKey: `legacy:${provider}`,
+      generation: 0,
+      proof: 'legacy',
+    }
+  }
+  try {
+    return normalizeCodexBinding({
+      accountId: resolved.accountId,
+      bindingKey: resolved.bindingKey,
+      generation: resolved.generation,
+      proof: resolved.proof,
+    })
+  } catch {
+    // A fresh-selection descriptor (no DSH session) may not carry a durable
+    // generation/proof yet. It is not a session identity; ignore it rather
+    // than failing an unrelated turn.
+    return undefined
+  }
+}
+
 /** One CLI-backed adapter serving every configured route. */
 class CliAdapter {
   constructor(ctx, config, signIn, ledger) {
@@ -3759,12 +3792,16 @@ class CliAdapter {
    */
   async prepareAccountTurn(provider, route, options) {
     if (!this.accounts || typeof this.accounts.getLaunch !== 'function') {
-      return { context: undefined, release: async () => {} }
+      return { context: undefined, binding: undefined, release: async () => {} }
     }
     const launch = await this.accounts.getLaunch()
     if (typeof options?.sessionId !== 'string' || options.sessionId === '') {
       const prepared = launch.resolveSelection({ provider, route, baseEnv: process.env })
-      return { context: prepared.context, release: async () => {} }
+      return {
+        context: prepared.context,
+        binding: resolvedAccountBinding(prepared.resolved),
+        release: async () => {},
+      }
     }
     const prepared = await launch.prepare({
       provider,
@@ -3773,7 +3810,41 @@ class CliAdapter {
       baseEnv: process.env,
       signal: options.signal,
     })
-    return { context: prepared.context, release: prepared.release }
+    return {
+      context: prepared.context,
+      binding: resolvedAccountBinding(prepared.resolved, provider),
+      release: prepared.release,
+    }
+  }
+
+  /**
+   * Per-command account launch for a provider bridge. It resolves the durable
+   * binding for this DSH session (never a mount-time env snapshot) and returns
+   * the environment that must reach every protocol process.
+   */
+  async resolveCommandLaunch(provider, route, input = {}) {
+    if (!this.accounts || typeof this.accounts.getLaunch !== 'function') return undefined
+    const dshSessionId = typeof input.dshSessionId === 'string' && input.dshSessionId !== ''
+      ? input.dshSessionId
+      : dshSessionIdFromAgent(input.agent)
+    if (!dshSessionId) return undefined
+    const launch = await this.accounts.getLaunch()
+    const prepared = launch.resolve({
+      provider,
+      dshSessionId,
+      route,
+      baseEnv: process.env,
+      signal: input.signal,
+    })
+    const context = prepared.context
+    const env = context?.mode === 'managed'
+      ? applyAccountLaunch(route, [], { env: process.env }, context).options.env
+      : process.env
+    return {
+      context,
+      binding: resolvedAccountBinding(prepared.resolved, provider),
+      env,
+    }
   }
 
   /**
@@ -3806,19 +3877,36 @@ class CliAdapter {
   defaultCodexStartThread() {
     const route = this.config.providers?.codex
     if (!route) return undefined
-    return async ({ model, cwd, signal, dshSessionId } = {}) => {
+    return async ({ model, cwd, signal, dshSessionId, binding } = {}) => {
       const directory = typeof cwd === 'string' && cwd.length > 0 ? cwd : this.config.cwd
-      // A command can create the durable thread before any turn. The same
-      // selected account (or a supplied session identity, once WP32 passes it)
-      // must supply CODEX_HOME here; legacy keeps the original env/argv.
+      // A command can create the durable thread before any turn. Use the exact
+      // binding the caller supplied, so the thread is opened in the same home
+      // that will own its durable ref.
       let spawnContext
       let spawnEnv = process.env
       if (this.accounts && typeof this.accounts.getLaunch === 'function') {
         const launch = this.accounts.getLaunch()
         const baseEnv = process.env
-        const prepared = typeof dshSessionId === 'string' && dshSessionId !== ''
-          ? launch.resolve({ provider: 'codex', dshSessionId, route, baseEnv, signal })
-          : launch.resolveSelection({ provider: 'codex', route, baseEnv })
+        let prepared
+        if (binding && typeof binding.accountId === 'string' && binding.accountId !== '') {
+          prepared = launch.resolveAccount({
+            provider: 'codex', accountId: binding.accountId, route, baseEnv, signal,
+          })
+        } else if (binding && binding.accountId === null) {
+          prepared = launch.resolveLegacy({ provider: 'codex', route, baseEnv })
+        } else if (typeof dshSessionId === 'string' && dshSessionId !== '') {
+          prepared = launch.resolve({ provider: 'codex', dshSessionId, route, baseEnv, signal })
+        } else {
+          prepared = launch.resolveSelection({ provider: 'codex', route, baseEnv })
+        }
+        if (binding) {
+          const resolved = resolvedAccountBinding(prepared.resolved, 'codex')
+          if (!sameCodexBinding(resolved, binding)) {
+            throw new Error(
+              'Codex thread creator: the resolved account does not match the requested binding',
+            )
+          }
+        }
         spawnContext = prepared.context
         spawnEnv = applyAccountLaunch(route, [], { env: baseEnv }, spawnContext).options.env
       }
@@ -5205,7 +5293,9 @@ class CliAdapter {
         // A DSH conversation maps to one durable app-server thread. Plan the
         // replay before the prompt is built so a resumed thread receives only
         // the messages it does not already own.
-        codexTurn = this.codexSessions.plan(options.sessionId, allMessages, cwd, options.model)
+        codexTurn = this.codexSessions.plan(
+          options.sessionId, allMessages, cwd, options.model, accountTurn?.binding,
+        )
         if (codexTurn.skip) {
           const message = `llm-cli: "${route.displayName}" has no new conversation messages to send; the Codex thread is already up to date.`
           this.recordFailure(provider, options.model, turnStartedAt, message)
@@ -5423,7 +5513,12 @@ class CliAdapter {
                   // The mapped thread was deleted or is unreadable. Clear the
                   // dead mapping and retry once without a resume.
                   if (codexTurn?.sessionId) {
-                    try { this.codexSessions.taint(codexTurn.sessionId) } catch { /* the retry still starts a new thread */ }
+                    try {
+                      this.codexSessions.taint(codexTurn.sessionId, {
+                        cliSessionId: codexResumeId,
+                        binding: codexTurn.accountBinding,
+                      })
+                    } catch { /* the retry still starts a new thread */ }
                   }
                   retryWithoutResume = true
                   killProcessTree(child)
@@ -5457,13 +5552,14 @@ class CliAdapter {
                 codexThreadId = threadId
                 if (codexTurn?.sessionId && !codexResumeId) {
                   try {
-                    this.codexSessions.recordSession(
+                    await this.codexSessions.recordSession(
                       codexTurn.sessionId,
                       threadId,
                       codexTurn.replayThroughSeq,
                       options.messages,
                       codexTurn.cwd,
                       options.model,
+                      codexTurn.accountBinding,
                     )
                   } catch {
                     /* session sharing is best effort; the turn itself still works */
@@ -5749,13 +5845,14 @@ class CliAdapter {
       }
       if (provider === 'codex' && codexTurn?.sessionId && codexThreadId) {
         try {
-          this.codexSessions.commit(
+          await this.codexSessions.commit(
             codexTurn.sessionId,
             codexThreadId,
             options.messages?.length ?? 0,
             options.messages,
             codexTurn.cwd,
             options.model,
+            codexTurn.accountBinding,
           )
           committed = true
         } catch {
@@ -5827,7 +5924,10 @@ class CliAdapter {
       // resuming partial history and writing the same user turn twice.
       if (provider === 'codex' && codexTurn?.sessionId && codexThreadId && !committed) {
         try {
-          this.codexSessions.taint(codexTurn.sessionId)
+          this.codexSessions.taint(codexTurn.sessionId, {
+            cliSessionId: codexResumeId ?? codexThreadId,
+            binding: codexTurn.accountBinding,
+          })
         } catch {
           /* the failed turn is already reported; cleanup is best effort */
         }
@@ -10142,6 +10242,10 @@ export function apply(ctx, config) {
           const codexSessions = {
             get: (dshSessionId, provider) => adapter.codexSessions.map.get(dshSessionId, provider),
             set: (ref) => adapter.codexSessions.map.set(ref),
+            commit: (ref, options) => {
+              const map = adapter.codexSessions.map
+              return typeof map.commit === 'function' ? map.commit(ref, options) : map.set(ref)
+            },
             remove: (dshSessionId, provider) => adapter.codexSessions.map.remove(dshSessionId, provider),
             resetWatermark: (dshSessionId, provider) => adapter.codexSessions.map.resetWatermark(dshSessionId, provider),
             load: () => adapter.codexSessions.map.load(),
@@ -10153,6 +10257,7 @@ export function apply(ctx, config) {
             binArgs: codexRoute.binArgs,
             spawn: codexSpawn,
             cwd: normalized.cwd,
+            resolveLaunch: (request) => adapter.resolveCommandLaunch('codex', codexRoute, request),
             ...tuiOptions,
           })
         })
