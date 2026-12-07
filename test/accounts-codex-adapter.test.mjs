@@ -146,16 +146,29 @@ function assertNoSecrets(value, message) {
   assert(!jsonIncludes(result, 'Logged in using ChatGPT'), 'raw CLI output does not cross')
 }
 
-// API-key status: the masked key in real output must never reach the row.
+// API-key status: the masked key in real output must never reach the row, and
+// there is no identity to read for this credential type.
 {
   const apiKeyLine = 'API key configured - sk-abcdefSECRET123'
   const { run } = fakeRunner({ default: { code: 0, stdout: apiKeyLine } })
-  const adapter = createCodexAccounts({ runCapture: run, env: {}, platform: 'win32', home: PROFILE_HOME })
+  const accountReadCalls = []
+  const adapter = createCodexAccounts({
+    runCapture: run,
+    accountRead: async () => {
+      accountReadCalls.push('called')
+      return { email: 'should-not@example.com' }
+    },
+    env: {},
+    platform: 'win32',
+    home: PROFILE_HOME,
+  })
   const result = await adapter.listAccounts({ route: { bin: 'codex' }, accounts: [] })
   const row = result.accounts[0]
   assertEqual(row.status, 'api-key', 'API key status parses')
   assertEqual(row.authType, 'api_key', 'API key is recorded as an API-key account')
   assertEqual(row.statusDetail, 'API key configured', 'the masked key is not copied into the detail')
+  assertEqual(accountReadCalls.length, 0, 'an API-key row skips the identity app-server read')
+  assertEqual(row.identity, undefined, 'an API-key row has no identity')
   assertNoSecrets(result, 'an API-key list')
   assert(!jsonIncludes(result, 'abcdef'), 'the masked key value does not cross')
 }
@@ -173,6 +186,32 @@ function assertNoSecrets(value, message) {
   const emptyAdapter = createCodexAccounts({ runCapture: empty.run, env: {}, platform: 'win32', home: PROFILE_HOME })
   const emptyResult = await emptyAdapter.statusAccount({ route: { bin: 'codex' }, account: codexAccount() })
   assertEqual(emptyResult.status, 'signed-out', 'exit 1 alone is not-signed-in')
+
+  // Exit 1 and the documented "Not logged in" line outrank any speculative
+  // free-text meaning; they are not a policy or expiry heuristic.
+  const policyText = fakeRunner({
+    default: { code: 1, stdout: 'Not logged in. forced login method policy blocked', stderr: '' },
+  })
+  const policyAdapter = createCodexAccounts({
+    runCapture: policyText.run,
+    env: {},
+    platform: 'win32',
+    home: PROFILE_HOME,
+  })
+  const policyResult = await policyAdapter.statusAccount({ route: { bin: 'codex' }, account: codexAccount() })
+  assertEqual(policyResult.status, 'signed-out', 'exit 1 wins over speculative policy text')
+  assertEqual(policyResult.code, undefined, 'exit 1 is not reported as a parse or policy failure')
+
+  const expiredText = fakeRunner({ default: { code: 0, stdout: 'credential expired', stderr: '' } })
+  const expiredAdapter = createCodexAccounts({
+    runCapture: expiredText.run,
+    env: {},
+    platform: 'win32',
+    home: PROFILE_HOME,
+  })
+  const expiredResult = await expiredAdapter.statusAccount({ route: { bin: 'codex' }, account: codexAccount() })
+  assertEqual(expiredResult.status, 'unreadable', 'undocumented expiry text is not guessed')
+  assertEqual(expiredResult.code, 'PARSE_CHANGED', 'undocumented expiry text fails closed')
 }
 
 // Parse change fails closed: never guess signed-out from unknown text.
@@ -301,6 +340,49 @@ function assertNoSecrets(value, message) {
   assertEqual(result.accounts.find((row) => row.id === 'codex:default').status, 'signed-in', 'the healthy home still lists')
   assertEqual(result.accounts.find((row) => row.id === 'codex:default').selected, true, 'registry selection is honored')
   assertEqual(result.status, 'ok', 'a partial failure still returns rows')
+}
+
+// Duplicate homes collapse to the first registry row, and only one probe runs.
+{
+  const { run, calls } = fakeRunner({ default: { code: 0, stdout: 'Logged in using ChatGPT' } })
+  const adapter = createCodexAccounts({ runCapture: run, env: {}, platform: 'win32', home: PROFILE_HOME })
+  const first = codexAccount({ id: 'codex:first', label: 'First' })
+  const second = codexAccount({
+    id: 'codex:second',
+    label: 'Second',
+    binding: { kind: 'codexHome', codexHome: 'C:\\Users\\me\\.CODEX-WORK' },
+  })
+  const result = await adapter.listAccounts({ route: { bin: 'codex' }, accounts: [first, second] })
+  assertEqual(result.accounts.length, 2, 'the duplicate home plus the default are listed')
+  assertEqual(result.accounts.map((row) => row.id), ['codex:default', 'codex:first'], 'the first duplicate wins')
+  assertEqual(
+    calls.filter((call) => call.env.CODEX_HOME !== undefined).length,
+    1,
+    'the duplicate home is probed once',
+  )
+  assert(!jsonIncludes(result, WORK_HOME), 'the home path still never crosses')
+}
+
+// A throwing registry read is surfaced as degraded, not silently hidden.
+{
+  const { run } = fakeRunner({ default: { code: 0, stdout: 'Logged in using ChatGPT' } })
+  const adapter = createCodexAccounts({ runCapture: run, env: {}, platform: 'win32', home: PROFILE_HOME })
+  const brokenRegistry = {
+    list: () => {
+      throw new Error(`registry exploded at ${WORK_HOME}`)
+    },
+    selection: () => {
+      throw new Error('selection exploded')
+    },
+  }
+  const result = await adapter.listAccounts({ route: { bin: 'codex' }, accounts: brokenRegistry })
+  assertEqual(result.degraded, true, 'a registry failure is marked degraded')
+  assertEqual(result.accounts.length, 1, 'the default row is still returned')
+  assertEqual(result.accounts[0].id, 'codex:default', 'the default row is the remaining row')
+  assertEqual(result.errors[0].code, 'REGISTRY_DEGRADED', 'the result carries REGISTRY_DEGRADED')
+  assertMatch(result.warnings[0], /REGISTRY_DEGRADED/, 'the warning names the code')
+  assertNoSecrets(result, 'a degraded registry result')
+  assert(!jsonIncludes(result, 'registry exploded'), 'the raw registry error is not echoed')
 }
 
 console.log('accounts codex adapter PASS')

@@ -123,26 +123,15 @@ function parseLoginStatus(result) {
   const chatgpt = /Logged in using ChatGPT/i.test(text)
   const apiKey = /API key configured/i.test(text)
   const signedOut = /Not logged in/i.test(text)
-  const policy = /(?:forced[_ ]login|workspace[^.]*not (?:allowed|permitted)|policy[^.]*block|login method[^.]*required)/i.test(text)
-  const expired = /\b(?:session|token|credential)s?\s+(?:has\s+)?expired\b/i.test(text)
 
-  if (policy && result.code !== 0) {
-    return { code: ERROR_CODES.POLICY_BLOCKED, status: 'policy-blocked', detail: 'Codex sign-in is blocked by policy' }
-  }
-
-  if (result.code === 1) {
-    // A non-zero "not signed in" probe is authoritative. A line claiming a
-    // login at the same time is contradictory, so fail closed instead of
-    // pairing a row with an impossible status.
-    if (chatgpt || apiKey) {
-      return { code: ERROR_CODES.PARSE_CHANGED, status: 'unreadable', detail: 'Codex status output was not recognized' }
-    }
-    return { status: 'signed-out', authType: 'unknown', detail: 'Not logged in' }
-  }
+  // Exit code and the documented signed-out line are authoritative. Do not run
+  // speculative "policy" or "expired" text heuristics ahead of them: the CLI
+  // documents exit 1 for an empty/credential-less home, and guessing broader
+  // meanings from free text would turn a successful probe into a false status.
+  if (result.code === 1) return { status: 'signed-out', authType: 'unknown', detail: 'Not logged in' }
+  if (signedOut) return { status: 'signed-out', authType: 'unknown', detail: 'Not logged in' }
 
   if (result.code !== 0) {
-    if (signedOut) return { status: 'signed-out', authType: 'unknown', detail: 'Not logged in' }
-    if (policy) return { code: ERROR_CODES.POLICY_BLOCKED, status: 'policy-blocked', detail: 'Codex sign-in is blocked by policy' }
     return { code: ERROR_CODES.AUTH_FAILED, status: 'unreadable', detail: 'Codex reported a credential error' }
   }
 
@@ -151,8 +140,6 @@ function parseLoginStatus(result) {
   }
   if (chatgpt) return { status: 'signed-in', authType: 'oauth', detail: 'Signed in with ChatGPT' }
   if (apiKey) return { status: 'api-key', authType: 'api_key', detail: 'API key configured' }
-  if (expired) return { status: 'expired', authType: 'oauth', detail: 'Codex credential expired' }
-  if (signedOut) return { status: 'signed-out', authType: 'unknown', detail: 'Not logged in' }
 
   return { code: ERROR_CODES.PARSE_CHANGED, status: 'unreadable', detail: 'Codex status output was not recognized' }
 }
@@ -171,16 +158,35 @@ function pickIdentity(value) {
 }
 
 function rowsFrom(accounts) {
-  if (Array.isArray(accounts)) return accounts
+  if (Array.isArray(accounts)) return { rows: accounts }
   if (accounts && typeof accounts.list === 'function') {
     try {
-      return accounts.list(CODEX_PROVIDER)
+      const rows = accounts.list(CODEX_PROVIDER)
+      return Array.isArray(rows) ? { rows } : { rows: [], degraded: true }
     } catch {
-      return []
+      // A registry read failure must be visible on the result, not silently
+      // reduced to the synthesized default row.
+      return { rows: [], degraded: true }
     }
   }
-  if (isPlainObject(accounts) && Array.isArray(accounts.accounts)) return accounts.accounts
-  return []
+  if (isPlainObject(accounts) && Array.isArray(accounts.accounts)) return { rows: accounts.accounts }
+  return { rows: [] }
+}
+
+/** One row per physical codex home; the first registry row wins. */
+function dedupeHomes(rows, api, platform) {
+  const seen = new Set()
+  const deduped = []
+  for (const row of rows) {
+    if (row?.binding?.kind === 'codexHome' && typeof row.binding.codexHome === 'string') {
+      const normalized = api.normalize(row.binding.codexHome)
+      const key = platform === 'win32' ? normalized.toLowerCase() : normalized
+      if (seen.has(key)) continue
+      seen.add(key)
+    }
+    deduped.push(row)
+  }
+  return deduped
 }
 
 function selectedIdFrom({ route, accounts, selection }) {
@@ -323,7 +329,9 @@ export function createCodexAccounts({
     const parsed = parseLoginStatus(result)
     const authType = parsed.authType ?? account?.authType ?? 'unknown'
     let identity
-    if (parsed.status === 'signed-in' || parsed.status === 'api-key') {
+    // API-key credentials have no email/plan/workspace identity in Codex
+    // (research §2), so an app-server account read is pointless for that row.
+    if (parsed.status === 'signed-in') {
       const homePath = account.binding.kind === 'codexHome' ? account.binding.codexHome : defaultHome
       identity = await readIdentity(homePath, signal)
     }
@@ -355,9 +363,21 @@ export function createCodexAccounts({
    * @param {{route?: object, accounts?: object|Array<object>, signal?: AbortSignal, selection?: string|Record<string, string>}} [options]
    */
   async function listAccounts({ route, accounts, signal, selection } = {}) {
-    const registered = rowsFrom(accounts)
-      .filter((row) => row && row.provider === CODEX_PROVIDER)
-      .map((row) => ({ ...row, binding: row.binding && { ...row.binding } }))
+    const warnings = []
+    const errors = []
+    const source = rowsFrom(accounts)
+    if (source.degraded) {
+      errors.push({ code: ERROR_CODES.REGISTRY_DEGRADED })
+      warnings.push(redactAccountText(`${ERROR_CODES.REGISTRY_DEGRADED}: registry account rows could not be read`))
+    }
+
+    const registered = dedupeHomes(
+      source.rows
+        .filter((row) => row && row.provider === CODEX_PROVIDER)
+        .map((row) => ({ ...row, binding: row.binding && { ...row.binding } })),
+      api,
+      platform,
+    )
 
     if (!registered.some((row) => row.id === CODEX_DEFAULT_ACCOUNT_ID)) {
       registered.unshift({
@@ -374,8 +394,6 @@ export function createCodexAccounts({
     }
 
     const selectedId = selectedIdFrom({ route, accounts, selection })
-    const warnings = []
-    const errors = []
     const results = await Promise.all(
       registered.map(async (account) => {
         const probe = await probeAccount(account, route, signal)
@@ -401,6 +419,7 @@ export function createCodexAccounts({
       accounts: projected,
       warnings,
       errors,
+      ...(source.degraded ? { degraded: true } : {}),
       checkedAt: safeTimestamp(),
     }
   }
