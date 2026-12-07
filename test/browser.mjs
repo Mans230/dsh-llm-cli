@@ -54,7 +54,11 @@ const linksFor = (id) => {
     },
     // A null probe is "Status unknown", not "Not linked".
     { ...base, id: 'codex-plan', label: 'Codex plan', provider: 'openai', kind: 'oauth', optional: true, signedIn: null },
-    { ...base, id: 'claude-api', label: 'Claude (Anthropic API key)', provider: 'anthropic', kind: 'api-key', optional: true },
+    {
+      ...base, id: 'claude-api', label: 'Claude (Anthropic API key)', provider: 'anthropic', kind: 'api-key', optional: true,
+      // First-probe failure: no last-good value and the probe just failed.
+      quota: { source: 'anthropic', checkedAt: now, error: 'quota probe timed out', unavailableReason: 'quota probe timed out', limits: [] },
+    },
   ]
   if (id === 'omp') return [{
     ...base, id: 'omp-default', label: 'OMP account', provider: 'openai-codex', kind: 'oauth', optional: true, default: true, signedIn: true,
@@ -81,6 +85,7 @@ const browser = await chromium.launch({ ...(process.env.DSH_BROWSER_CHANNEL === 
 const errors = []
 const requests = []
 const setupPosts = []
+const cancelled = new Set()
 const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } })
 page.on('pageerror', error => errors.push(error.message))
 await page.route('http://dashboard.test/**', async route => {
@@ -93,7 +98,14 @@ await page.route('http://dashboard.test/**', async route => {
   else if (url.pathname === '/llm-cli/setup' && route.request().method() === 'POST') {
     const body = JSON.parse(route.request().postData() || '{}')
     setupPosts.push(body)
-    await route.fulfill({ json: { ...body, signedIn: false, pending: true } })
+    const key = `${body.provider}:${body.link ?? ''}`
+    if (body.action === 'link' || body.action === 'signin') cancelled.delete(key)
+    if (body.action === 'cancel') cancelled.add(key)
+    const pending = body.action === 'link' || body.action === 'signin'
+      || (body.action === 'status' && !cancelled.has(key))
+    await route.fulfill({ json: body.action === 'cancel'
+      ? { ...body, cancelled: true, signedIn: false, pending: false }
+      : { ...body, signedIn: false, pending, url: pending ? 'https://provider.test/device' : undefined, code: pending ? 'ABCD-EFGH' : undefined } })
   }
   else if (url.pathname.startsWith('/llm-cli/assets/')) {
     const css = url.pathname.endsWith('.css')
@@ -217,8 +229,15 @@ try {
   assert((await goRow.textContent()).includes('Uses the OpenCode Console credential; manage it from OpenCode.'), `React ${hostVersion} a read-only link shows its manage note`)
   assertEqual(await goRow.getByRole('button').count(), 0, `React ${hostVersion} a read-only link has no Link/Unlink control`)
   await goRow.getByText('Quota needs an OpenCode API key', { exact: true }).waitFor()
-  const hermesRow = linkRow(card('hermes'), 'Hermes account')
+  const hermesCard = card('hermes')
+  const hermesRow = linkRow(hermesCard, 'Hermes account')
   await hermesRow.getByText('Hermes returned no openai-codex usage report', { exact: true }).waitFor()
+  assert((await hermesCard.textContent()).includes('No account linked'), `React ${hostVersion} paid links use a neutral unlinked badge`)
+  assert(!(await hermesCard.textContent()).includes('Free \u2014 no sign-in required'), `React ${hostVersion} paid links are not called free`)
+  const claudeRow = linkRow(opencodeCard, 'Claude (Anthropic API key)')
+  await claudeRow.getByText('quota probe timed out', { exact: true }).waitFor()
+  assertEqual(await claudeRow.getByText('quota probe timed out', { exact: true }).count(), 1, `React ${hostVersion} a first-probe failure is not duplicated`)
+  assert(!(await claudeRow.textContent()).includes('Last checked'), `React ${hostVersion} a first-probe failure has no false last-checked time`)
   const grokRow = linkRow(card('grok'), 'Grok plan')
   await grokRow.getByText(/Refresh failed: grok usage probe timed out/).waitFor()
   assert((await grokRow.textContent()).includes('showing the value checked'), `React ${hostVersion} a failed refresh renders the stale timestamp`)
@@ -231,7 +250,40 @@ try {
   await opencodeCard.getByText('OpenCode account', { exact: true }).waitFor()
   assertEqual(await opencodeCard.locator('.du-provider-card-head').getAttribute('aria-controls'), 'du-provider-links-opencode', `React ${hostVersion} an expanded card points aria-controls at its list`)
   assertEqual(setupPosts.length, beforeActions, `React ${hostVersion} card header click starts no action`)
+  const setupAction = (action, link) => request => {
+    if (!request.url().endsWith('/llm-cli/setup') || request.method() !== 'POST') return false
+    const body = JSON.parse(request.postData() || '{}')
+    return body.action === action && body.link === link
+  }
+  // A non-default link owns its own pending state: show the device URL/code in
+  // that row and cancel only the login, not the credential.
+  const codexPlanRow = linkRow(opencodeCard, 'Codex plan')
+  await Promise.all([
+    page.waitForRequest(setupAction('link', 'codex-plan')),
+    codexPlanRow.getByRole('button', { name: 'Link Codex plan for opencode' }).click(),
+  ])
+  await codexPlanRow.getByText(/Device code:/).waitFor()
+  assert((await codexPlanRow.textContent()).includes('ABCD-EFGH'), `React ${hostVersion} a pending link shows its device code`)
+  assertEqual(await codexPlanRow.getByRole('link', { name: 'Open sign-in page' }).getAttribute('href'), 'https://provider.test/device', `React ${hostVersion} a pending link shows its device URL`)
+  const [cancelRequest] = await Promise.all([
+    page.waitForRequest(setupAction('cancel', 'codex-plan')),
+    codexPlanRow.getByRole('button', { name: 'Cancel Codex plan sign-in' }).click(),
+  ])
+  const cancelPost = JSON.parse(cancelRequest.postData())
+  assertEqual(cancelPost.action, 'cancel', `React ${hostVersion} link Cancel posts the cancel action`)
+  assertEqual(cancelPost.link, 'codex-plan', `React ${hostVersion} link Cancel names the link`)
+  await codexPlanRow.getByRole('button', { name: 'Link Codex plan for opencode' }).waitFor()
+  assert(!(await codexPlanRow.textContent()).includes('Device code:'), `React ${hostVersion} link Cancel clears the pending code`)
+  // The route-level default sign-in still owns the card-level pending state.
   const grokCard = card('grok')
+  await grokCard.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await grokCard.getByText(/Device code:/).waitFor()
+  assert((await grokCard.textContent()).includes('ABCD-EFGH'), `React ${hostVersion} route-level sign-in shows its device code`)
+  await Promise.all([
+    page.waitForRequest(setupAction('cancel', undefined)),
+    grokCard.getByRole('button', { name: 'Cancel sign-in' }).click(),
+  ])
+  await grokCard.getByRole('button', { name: 'Sign in', exact: true }).waitFor()
   const [request] = await Promise.all([
     page.waitForRequest(req => req.url().endsWith('/llm-cli/setup') && req.method() === 'POST'),
     grokCard.getByRole('button', { name: 'Link Grok plan for grok' }).click(),

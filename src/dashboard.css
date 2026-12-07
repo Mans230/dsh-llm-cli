@@ -105,6 +105,8 @@
 .du-link-status { font-size: 11px; color: var(--du-muted); text-align: right; }
 .du-link-status.du-link-on { color: var(--du-teal); }
 .du-link-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.du-link-device { margin: 0; font-size: 11px; }
+.du-link-device a { color: var(--du-blue); }
 .du-link-error { font-size: 11px; color: var(--du-danger); }
 .du-link-quota { margin-top: 2px; }
 .du-link-limit { padding: 8px 0; }

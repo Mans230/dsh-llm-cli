@@ -102,11 +102,12 @@ window.__ModuleLoader__.load({
       const error = typeof quota.error === 'string' ? quota.error : ''
       const checked = Number.isFinite(Number(quota.checkedAt)) ? when(quota.checkedAt) : ''
       if (limits.length === 0) {
+        // With no bars there is no last-good value to timestamp. Show the
+        // reason once; a first-probe failure must not claim "Last checked"
+        // beside "Refresh failed" (the probe just failed).
+        const reason = note || quota.unavailableReason || error || 'Quota unavailable'
         return h('div', { className: 'du-link-quota' },
-          h('p', { className: 'du-link-note' }, note || error || 'Quota unavailable'),
-          // A first-probe failure has no last-good timestamp; still show why.
-          error && note ? h('p', { className: 'du-link-error', role: 'alert' }, `Refresh failed: ${error}`) : null,
-          error && checked ? h('p', { className: 'du-link-note' }, `Last checked ${checked}`) : null,
+          h('p', { className: 'du-link-note' }, reason),
         )
       }
       return h('div', { className: 'du-link-quota' }, limits.map((limit, index) => {
@@ -412,6 +413,11 @@ window.__ModuleLoader__.load({
                 : (Array.isArray(installed?.links) ? installed.links : [])
               const optional = route.signInOptional === true || links.some(link => link.optional === true)
               const anyLinked = links.some(link => link.signedIn === true)
+              // The free copy belongs to the native free surface. Once a CLI
+              // shows paid link rows, an unlinked route should not call itself
+              // "Free - no sign-in required".
+              const freeSurface = optional && !anyLinked && links.length === 0
+              const noAccount = optional && !anyLinked && links.length > 0
               const open = expanded[route.id] !== false
               // `aria-controls` must name an element that actually exists; the
               // list is only mounted when there is at least one link and the
@@ -426,7 +432,11 @@ window.__ModuleLoader__.load({
                   onClick: () => setExpanded(current => ({ ...current, [route.id]: !(current[route.id] ?? true) })),
                 },
                   h('span', { className: 'du-provider-card-name' }, route.displayName),
-                  optional && !anyLinked ? h('span', { className: 'du-free-badge' }, 'Free \u2014 no sign-in required') : null,
+                  freeSurface
+                    ? h('span', { className: 'du-free-badge' }, 'Free \u2014 no sign-in required')
+                    : noAccount
+                      ? h('span', { className: 'du-free-badge' }, 'No account linked')
+                      : null,
                   h('span', { className: 'du-provider-card-chevron', 'aria-hidden': 'true' }, open ? '\u25be' : '\u25b8'),
                 ),
                 !installed?.installed ? h('p', { style: S.note }, 'CLI not installed') : null,
@@ -469,21 +479,35 @@ window.__ModuleLoader__.load({
                         // This link shares another link's credential; mutating it
                         // here would sign out that other link too.
                         ? h('span', { className: 'du-link-note du-link-manage' }, link.manageNote ?? 'Manage this credential from the CLI.')
-                        : linkSignedIn === true
+                        : row.pending
+                          // Cancel the pending CLI login; never sign the
+                          // credential out to stop the wait.
                           ? h('button', {
                               type: 'button', style: S.button, disabled: row.busy,
-                              'aria-label': `Unlink ${link.label} from ${route.displayName}`,
-                              onClick: () => { if (typeof window === 'undefined' || window.confirm(`Unlink ${link.label} from ${route.displayName}? This removes only that link's stored credential.`)) providerAction(route.id, 'unlink', link.id) },
-                            }, 'Unlink')
-                          : h('button', {
-                              type: 'button', style: S.button, disabled: row.busy,
-                              'aria-label': `Link ${link.label} for ${route.displayName}`,
-                              onClick: () => providerAction(route.id, 'link', link.id),
-                            }, 'Link'),
+                              'aria-label': `Cancel ${link.label} sign-in`,
+                              onClick: () => providerAction(route.id, 'cancel', link.id),
+                            }, 'Cancel')
+                          : linkSignedIn === true
+                            ? h('button', {
+                                type: 'button', style: S.button, disabled: row.busy,
+                                'aria-label': `Unlink ${link.label} from ${route.displayName}`,
+                                onClick: () => { if (typeof window === 'undefined' || window.confirm(`Unlink ${link.label} from ${route.displayName}? This removes only that link's stored credential.`)) providerAction(route.id, 'unlink', link.id) },
+                              }, 'Unlink')
+                            : h('button', {
+                                type: 'button', style: S.button, disabled: row.busy,
+                                'aria-label': `Link ${link.label} for ${route.displayName}`,
+                                onClick: () => providerAction(route.id, 'link', link.id),
+                              }, 'Link'),
                       row.pending ? h('span', { className: 'du-link-note' }, 'Waiting for browser approval.') : null,
                       row.busy ? h('span', { className: 'du-link-note' }, 'Working on the host\u2026') : null,
                       row.error || link.error ? h('span', { className: 'du-link-error', role: 'alert' }, row.error || link.error) : null,
                     ),
+                    // Device instructions belong to this link's own pending
+                    // state, not the route card. The code stays in memory and is
+                    // never logged or persisted.
+                    row.url ? h('p', { className: 'du-link-device' },
+                      h('a', { href: row.url, target: '_blank', rel: 'noreferrer', style: S.link }, 'Open sign-in page')) : null,
+                    row.code ? h('p', { className: 'du-link-device' }, 'Device code: ', h('strong', null, row.code)) : null,
                     h(LinkQuota, { quota: link.quota }),
                   )
                 })) : null,
