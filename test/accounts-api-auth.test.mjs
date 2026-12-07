@@ -59,13 +59,26 @@ function request({
   address = '127.0.0.1',
   host = '127.0.0.1:3000',
   headers = {},
+  body,
 } = {}) {
-  return {
+  const req = {
     url: path,
     method,
     headers: { host, ...headers },
     socket: { remoteAddress: address },
   }
+  // WP22 enforces the closed POST envelope in the gate; these auth-focused
+  // requests still need a syntactically valid action body to reach the fake.
+  if (method === 'POST') {
+    req.body = body ?? JSON.stringify({
+      action: 'cancel',
+      requestId: '11111111-1111-4111-8111-111111111111',
+      operationId: '22222222-2222-4222-8222-222222222222',
+    })
+  } else if (body !== undefined) {
+    req.body = body
+  }
+  return req
 }
 
 function liveOwner(subject = 'alice') {
