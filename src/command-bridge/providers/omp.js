@@ -18,6 +18,8 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { applyAccountLaunch } from '../../accounts/launch.js'
+import { ompSessionDirectory } from './omp-session.js'
 
 export const OMP_PROVIDER = 'omp'
 const OMP_CATALOG_ID = 'catalog'
@@ -27,7 +29,6 @@ const DEFAULT_RUN_TIMEOUT_MS = 120_000
 const DEFAULT_TURN_TIMEOUT_MS = 30_000
 const DEFAULT_CATALOG_TTL_MS = 300_000
 export const DEFAULT_MAX_OUTPUT = 12_000
-const OMP_RPC_ARGS = ['--mode', 'rpc', '--no-session']
 
 /**
  * The authoritative builtin interactive set. Every other catalog builtin is
@@ -264,6 +265,60 @@ function invocationSignal(providerOrSignal, maybeSignal) {
   return providerOrSignal
 }
 
+/** A launch profile is a single CLI argument, never a flag. */
+function profileValue(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text === '' ? undefined : text
+}
+
+/**
+ * OMP's global `--profile` precedes the mode/verb. It is emitted exactly once;
+ * callers must not also pass a route profile through the spawn wrapper.
+ */
+function ompRpcArgs({ profile, sessionDir, resume, noSession = false } = {}) {
+  const args = []
+  const selected = profileValue(profile)
+  if (selected) args.push('--profile', selected)
+  args.push('--mode', 'rpc')
+  if (noSession || !sessionDir || !resume) args.push('--no-session')
+  else args.push('--session-dir', sessionDir, '--resume', resume)
+  return args
+}
+
+function normalizeLaunchResult(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object') {
+    throw new TypeError('OMP command bridge: resolveLaunch must return a launch context')
+  }
+  const context = value.context && typeof value.context === 'object' ? value.context : value
+  if (context.mode !== 'legacy' && context.mode !== 'managed') {
+    throw new TypeError('OMP command bridge: resolveLaunch returned an invalid launch context')
+  }
+  return context
+}
+
+/**
+ * Resolve the per-operation launch. This is deliberately a function, not a
+ * captured env: a bridge instance outlives a selection change.
+ */
+async function resolveOperationLaunch(resolveLaunch, input) {
+  if (typeof resolveLaunch !== 'function') return undefined
+  return normalizeLaunchResult(await resolveLaunch(input))
+}
+
+function launchProfile(context, fallback) {
+  if (context?.mode === 'managed') return profileValue(context.effectiveProfile)
+  return profileValue(fallback)
+}
+
+/** Apply one context to argv/env without mutating the captured base values. */
+function applyLaunch(context, args, env) {
+  if (!context) return { args, env }
+  const applied = applyAccountLaunch(undefined, args, { env }, context)
+  return { args: applied.args, env: applied.options.env }
+}
+
 /**
  * Build a catalog loader with injectable process I/O for tests.
  *
@@ -271,6 +326,7 @@ function invocationSignal(providerOrSignal, maybeSignal) {
  * @param {Function} [options.spawn] child_process.spawn-compatible function.
  * @param {Function} [options.killTree] Called with the child in `finally`.
  * @param {string} [options.bin] OMP executable.
+ * @param {string} [options.profile] Managed OMP profile prefix.
  * @param {number} [options.timeoutMs] RPC timeout.
  * @param {() => number} [options.now] Clock for `fetchedAt`.
  * @param {() => string | undefined} [options.readVersion] Best-effort CLI version.
@@ -282,12 +338,14 @@ export function createOmpCatalogLoader({
   spawn: spawnProcess = spawn,
   killTree = defaultKillTree,
   bin = defaultOmpBinary(),
+  profile,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   now = Date.now,
   readVersion = () => undefined,
   cwd = tmpdir(),
   env = process.env,
 } = {}) {
+  const catalogArgs = ompRpcArgs({ profile, noSession: true })
   return async function ompLoadCatalog(providerOrSignal, maybeSignal) {
     const signal = invocationSignal(providerOrSignal, maybeSignal)
     if (signal?.aborted) throw abortError(signal)
@@ -297,7 +355,7 @@ export function createOmpCatalogLoader({
     let onAbort
 
     try {
-      child = spawnProcess(bin, OMP_RPC_ARGS, {
+      child = spawnProcess(bin, catalogArgs, {
         cwd,
         env,
         windowsHide: true,
@@ -606,24 +664,16 @@ function dshSessionIdOf(agent) {
   return ''
 }
 
-function safeSessionSegment(value) {
-  const segment = String(value ?? '').trim()
-  if (segment === '' || segment === '.' || segment === '..' || /[\\/]/.test(segment)) {
-    throw new Error('OMP command bridge: the DSH session id is not a safe directory segment')
-  }
-  return segment
-}
-
-function sessionDirectoryFor(ref, base) {
+function sessionDirectoryFor(ref, base, profile) {
   if (typeof ref?.sessionDir === 'string' && ref.sessionDir.trim().length > 0) {
     return ref.sessionDir
   }
   if (typeof base === 'function') return base(ref)
   const root =
     typeof base === 'string' && base.trim().length > 0
-      ? join(base, OMP_PROVIDER)
-      : join(homedir(), '.dsh', 'llm-cli-sessions', OMP_PROVIDER)
-  return join(root, safeSessionSegment(ref.dshSessionId))
+      ? base
+      : join(homedir(), '.dsh', 'llm-cli-sessions')
+  return ompSessionDirectory(root, ref.dshSessionId, profile ?? ref?.profile)
 }
 
 function agentCwdOf(agent) {
@@ -867,6 +917,8 @@ export function createOmpBridge({
   spawn: spawnProcess = spawn,
   killTree = defaultKillTree,
   bin = defaultOmpBinary(),
+  profile: profileOption,
+  resolveLaunch,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
   maxOutput = DEFAULT_MAX_OUTPUT,
@@ -940,13 +992,14 @@ export function createOmpBridge({
       cliSessionId: typeof ref?.cliSessionId === 'string' ? ref.cliSessionId : '',
       replayThroughSeq: Number.isFinite(ref?.replayThroughSeq) ? ref.replayThroughSeq : -1,
       updatedAt: Number.isFinite(ref?.updatedAt) ? ref.updatedAt : now(),
+      ...(profileValue(ref?.profile) ? { profile: profileValue(ref.profile) } : {}),
       ...(typeof ref?.sessionDir === 'string' && ref.sessionDir.trim().length > 0
         ? { sessionDir: ref.sessionDir }
         : {}),
     }
   }
 
-  async function ensureSession({ provider = OMP_PROVIDER, agent, signal } = {}) {
+  async function ensureSession({ provider = OMP_PROVIDER, agent, signal, launch } = {}) {
     void provider
     throwIfAborted(signal)
 
@@ -955,8 +1008,18 @@ export function createOmpBridge({
       throw new Error('OMP command bridge: a DSH session id is required')
     }
 
+    const profile = launchProfile(launch, profileOption)
     const stored = sessionMap?.get?.(dshSessionId, OMP_PROVIDER)
-    if (stored) return normalizeRef(stored, dshSessionId)
+    if (stored) {
+      const storedProfile = profileValue(stored.profile)
+      if (profile !== undefined && storedProfile !== profile) {
+        throw new Error(
+          `OMP session ${stored.cliSessionId || dshSessionId} belongs to profile `
+          + `"${storedProfile ?? 'default'}", not "${profile}"; start a new conversation`,
+        )
+      }
+      return normalizeRef(stored, dshSessionId)
+    }
 
     // OMP4 wires the real id. The placeholder is deterministic and deliberately
     // not persisted: storing it would make the turn adapter resume a fake id.
@@ -966,6 +1029,7 @@ export function createOmpBridge({
       cliSessionId: '',
       replayThroughSeq: -1,
       updatedAt: 0,
+      ...(profile !== undefined ? { profile } : {}),
     }
   }
 
@@ -983,13 +1047,14 @@ export function createOmpBridge({
     return run
   }
 
-  async function runRpcProcess({ args, request, mode, name, ref, agent, signal }) {
+  async function runRpcProcess({ args, request, mode, name, ref, agent, signal, launch }) {
     let child
     try {
       throwIfAborted(signal)
-      child = spawnProcess(bin, args, {
+      const applied = applyLaunch(launch, args, env)
+      child = spawnProcess(bin, applied.args, {
         cwd: resolveCwd(cwd, { agent, ref }),
-        env,
+        env: applied.env,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
@@ -1163,7 +1228,7 @@ export function createOmpBridge({
     }
   }
 
-  async function execute({ name, rawInput, signal, ref, agent }) {
+  async function execute({ name, rawInput, signal, ref, agent, launch }) {
     throwIfAborted(signal)
     const index = await catalogIndexFor(signal)
 
@@ -1182,11 +1247,19 @@ export function createOmpBridge({
 
     const canonical = entry.name
     const builtin = isBuiltinEntry(entry)
-    const directory = sessionDirectoryFor(ref, sessionDir)
+    const selectedProfile = launchProfile(launch, profileOption)
+    const directory = sessionDirectoryFor(ref, sessionDir, selectedProfile)
     // OMP writes the session file itself; the directory must exist first.
     await mkdir(directory)
 
-    const args = ['--mode', 'rpc', '--session-dir', directory]
+    // A managed context owns the profile prefix (`context.argsPrefix`), so the
+    // base argv carries no profile. A legacy launch keeps its explicit option.
+    const args = []
+    if (launch?.mode !== 'managed') {
+      const legacyProfile = profileValue(profileOption)
+      if (legacyProfile) args.push('--profile', legacyProfile)
+    }
+    args.push('--mode', 'rpc', '--session-dir', directory)
     if (typeof ref.cliSessionId === 'string' && ref.cliSessionId.length > 0) {
       args.push('--resume', ref.cliSessionId)
     }
@@ -1200,6 +1273,7 @@ export function createOmpBridge({
         ref,
         agent,
         signal,
+        launch,
       })
     }
 
@@ -1212,6 +1286,7 @@ export function createOmpBridge({
         ref,
         agent,
         signal,
+        launch,
       })
     }
 
@@ -1224,6 +1299,7 @@ export function createOmpBridge({
         ref,
         agent,
         signal,
+        launch,
       })
     }
 
@@ -1236,6 +1312,7 @@ export function createOmpBridge({
       ref,
       agent,
       signal,
+      launch,
     })
   }
 
@@ -1261,8 +1338,26 @@ export function createOmpBridge({
       return { text: renderHelp(index, maxOutput) }
     }
 
-    const ref = suppliedRef ?? await ensureSession({ provider, agent, signal })
-    const key = `${OMP_PROVIDER}:${ref.dshSessionId}:${ref.cliSessionId || 'pending'}`
+    // Resolve per operation: a captured env/profile would retarget an idle
+    // bridge after a selection change.
+    const launch = await resolveOperationLaunch(resolveLaunch, {
+      provider,
+      agent,
+      signal,
+    })
+
+    const selected = launchProfile(launch, profileOption)
+    if (suppliedRef && selected !== undefined) {
+      const stored = profileValue(suppliedRef.profile)
+      if (stored !== selected) {
+        throw new Error(
+          `OMP session ${suppliedRef.cliSessionId || suppliedRef.dshSessionId} belongs to profile `
+          + `"${stored ?? 'default'}", not "${selected}"; start a new conversation`,
+        )
+      }
+    }
+    const ref = suppliedRef ?? await ensureSession({ provider, agent, signal, launch })
+    const key = `${OMP_PROVIDER}:${selected ?? 'legacy'}:${ref.dshSessionId}:${ref.cliSessionId || 'pending'}`
     return serialize(key, () =>
       execute({
         name: invocation.name,
@@ -1270,6 +1365,7 @@ export function createOmpBridge({
         agent,
         signal,
         ref,
+        launch,
       }),
     )
   }
