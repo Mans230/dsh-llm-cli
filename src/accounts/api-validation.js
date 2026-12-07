@@ -694,7 +694,7 @@ async function readRawBody(request, maxBytes, signal) {
     const chunks = []
     let total = 0
     try {
-      await new Promise((resolve, reject) => {
+      return await new Promise((resolve, reject) => {
         const onData = (chunk) => {
           const size = byteLength(chunk)
           if (size === undefined) {
@@ -735,7 +735,6 @@ async function readRawBody(request, maxBytes, signal) {
       if (error instanceof AccountsValidationError) return { invalid: true }
       return { invalid: true }
     }
-    return
   }
   // An empty stream is not automatically a valid JSON body; the parse below
   // turns zero bytes into INVALID_INPUT.

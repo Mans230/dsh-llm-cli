@@ -6,6 +6,7 @@
  * module directly and then proves `api.js` delegates parsing/limits to it.
  * No CLI, credential store, network or real account is touched.
  */
+import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import {
   ACCOUNT_ACTION_NAMES,
@@ -217,6 +218,32 @@ async function parseObject(body, options = {}) {
   return parseAccountsAction(request, { principal: LOCAL, ...options })
 }
 
+/**
+ * An event-emitter-only request host: `on`/`off` but deliberately no
+ * `Symbol.asyncIterator`, `arrayBuffer`, `getReader` or pre-read `body`.
+ */
+function emitterRequest(body, { headers = {}, token } = {}) {
+  const request = new EventEmitter()
+  Object.assign(request, {
+    method: 'POST',
+    url: '/llm-cli/accounts.json',
+    headers: {
+      host: '127.0.0.1:3000',
+      'content-type': 'application/json',
+      ...(token === undefined ? {} : { [ACCOUNTS_ACTION_HEADER]: token }),
+      ...headers,
+    },
+    socket: { remoteAddress: '127.0.0.1' },
+    pause() {},
+    resume() {},
+  })
+  setImmediate(() => {
+    if (body !== undefined) request.emit('data', Buffer.from(body))
+    request.emit('end')
+  })
+  return request
+}
+
 const pollutedJson = `{"action":"use","provider":"codex","accountId":"codex:work","requestId":"${UUID}","__proto__":{"polluted":true}}`
 const polluted = await parse(pollutedJson)
 assertInvalid(polluted, 'a __proto__ key is refused')
@@ -267,6 +294,17 @@ assertEqual(invalidUtf8.code, 'INVALID_INPUT', 'invalid UTF-8 is rejected')
 const badJson = await parse('{not json')
 assertEqual(badJson.code, 'INVALID_INPUT', 'malformed JSON is rejected')
 assert(!badJson.message.includes('not json'), 'the malformed body is not echoed')
+
+// A host that only exposes EventEmitter-style body events (no asyncIterator)
+// must still return the resolved body; the old path silently returned undefined.
+const emitterParsed = await parseAccountsAction(
+  emitterRequest(JSON.stringify(envelope())),
+  { principal: LOCAL },
+)
+assert(emitterParsed.ok === true, 'an event-emitter-only request parses successfully')
+assertEqual(emitterParsed.value.action, 'use', 'the event-emitter-only body reached the action schema')
+assertEqual(emitterParsed.value.body.accountId, 'codex:work', 'the event-emitter-only body is normalized')
+assert(typeof emitterParsed.value.body.requestId === 'string', 'the event-emitter-only body keeps its UUID')
 
 // --- 6. Content type is exact.
 for (const value of ['application/json', 'application/json; charset=utf-8', 'Application/JSON; Charset=UTF-8']) {
@@ -449,6 +487,13 @@ let response = await callApi(api, apiRequest(envelope()))
 assertEqual(response.status, 200, 'a valid POST reaches the action delegate')
 assertEqual(seenAction.action, 'use', 'the delegate receives the parsed action')
 assertEqual(seenAction.body.accountId, 'codex:work', 'the delegate receives the normalized body')
+
+// The same valid POST through an event-emitter-only host request must succeed;
+// the pre-fix bare return made this path an INTERNAL 500.
+response = await callApi(api, emitterRequest(JSON.stringify(envelope()), { token: API_TOKEN }))
+assertEqual(response.status, 200, 'an event-emitter-only POST succeeds through api.js')
+assertEqual(seenAction.action, 'use', 'the gate passed the event-emitter parsed action to the delegate')
+assertEqual(seenAction.body.accountId, 'codex:work', 'the gate passed the event-emitter normalized body')
 
 response = await callApi(api, apiRequest(envelope({ home: '/tmp/secret' })))
 assertEqual(response.status, 400, 'api.js returns 400 for an unknown key')
