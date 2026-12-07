@@ -18,7 +18,7 @@
  * `{ code, stdout, stderr }`. Passing `signal` is what lets the runner kill the
  * child process on timeout or caller cancellation.
  */
-import { projectAccountView, redactAccountText } from './adapter.js'
+import { HERMES_PROFILE_ENV, projectAccountView, redactAccountText } from './adapter.js'
 import { ACCOUNT_STATUS, ERROR_CODES, PROVIDERS, TIMEOUT_MS } from './types.js'
 
 export const HERMES_PROVIDER = 'hermes'
@@ -130,18 +130,24 @@ function profileFrom(route, fallback) {
 }
 
 /**
- * A clean probe environment: the injected base env is copied, an ambient
- * `HERMES_PROFILE` is removed so the explicit `-p` is authoritative (the
- * factory captures a valid ambient value as its last fallback), and Python's
- * stdio encoding is forced to UTF-8 because Hermes prints `\u2190`.
- * `HERMES_HOME` is deliberately preserved: it is the install's credential
- * root, not a profile selector.
+ * A clean probe environment: the injected base env is copied, every ambient
+ * Hermes install/profile selector is removed, and Python's stdio encoding is
+ * forced to UTF-8 because Hermes prints `\u2190`.
+ *
+ * The cleared names are exactly `bindingEnv`'s `HERMES_PROFILE_ENV` table
+ * (`HERMES_HOME`, `HERMES_PROFILE`, `HERMES_CONFIG`, `HERMES_CONFIG_DIR`).
+ * `bindingEnv` deliberately clears `HERMES_HOME` for a `hermesCredential`
+ * binding, so a spawn runs against the default install root plus the explicit
+ * `-p <profile>`. The probe clears the same names to guarantee it reads the
+ * root a spawn would use; an inherited custom `HERMES_HOME` is an install-level
+ * selection that the account model does not own.
  */
 function probeEnvFor(baseEnv, platform) {
   const env = { ...(baseEnv ?? {}) }
+  const cleared = new Set(HERMES_PROFILE_ENV)
   for (const key of Object.keys(env)) {
     const name = platform === 'win32' ? key.toUpperCase() : key
-    if (name === PROFILE_ENV_NAME) delete env[key]
+    if (cleared.has(name)) delete env[key]
   }
   env.PYTHONIOENCODING = 'utf-8'
   env.PYTHONUTF8 = '1'
@@ -278,24 +284,13 @@ function statusDetailOf(form, text) {
 }
 
 /**
- * Parse one `#<index> ...` row. Labels may contain spaces, so the id/priority
- * pair is anchored (taking the last match) and the auth type is the final token
- * before `id=`.
+ * Parse the body of one `#<index>` row (everything after the index). The
+ * trailing `←` marker is not part of the body grammar: it is stripped by
+ * `parseRow` only when the remaining text still parses. A label that itself
+ * ends in `\u2190` is therefore preserved instead of being mistaken for the
+ * next-up hint.
  */
-function parseRow(line, providerId) {
-  const rowMatch = /^#([0-9]+)\s+(.*)$/.exec(line)
-  if (!rowMatch) throw parseChanged()
-  const index = Number(rowMatch[1])
-  if (!Number.isSafeInteger(index) || index <= 0) throw parseChanged()
-
-  let body = rowMatch[2].trimEnd()
-  let nextUp = false
-  const marker = /\s*\u2190\s*$/u
-  if (marker.test(body)) {
-    nextUp = true
-    body = body.replace(marker, '').trimEnd()
-  }
-
+function parseRowBody(body, providerId) {
   const pair = /(?:^|\s)id=([0-9a-fA-F]{6})\s+priority=([0-9]+)(?=\s|$)/g
   let match
   let last
@@ -326,7 +321,7 @@ function parseRow(line, providerId) {
   return {
     providerId,
     entryId,
-    index,
+    index: 0,
     label,
     authType,
     priority,
@@ -335,8 +330,38 @@ function parseRow(line, providerId) {
     state: form,
     status: accountStatusOf(form, authType),
     statusDetail: statusDetailOf(form, sourceAndStatus[2] ?? ''),
-    nextUp,
+    nextUp: false,
   }
+}
+
+/**
+ * Parse one `#<index> ...` row. Labels may contain spaces, so the id/priority
+ * pair is anchored (taking the last match) and the auth type is the final token
+ * before `id=`.
+ *
+ * A trailing `←` is the CLI's next-up peek. It is accepted only when the body
+ * is still a complete row after removal; otherwise the arrow belongs to the
+ * label/source text and the row is parsed verbatim with `nextUp: false`.
+ */
+function parseRow(line, providerId) {
+  const rowMatch = /^#([0-9]+)\s+(.*)$/.exec(line)
+  if (!rowMatch) throw parseChanged()
+  const index = Number(rowMatch[1])
+  if (!Number.isSafeInteger(index) || index <= 0) throw parseChanged()
+
+  const body = rowMatch[2].trimEnd()
+  const marker = /\s*\u2190\s*$/u
+  if (marker.test(body)) {
+    const withoutMarker = body.replace(marker, '').trimEnd()
+    try {
+      const parsed = parseRowBody(withoutMarker, providerId)
+      return { ...parsed, index, nextUp: true }
+    } catch (error) {
+      if (error?.code !== ERROR_CODES.PARSE_CHANGED) throw error
+      // The arrow is text (for example a label ending in `←`), not the marker.
+    }
+  }
+  return { ...parseRowBody(body, providerId), index }
 }
 
 /**
@@ -407,8 +432,63 @@ export function parseHermesAuthList(input) {
   return rows
 }
 
+/** Registry rows, whether the caller passed an array or a registry object. */
+function registryRows(accounts) {
+  if (Array.isArray(accounts)) return accounts
+  if (accounts && typeof accounts.list === 'function') {
+    try {
+      const rows = accounts.list(HERMES_PROVIDER)
+      return Array.isArray(rows) ? rows : []
+    } catch {
+      return []
+    }
+  }
+  if (isPlainObject(accounts) && Array.isArray(accounts.accounts)) return accounts.accounts
+  return []
+}
+
+function registryRowFor(id, accounts) {
+  const target = typeof id === 'string' ? id.trim() : ''
+  if (target === '') return undefined
+  return registryRows(accounts).find((row) => isPlainObject(row) && row.id === target)
+}
+
+/**
+ * A registry selection names a persisted row (`hermes:work`), while this
+ * adapter's rows use the synthesized `<provider>:<entryId>` id. Resolve the
+ * former through its `hermesCredential` binding so selection still marks the
+ * right pool entry in both the list and the status envelope. An already-stable
+ * id passes through unchanged.
+ */
+function resolveSelectionId(raw, accounts) {
+  const id = typeof raw === 'string' ? raw.trim() : ''
+  if (id === '') return undefined
+  for (const row of registryRows(accounts)) {
+    if (!isPlainObject(row) || row.id !== id) continue
+    const binding = row.binding
+    if (binding?.kind !== 'hermesCredential') break
+    const providerId = typeof binding.providerId === 'string' ? binding.providerId : ''
+    const entryId = typeof binding.entryId === 'string' ? binding.entryId.toLowerCase() : ''
+    if (
+      providerId.length > 0 &&
+      providerId.length <= 100 &&
+      /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(providerId) &&
+      /^[0-9a-f]{6}$/.test(entryId)
+    ) {
+      return `${HERMES_PROVIDER}:${providerId}:${entryId}`
+    }
+    break
+  }
+  return id
+}
+
 /** Resolve the registry/host selection with the same precedence as the others. */
 function selectedIdFrom({ route, accounts, selection }) {
+  const raw = selectedRawFrom({ route, accounts, selection })
+  return resolveSelectionId(raw, accounts)
+}
+
+function selectedRawFrom({ route, accounts, selection }) {
   if (typeof selection === 'string') return selection
   if (isPlainObject(selection) && typeof selection[HERMES_PROVIDER] === 'string') {
     return selection[HERMES_PROVIDER]
@@ -561,15 +641,20 @@ function addressOf(value) {
   let providerId
   let entryId
   let profile
+  let profileSpecified = false
   const binding = isPlainObject(value.binding) ? value.binding : undefined
   if (binding?.kind === 'hermesCredential') {
     providerId = binding.providerId
     entryId = binding.entryId
     profile = binding.profile
+    // `profile: null` is the explicit root store, which is not the same as a
+    // row that never named a profile (an unspecified route/factory scope wins).
+    profileSpecified = Object.hasOwn(binding, 'profile') && binding.profile !== undefined
   } else if (value.providerId !== undefined || value.entryId !== undefined) {
     providerId = value.providerId
     entryId = value.entryId
     profile = value.profile
+    profileSpecified = value.profile !== undefined
     if ((providerId === undefined || entryId === undefined) && typeof value.id === 'string') {
       const parsed = addressFromString(value.id)
       if (!parsed.invalid) {
@@ -583,12 +668,14 @@ function addressOf(value) {
     providerId = parsed.providerId
     entryId = parsed.entryId
     profile = value.profile
+    profileSpecified = value.profile !== undefined
   } else if (typeof value.accountId === 'string') {
     const parsed = addressFromString(value.accountId)
     if (parsed.invalid) return parsed
     providerId = parsed.providerId
     entryId = parsed.entryId
     profile = value.profile
+    profileSpecified = value.profile !== undefined
   } else {
     return { invalid: true }
   }
@@ -605,6 +692,7 @@ function addressOf(value) {
     providerId: providerId === undefined ? undefined : providerId,
     entryId: entryId.toLowerCase(),
     profile,
+    profileSpecified,
   }
 }
 
@@ -822,6 +910,18 @@ export function createHermesAccounts({
    */
   async function statusAccount(input = {}, extra = {}) {
     const args = statusInput(input, extra)
+    // A registry alias (`hermes:work`) may also be passed as the address
+    // itself; substituting its row preserves the binding's provider, entry id
+    // and explicit profile for the probe.
+    const rawAddress = typeof args.account === 'string'
+      ? args.account
+      : args.account === undefined
+        ? args.accountId
+        : undefined
+    if (typeof rawAddress === 'string') {
+      const alias = registryRowFor(rawAddress, args.accounts)
+      if (alias) args.account = alias
+    }
     const checkedAt = clock()
     const address = addressOf(args.account ?? args.accountId ?? args.id)
     if (address.invalid || !address.entryId) {
@@ -840,7 +940,19 @@ export function createHermesAccounts({
     if (bindingProfile.invalid) {
       return statusFailure(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
     }
-    if (
+    // An explicit `profile: null` binding means the root/default store. It is
+    // *not* the same as an unspecified profile, which follows the route,
+    // factory or ambient scope. A root row must never be probed as `-p work`.
+    const bindingIsRoot = address.profileSpecified && address.profile === null
+    if (bindingIsRoot) {
+      if (profileResult.profile !== undefined) {
+        return statusFailure(
+          ERROR_CODES.INVALID_INPUT,
+          'Hermes account belongs to a different profile',
+          checkedAt,
+        )
+      }
+    } else if (
       profileResult.profile !== undefined &&
       bindingProfile.profile !== undefined &&
       profileResult.profile !== bindingProfile.profile
@@ -851,7 +963,9 @@ export function createHermesAccounts({
         checkedAt,
       )
     }
-    const profileValue = profileResult.profile ?? bindingProfile.profile
+    const profileValue = bindingIsRoot
+      ? undefined
+      : profileResult.profile ?? bindingProfile.profile
     const providerFilter = address.providerId === undefined
       ? undefined
       : address.providerId.toLowerCase()

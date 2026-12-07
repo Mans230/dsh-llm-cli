@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
-import { projectAccountView } from '../src/accounts/adapter.js'
+import { bindingEnv, projectAccountView } from '../src/accounts/adapter.js'
 import { ACCOUNT_STATUS } from '../src/accounts/types.js'
 import { createHermesAccounts } from '../src/accounts/hermes-accounts.js'
 
@@ -474,13 +474,24 @@ function adapterFor(source, options = {}) {
 {
   const { adapter, calls } = adapterFor(FIXTURE, {
     profile: 'factory',
-    env: { HERMES_HOME: 'C:\\hermes-home', HERMES_PROFILE: 'ambient', PATH: 'C:\\Windows' },
+    env: {
+      HERMES_HOME: 'C:\\hermes-home',
+      HERMES_PROFILE: 'ambient',
+      HERMES_CONFIG: 'C:\\hermes-config.yaml',
+      HERMES_CONFIG_DIR: 'C:\\hermes-config',
+      PATH: 'C:\\Windows',
+    },
   })
   const result = await adapter.listAccounts({ route: ROUTE })
   assertEqual(result.accounts.length, 7, 'a factory profile still lists its rows')
   assertEqual(calls[0].args, ['-p', 'factory', 'auth', 'list'], 'the factory profile becomes -p')
   assertEqual(calls[0].env.HERMES_PROFILE, undefined, 'an ambient profile selector is cleared')
-  assertEqual(calls[0].env.HERMES_HOME, 'C:\\hermes-home', 'the install home is preserved')
+  // Parity with `bindingEnv`: a hermesCredential spawn clears HERMES_HOME and
+  // the config roots, so the probe must read the same default root.
+  assertEqual(calls[0].env.HERMES_HOME, undefined, 'the ambient install root is cleared')
+  assertEqual(calls[0].env.HERMES_CONFIG, undefined, 'the ambient config file is cleared')
+  assertEqual(calls[0].env.HERMES_CONFIG_DIR, undefined, 'the ambient config dir is cleared')
+  assertEqual(calls[0].env.PATH, 'C:\\Windows', 'unrelated environment is preserved')
   assertEqual(calls[0].env.PYTHONIOENCODING, 'utf-8', 'child stdout is requested as UTF-8')
   assertEqual(calls[0].env.PYTHONUTF8, '1', 'Python UTF-8 mode is requested')
 
@@ -598,6 +609,152 @@ function adapterFor(source, options = {}) {
   const status = await adapter.statusAccount({ account: work })
   assertEqual(status.account.selected, true, 'a listed row keeps its selection through statusAccount')
   assertEqual(status.account.id, 'hermes:anthropic:8f03ee', 'the status row is the same stable id')
+}
+
+// H1: a registry row id (`hermes:work`) resolves through its credential binding
+// in both list and status. The synthesized id remains directly addressable.
+{
+  const registryRow = {
+    id: 'hermes:work',
+    provider: 'hermes',
+    label: 'Work',
+    binding: { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: null },
+    authType: 'api_key',
+  }
+  const { adapter } = adapterFor(FIXTURE)
+  const listed = await adapter.listAccounts({
+    route: ROUTE,
+    accounts: [registryRow],
+    selection: { hermes: 'hermes:work' },
+  })
+  assertEqual(
+    byId(listed, 'hermes:anthropic:8f03ee').selected,
+    true,
+    'a registry alias selects its synthesized row',
+  )
+  assertEqual(listed.accounts.filter((row) => row.selected).length, 1, 'the alias selects exactly one row')
+
+  const fromRegistry = await adapter.listAccounts({
+    route: ROUTE,
+    accounts: { list: () => [registryRow], selection: () => 'hermes:work' },
+  })
+  assertEqual(
+    byId(fromRegistry, 'hermes:anthropic:8f03ee').selected,
+    true,
+    'the registry selection callback resolves the alias',
+  )
+
+  const status = await adapter.statusAccount({
+    route: ROUTE,
+    account: registryRow,
+    accounts: [registryRow],
+    selection: { hermes: 'hermes:work' },
+  })
+  assertEqual(status.status, 'api-key', 'the aliased row is re-probed')
+  assertEqual(status.accountId, 'hermes:anthropic:8f03ee', 'status reports the synthesized row id')
+  assertEqual(status.account.id, 'hermes:anthropic:8f03ee', 'the projected account uses the same id')
+  assertEqual(status.account.selected, true, 'the registry alias keeps the selected flag')
+
+  const byAlias = await adapter.statusAccount({
+    route: ROUTE,
+    accountId: 'hermes:work',
+    accounts: [registryRow],
+    selection: { hermes: 'hermes:work' },
+  })
+  assertEqual(byAlias.accountId, 'hermes:anthropic:8f03ee', 'an alias accountId resolves to the synthesized id')
+  assertEqual(byAlias.account.selected, true, 'an alias accountId keeps the selected flag')
+
+  const direct = await adapter.listAccounts({
+    route: ROUTE,
+    selection: 'hermes:openai-codex:a1b2c3',
+  })
+  assertEqual(byId(direct, 'hermes:openai-codex:a1b2c3').selected, true, 'a direct stable id still selects')
+
+  // A root binding under a named profile is refused before any spawn (M2).
+  const { adapter: profiled, calls: profiledCalls } = adapterFor(FIXTURE, { profile: 'work' })
+  const rootStatus = await profiled.statusAccount({
+    route: ROUTE,
+    account: registryRow,
+    accounts: [registryRow],
+    selection: { hermes: 'hermes:work' },
+  })
+  assertEqual(rootStatus.code, 'INVALID_INPUT', 'a root binding under a named profile is refused')
+  assertEqual(profiledCalls.length, 0, 'the cross-profile refusal never spawns the CLI')
+}
+
+// M2: an explicit `profile:null` binding is the root store, while an
+// unspecified profile follows the route/factory scope.
+{
+  const { adapter, calls } = adapterFor(FIXTURE)
+  const rootRow = {
+    providerId: 'anthropic',
+    entryId: '8f03ee',
+    binding: { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: null },
+  }
+  const root = await adapter.statusAccount({ route: ROUTE, account: rootRow })
+  assertEqual(root.status, 'api-key', 'an explicit root binding probes the root store')
+  assertEqual(calls[0].args, ['auth', 'list', 'anthropic'], 'a root binding adds no -p')
+
+  const { adapter: factoryAdapter, calls: factoryCalls } = adapterFor(FIXTURE, { profile: 'work' })
+  const unspecified = await factoryAdapter.statusAccount({
+    route: ROUTE,
+    account: { providerId: 'anthropic', entryId: '8f03ee' },
+  })
+  assertEqual(unspecified.status, 'api-key', 'an unspecified profile follows the factory scope')
+  assertEqual(
+    factoryCalls[0].args,
+    ['-p', 'work', 'auth', 'list', 'anthropic'],
+    'the factory profile becomes -p for an unspecified binding',
+  )
+
+  const named = await factoryAdapter.statusAccount({
+    route: ROUTE,
+    account: {
+      binding: { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: 'work' },
+    },
+  })
+  assertEqual(named.status, 'api-key', 'a matching binding profile is accepted under the factory scope')
+}
+
+// M3: the probe env and the spawn binding env agree on the Hermes root/config
+// variables. `bindingEnv` clears them for a credential spawn, so the probe
+// clears the same table and both target the default install root.
+{
+  const binding = { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: null }
+  const spawn = bindingEnv(binding, { provider: 'hermes' })
+  const { adapter, calls } = adapterFor(FIXTURE, {
+    env: {
+      HERMES_HOME: 'C:\\custom-home',
+      HERMES_PROFILE: 'ambient',
+      HERMES_CONFIG: 'C:\\custom.yaml',
+      HERMES_CONFIG_DIR: 'C:\\custom',
+      PATH: 'C:\\Windows',
+    },
+  })
+  await adapter.listAccounts({ route: ROUTE })
+  for (const name of spawn.clear) {
+    assertEqual(
+      calls[0].env[name],
+      undefined,
+      `${name} is cleared by both the probe and the spawn binding`,
+    )
+  }
+  assertEqual(calls[0].env.PATH, 'C:\\Windows', 'the parity scrub leaves the rest of the env intact')
+}
+
+// A label that legitimately ends in the next-up glyph is not the marker.
+{
+  const text = 'anthropic (1 credentials):\n  #1  Work \u2190  api_key id=abcdef priority=0 manual\n'
+  const { adapter } = adapterFor(text)
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.accounts[0].label, 'Work \u2190', 'an arrow inside the label is preserved')
+  assertEqual(result.accounts[0].nextUp, false, 'a label arrow is not treated as next-up')
+
+  const both = 'anthropic (1 credentials):\n  #1  Work \u2190  api_key id=abcdef priority=0 manual \u2190\n'
+  const { adapter: bothAdapter } = adapterFor(both)
+  const bothResult = await bothAdapter.listAccounts({ route: ROUTE })
+  assertEqual(bothResult.accounts[0].label, 'Work \u2190', 'the marker only strips the actual trailing peek')
+  assertEqual(bothResult.accounts[0].nextUp, true, 'the genuine trailing marker is still next-up')
 }
 
 // statusAccount re-reads by entry id, never by index or label, and maps every

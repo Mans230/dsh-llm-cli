@@ -549,6 +549,168 @@ function assertNoSecrets(value, message) {
   )
 }
 
+// M1: a selected registry alias stays selected in statusAccount and the
+// canonical RPC id is what both `accountId` and `account.id` expose.
+{
+  const adapter = makeAdapter()
+  const registryRow = {
+    id: 'omp:work',
+    provider: 'omp',
+    label: 'Work',
+    binding: { kind: 'ompCredential', providerId: 'anthropic', credentialId: 11, profile: null },
+    authType: 'oauth',
+  }
+  const status = await adapter.statusAccount({
+    route: {},
+    account: registryRow,
+    accounts: [registryRow],
+    selection: { omp: 'omp:work' },
+  })
+  assertEqual(status.accountId, 'omp:anthropic:11', 'status reports the canonical credential id')
+  assertEqual(status.account.id, 'omp:anthropic:11', 'the projected row uses the canonical id')
+  assertEqual(status.account.selected, true, 'the registry alias keeps the selected flag')
+
+  const byAlias = await adapter.statusAccount({
+    route: {},
+    accountId: 'omp:work',
+    accounts: [registryRow],
+    selection: { omp: 'omp:work' },
+  })
+  assertEqual(byAlias.accountId, 'omp:anthropic:11', 'an alias accountId resolves to the canonical id')
+  assertEqual(byAlias.account.selected, true, 'an alias accountId keeps the selected flag')
+
+  const registrySelection = await adapter.statusAccount({
+    route: {},
+    account: registryRow,
+    accounts: { list: () => [registryRow], selection: () => 'omp:work' },
+  })
+  assertEqual(
+    registrySelection.account.selected,
+    true,
+    'a registry selection callback resolves the alias in statusAccount',
+  )
+}
+
+// M2: factory/route profiles are carried in the RPC options and rows record
+// the store they were read from.
+{
+  const calls = []
+  const adapter = makeAdapter(defaultHandler(), calls, { profile: 'work' })
+  const listed = await adapter.listAccounts({ route: {}, accounts: [] })
+  const catalogCall = calls.find((call) => call.method === 'get_login_providers')
+  assertEqual(catalogCall.options.profile, 'work', 'the factory profile scopes the catalog probe')
+  const accountCalls = calls.filter((call) => call.method === 'get_logout_accounts')
+  assert(accountCalls.length > 0, 'a profiled list reads provider accounts')
+  assert(
+    accountCalls.every((call) => call.options.profile === 'work'),
+    'the factory profile scopes every provider probe',
+  )
+  assertEqual(listed.accounts[0].profile, 'work', 'rows record the store they were read from')
+
+  calls.length = 0
+  const status = await adapter.statusAccount({ route: {}, accountId: 'omp:anthropic:11' })
+  assertEqual(status.profile, 'work', 'status reports its profile')
+  const statusCall = calls.find((call) => call.method === 'get_logout_accounts')
+  assertEqual(statusCall.options.profile, 'work', 'status re-probes the factory profile store')
+
+  calls.length = 0
+  await adapter.statusAccount({ route: { profile: 'route-work' }, accountId: 'omp:anthropic:11' })
+  assertEqual(
+    calls.find((call) => call.method === 'get_logout_accounts').options.profile,
+    'route-work',
+    'a route profile overrides the factory profile',
+  )
+
+  // A named factory profile must not probe a root-bound registry row.
+  calls.length = 0
+  const rootRow = {
+    id: 'omp:root',
+    provider: 'omp',
+    label: 'Root',
+    binding: { kind: 'ompCredential', providerId: 'anthropic', credentialId: 11, profile: null },
+    authType: 'oauth',
+  }
+  const mismatch = await adapter.statusAccount({ route: {}, account: rootRow })
+  assertEqual(mismatch.code, 'INVALID_INPUT', 'a root binding under a named profile is refused')
+  assertEqual(calls.length, 0, 'the profile conflict never opens the RPC')
+
+  const otherRow = {
+    id: 'omp:other',
+    provider: 'omp',
+    label: 'Other',
+    binding: { kind: 'ompCredential', providerId: 'anthropic', credentialId: 11, profile: 'other' },
+    authType: 'oauth',
+  }
+  const other = await adapter.statusAccount({ route: {}, account: otherRow })
+  assertEqual(other.code, 'INVALID_INPUT', 'a binding from another profile is refused')
+}
+
+// M2: without an explicit profile, a registry binding scopes that provider's
+// probe; conflicting binding profiles for one provider fail closed.
+{
+  const calls = []
+  const adapter = makeAdapter(defaultHandler(), calls)
+  const registryRow = {
+    id: 'omp:work',
+    provider: 'omp',
+    label: 'Work',
+    binding: { kind: 'ompCredential', providerId: 'anthropic', credentialId: 11, profile: 'work' },
+    authType: 'oauth',
+  }
+  const listed = await adapter.listAccounts({ route: {}, accounts: [registryRow] })
+  const anthropicCall = calls.find(
+    (call) => call.method === 'get_logout_accounts' && call.params.providerId === 'anthropic',
+  )
+  assertEqual(anthropicCall.options.profile, 'work', 'a binding profile scopes that provider probe')
+  assertEqual(rowById(listed, 'omp:anthropic:11').profile, 'work', 'the row records the binding profile')
+
+  calls.length = 0
+  const status = await adapter.statusAccount({ route: {}, account: registryRow, accounts: [registryRow] })
+  assertEqual(status.profile, 'work', 'status uses the binding profile with no factory/route profile')
+  assertEqual(calls[0].options.profile, 'work', 'the binding profile is carried in the status RPC options')
+
+  const conflicting = [
+    registryRow,
+    {
+      id: 'omp:root',
+      provider: 'omp',
+      label: 'Root',
+      binding: { kind: 'ompCredential', providerId: 'anthropic', credentialId: 12, profile: null },
+      authType: 'oauth',
+    },
+  ]
+  const ambiguous = await makeAdapter().listAccounts({ route: {}, accounts: conflicting })
+  assertEqual(ambiguous.code, 'INVALID_INPUT', 'conflicting binding profiles for one provider fail closed')
+  assertEqual(ambiguous.accounts.length, 0, 'an ambiguous profile returns no rows')
+}
+
+// Low: OMP primary labels and provider names drop credential-shaped text while
+// keeping the account email that the UI uses as the label.
+{
+  const catalog = [
+    { id: 'opencode-zen', name: 'sk-live-SECRETNAME Console', available: true, authenticated: true },
+  ]
+  const rows = {
+    'opencode-zen': [
+      {
+        credentialId: 3,
+        provider: 'opencode-zen',
+        label: 'sk-live-SECRETLABEL owner@example.com',
+        detail: '',
+        type: 'api_key',
+        active: false,
+      },
+    ],
+  }
+  const adapter = makeAdapter(defaultHandler(catalog, rows))
+  const result = await adapter.listAccounts({ route: {}, accounts: [] })
+  const row = result.accounts[0]
+  assert(!jsonIncludes(row, 'SECRETLABEL'), 'a secret-shaped label is redacted')
+  assert(row.label.includes('<redacted>'), 'the redacted label keeps the marker')
+  assert(row.label.includes('owner@example.com'), 'the account email is kept as the display label')
+  assert(!jsonIncludes(result, 'SECRETNAME'), 'a secret-shaped provider name is redacted')
+}
+
 // API-key status re-probes through the safe account list without a catalog call.
 {
   const calls = []

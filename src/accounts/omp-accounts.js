@@ -43,6 +43,8 @@ const PROVIDER_ACCOUNTS_METHOD = 'get_logout_accounts'
 const DEFAULT_TIMEOUT_MS = OMP_RPC_TIMEOUT_MS
 const MAX_DETAIL_LENGTH = 500
 const MAX_CONNECTION_LENGTH = 300
+const MAX_LABEL_LENGTH = 200
+const MAX_PROFILE_LENGTH = 200
 const NEUTRAL_LABEL = 'OMP credential'
 const ACTIVE_SCOPE = PROVIDERS.omp.activeScope
 
@@ -91,6 +93,64 @@ function cleanSafeText(value, maxLength = 200) {
   if (text === undefined) return undefined
   const safe = redactAccountText(text, { maxLength })
   return safe === '' ? undefined : safe
+}
+
+/**
+ * A primary display label may keep the account email (research §9 wants the
+ * email as the UI label), but a credential-shaped label must not cross. Apply
+ * every secret-shaped rule and skip only the email rewrite.
+ */
+function safeDisplayText(value, maxLength = MAX_LABEL_LENGTH) {
+  if (typeof value !== 'string') return undefined
+  const safe = redactAccountText(value, { maxLength, keepEmails: true })
+  return safe === '' ? undefined : safe
+}
+
+/**
+ * OMP profiles isolate the whole credential store (`--profile`/`OMP_PROFILE`).
+ * `null` is the explicit root profile; `undefined` means "not specified", so a
+ * route/factory scope can still apply. A flag-shaped, control-character or
+ * over-long name is refused so it can never become a host argv flag.
+ *
+ * @returns {{profile?: string, invalid?: true}}
+ */
+function normalizeProfile(value) {
+  if (value === undefined || value === null) return {}
+  if (typeof value !== 'string') return { invalid: true }
+  const text = value.trim()
+  if (text === '') return {}
+  if (text.length > MAX_PROFILE_LENGTH || text.startsWith('-') || /[\u0000-\u001f\u007f]/.test(text)) {
+    return { invalid: true }
+  }
+  return { profile: text }
+}
+
+/**
+ * Read an OMP credential binding's profile without collapsing an explicit
+ * `null` (root) into "not specified". A persisted row records which store it
+ * lives in only through its binding.
+ *
+ * @returns {{specified: boolean, profile?: string|null, invalid?: true}}
+ */
+function bindingProfileOf(binding) {
+  if (!isPlainObject(binding) || !Object.hasOwn(binding, 'profile')) return { specified: false }
+  if (binding.profile === null) return { specified: true, profile: null }
+  const normalized = normalizeProfile(binding.profile)
+  if (normalized.invalid) return { specified: true, invalid: true }
+  return { specified: true, profile: normalized.profile ?? null }
+}
+
+/** Route profile wins over the factory default; an explicit route `null` is root. */
+function profileScopeOf(route, factoryProfile) {
+  if (isPlainObject(route) && Object.hasOwn(route, 'profile')) {
+    if (route.profile === null) return { specified: true, profile: null }
+    const normalized = normalizeProfile(route.profile)
+    if (normalized.invalid) return { specified: true, invalid: true }
+    if (normalized.profile !== undefined) return { specified: true, profile: normalized.profile }
+  }
+  return factoryProfile !== undefined
+    ? { specified: true, profile: factoryProfile }
+    : { specified: false, profile: null }
 }
 
 function parseChanged(method) {
@@ -159,7 +219,7 @@ function parseProviders(value) {
     seen.add(id)
     providers.push({
       id,
-      name: cleanText(entry.name, 200) ?? id,
+      name: safeDisplayText(entry.name, MAX_LABEL_LENGTH) ?? id,
       authenticated: entry.authenticated === true,
       available: entry.available !== false,
     })
@@ -284,6 +344,8 @@ function parseAccountId(id) {
  */
 function rowFor(providerId, providerName, entry, options = {}) {
   const session = options.session === true
+  // A row belongs to the store its query targeted; `null` is the root profile.
+  const profile = typeof options.profile === 'string' ? options.profile : null
   const id = accountIdFor(providerId, entry.credentialId)
   const authType = authTypeFor(entry.type)
   const status = statusForType(entry.type)
@@ -294,16 +356,14 @@ function rowFor(providerId, providerName, entry, options = {}) {
     // An empty RPC label must never become an id-derived
     // `omp:<provider>:<credential>` primary label; the stable id stays in `id`
     // and the provider/detail carry the secondary context.
-    label: typeof entry.label === 'string' && entry.label.trim() !== ''
-      ? entry.label
-      : NEUTRAL_LABEL,
+    label: safeDisplayText(entry.label) ?? NEUTRAL_LABEL,
     authType,
     status,
     binding: {
       kind: 'ompCredential',
       providerId,
       credentialId: entry.credentialId,
-      profile: null,
+      profile,
     },
   }
   const view = projectAccountView(account, {
@@ -319,6 +379,7 @@ function rowFor(providerId, providerName, entry, options = {}) {
     ...view,
     providerId,
     providerName,
+    profile,
     credentialId: entry.credentialId,
     group: providerName,
     // Raw RPC type plus a display label; `authType` remains the contract value.
@@ -351,6 +412,15 @@ function registryRows(accounts) {
     return { rows: accounts.accounts }
   }
   return { rows: [] }
+}
+
+function registryRowFor(id, accounts) {
+  const target = cleanText(id, 200)
+  if (!target) return undefined
+  for (const row of registryRows(accounts).rows) {
+    if (isPlainObject(row) && row.id === target) return row
+  }
+  return undefined
 }
 
 function registryProviderIds(accounts) {
@@ -411,19 +481,46 @@ function providerNames(args) {
   if (!isPlainObject(source)) return names
   for (const [id, name] of Object.entries(source)) {
     const providerId = cleanText(id, 120)
-    const providerName = cleanText(name, 200)
+    const providerName = safeDisplayText(name, MAX_LABEL_LENGTH)
     if (providerId && providerName) names.set(providerId, providerName)
   }
   return names
 }
 
 /**
+ * Profile scopes recorded by registry bindings, per OMP provider. Only an
+ * explicit binding profile (string or `null` root) is recorded; an invalid or
+ * unspecified value contributes nothing.
+ *
+ * @returns {Map<string, Set<string|null>>}
+ */
+function registryProfileScopes(accounts) {
+  const scopes = new Map()
+  for (const row of registryRows(accounts).rows) {
+    if (!isPlainObject(row) || row.provider !== PROVIDER) continue
+    const binding = row.binding
+    if (binding?.kind !== 'ompCredential') continue
+    const providerId = cleanText(binding.providerId, 120)
+    if (!providerId) continue
+    const scope = bindingProfileOf(binding)
+    if (!scope.specified || scope.invalid) continue
+    if (!scopes.has(providerId)) scopes.set(providerId, new Set())
+    scopes.get(providerId).add(scope.profile)
+  }
+  return scopes
+}
+
+/**
  * A registry selection usually names a persisted row (`omp:work`), while this
  * adapter's rows use the RPC credential id (`omp:<provider>:<credential>`).
  * Resolve the former through its `ompCredential` binding so selection still
- * marks the right row. An already-stable id passes through unchanged.
+ * marks the right row, carrying the binding profile so a same-id credential in
+ * another profile is not marked by mistake. An already-stable id passes
+ * through unchanged with an unspecified profile.
+ *
+ * @returns {{id: string, profile?: string|null}|undefined}
  */
-function resolveSelectionId(raw, accounts) {
+function resolveSelection(raw, accounts) {
   const id = cleanText(raw, 200)
   if (!id) return undefined
   for (const row of registryRows(accounts).rows) {
@@ -432,24 +529,28 @@ function resolveSelectionId(raw, accounts) {
     if (binding?.kind !== 'ompCredential') break
     const providerId = cleanText(binding.providerId, 120)
     if (providerId && Number.isSafeInteger(binding.credentialId) && binding.credentialId >= 0) {
-      return accountIdFor(providerId, binding.credentialId)
+      const scope = bindingProfileOf(binding)
+      return {
+        id: accountIdFor(providerId, binding.credentialId),
+        profile: scope.specified && !scope.invalid ? scope.profile : undefined,
+      }
     }
     break
   }
-  return id
+  return { id }
 }
 
-function selectionIdFrom(args, accounts) {
+function selectionFrom(args, accounts) {
   const value = args.selection ?? args.selectedId
-  if (typeof value === 'string') return resolveSelectionId(value, accounts)
+  if (typeof value === 'string') return resolveSelection(value, accounts)
   if (isPlainObject(value)) {
     const candidate = value[PROVIDER] ?? value.selectedAccountId
-    if (typeof candidate === 'string') return resolveSelectionId(candidate, accounts)
+    if (typeof candidate === 'string') return resolveSelection(candidate, accounts)
   }
   if (accounts && typeof accounts.selection === 'function') {
     try {
       const selected = accounts.selection(PROVIDER)
-      if (typeof selected === 'string') return resolveSelectionId(selected, accounts)
+      if (typeof selected === 'string') return resolveSelection(selected, accounts)
     } catch {
       // A registry read failure is reported by `registryRows`; selection is
       // allowed to fall back to the default row.
@@ -457,13 +558,13 @@ function selectionIdFrom(args, accounts) {
   }
   if (isPlainObject(accounts) && isPlainObject(accounts.selection)) {
     const selected = accounts.selection[PROVIDER]
-    if (typeof selected === 'string') return resolveSelectionId(selected, accounts)
+    if (typeof selected === 'string') return resolveSelection(selected, accounts)
   }
   if (typeof args.route?.selectedAccountId === 'string') {
-    return resolveSelectionId(args.route.selectedAccountId, accounts)
+    return resolveSelection(args.route.selectedAccountId, accounts)
   }
   if (typeof args.route?.accountId === 'string') {
-    return resolveSelectionId(args.route.accountId, accounts)
+    return resolveSelection(args.route.accountId, accounts)
   }
   return undefined
 }
@@ -526,18 +627,32 @@ function descriptorFrom(args) {
     }
     return undefined
   }
+  // A listed row carries its store scope in adapter metadata; a registry row
+  // carries it in the credential binding. An explicit `null` is the root store.
+  const profileScope = binding
+    ? bindingProfileOf(binding)
+    : (Object.hasOwn(account, 'profile') && account.profile !== undefined
+      ? bindingProfileOf({ profile: account.profile })
+      : { specified: false })
   return {
-    id: id ?? accountIdFor(providerId, credentialId),
+    // Always address the measured RPC credential rather than a registry alias:
+    // one row has one canonical id in both the list and the status envelope.
+    id: accountIdFor(providerId, credentialId),
     providerId,
     credentialId,
+    profileSpecified: profileScope.specified,
+    profile: profileScope.profile,
+    profileInvalid: profileScope.invalid === true,
     supplied: account,
     staticOnly: false,
   }
 }
 
-function selectedForList(explicit, row) {
-  if (explicit !== undefined) return row.id === explicit
-  return false
+function selectedForList(selection, row) {
+  if (!selection) return false
+  if (row.id !== selection.id) return false
+  if (selection.profile !== undefined && row.profile !== selection.profile) return false
+  return true
 }
 
 function errorResult(code, message, checkedAt) {
@@ -553,6 +668,21 @@ function errorResult(code, message, checkedAt) {
     checkedAt,
     code,
     error: { code, message: safeMessage },
+  }
+}
+
+/** Fixed, non-secret status failure used before any RPC is opened. */
+function statusFailure(code, message, checkedAt, accountId) {
+  const detail = redactAccountText(message)
+  return {
+    provider: PROVIDER,
+    status: 'unknown',
+    statusDetail: detail,
+    detail,
+    ...(accountId ? { accountId } : {}),
+    checkedAt,
+    code,
+    error: { code, message: detail },
   }
 }
 
@@ -584,11 +714,19 @@ function messageForCode(code, operation) {
 /**
  * Create a read-only OMP adapter on the S0 account contract.
  *
+ * A factory `profile` scopes every probe to one OMP store (`--profile`); a
+ * route `profile` overrides it, and a registry row's `binding.profile` is used
+ * when neither is set. `profile: null` means the explicit root store. The
+ * resolved profile travels in the injected RPC options (`options.profile`) so
+ * the caller can open the matching OMP session; a row queried that way records
+ * the same profile in its binding instead of falsely claiming root.
+ *
  * @param {{
- *   rpc: (method: string, params: object, options: {signal: AbortSignal, timeoutMs: number}) => Promise<unknown>,
+ *   rpc: (method: string, params: object, options: {signal: AbortSignal, timeoutMs: number, profile?: string}) => Promise<unknown>,
  *   now?: () => number,
  *   timeoutMs?: number,
  *   session?: unknown,
+ *   profile?: string,
  * }} options
  */
 export function createOmpAccounts({
@@ -596,10 +734,13 @@ export function createOmpAccounts({
   now = Date.now,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   session: factorySession,
+  profile: factoryProfileValue,
 } = {}) {
   if (typeof rpc !== 'function') throw new TypeError('createOmpAccounts requires rpc')
   const clock = typeof now === 'function' ? now : Date.now
   const limit = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS
+  const factoryProfile = normalizeProfile(factoryProfileValue)
+  if (factoryProfile.invalid) throw new TypeError('OMP profile must be a non-empty, non-flag string')
 
   /** Run one RPC call with a child signal plus a hard wall clock. */
   async function withDeadline(operation, start, callerSignal) {
@@ -646,23 +787,29 @@ export function createOmpAccounts({
     }
   }
 
-  async function callRpc(method, params, signal) {
+  async function callRpc(method, params, signal, profile) {
     const operation = method === PROVIDER_ACCOUNTS_METHOD ? 'account status' : 'account listing'
     return await withDeadline(
       operation,
-      (childSignal) => rpc(method, params ?? {}, { signal: childSignal, timeoutMs: limit }),
+      (childSignal) => {
+        const options = { signal: childSignal, timeoutMs: limit }
+        // Root/unspecified probes add no profile key; a named profile tells the
+        // injected RPC which OMP store to open.
+        if (typeof profile === 'string') options.profile = profile
+        return rpc(method, params ?? {}, options)
+      },
       signal,
     )
   }
 
-  async function fetchCatalog(signal) {
-    return parseProviders(await callRpc(PROVIDER_CATALOG_METHOD, {}, signal))
+  async function fetchCatalog(signal, profile) {
+    return parseProviders(await callRpc(PROVIDER_CATALOG_METHOD, {}, signal, profile))
   }
 
-  async function fetchAccounts(providerId, signal) {
+  async function fetchAccounts(providerId, profile, signal) {
     return parseAccounts(
       providerId,
-      await callRpc(PROVIDER_ACCOUNTS_METHOD, { providerId }, signal),
+      await callRpc(PROVIDER_ACCOUNTS_METHOD, { providerId }, signal, profile),
     )
   }
 
@@ -734,6 +881,31 @@ export function createOmpAccounts({
     const suppliedCatalog = explicitCatalog(args)
     const names = providerNames(args)
 
+    // Profile scope: an explicit route/factory profile owns every query.
+    // Otherwise a registry binding's profile scopes that provider. Conflicting
+    // binding profiles for one provider are ambiguous and fail closed rather
+    // than silently reading a different store.
+    const scope = profileScopeOf(args.route, factoryProfile.profile)
+    if (scope.invalid) {
+      return errorResult(ERROR_CODES.INVALID_INPUT, 'OMP profile is invalid', checkedAt)
+    }
+    const registryScopes = registryProfileScopes(args.accounts)
+    if (!scope.specified) {
+      const ambiguous = [...registryScopes.values()].some((profiles) => profiles.size > 1)
+      if (ambiguous) {
+        return errorResult(
+          ERROR_CODES.INVALID_INPUT,
+          'OMP profile scope is ambiguous for a provider',
+          checkedAt,
+        )
+      }
+    }
+    const providerProfile = (providerId) => {
+      if (scope.specified) return scope.profile
+      const profiles = registryScopes.get(providerId)
+      return profiles && profiles.size === 1 ? [...profiles][0] : null
+    }
+
     let catalog
     try {
       if (suppliedCatalog) {
@@ -749,7 +921,7 @@ export function createOmpAccounts({
           available: true,
         }))
       } else {
-        catalog = await fetchCatalog(args.signal)
+        catalog = await fetchCatalog(args.signal, scope.specified ? scope.profile : undefined)
       }
     } catch (error) {
       const code = codeForError(error, 'listing')
@@ -799,7 +971,7 @@ export function createOmpAccounts({
       const fetched = await Promise.all(
         targets.map(async (providerId) => ({
           providerId,
-          accounts: await fetchAccounts(providerId, listController.signal),
+          accounts: await fetchAccounts(providerId, providerProfile(providerId), listController.signal),
         })),
       )
       accountsByProvider = new Map(fetched.map((entry) => [entry.providerId, entry.accounts]))
@@ -819,7 +991,7 @@ export function createOmpAccounts({
       )
     }
 
-    const explicitSelected = selectionIdFrom(args, args.accounts)
+    const explicitSelected = selectionFrom(args, args.accounts)
     // Build groups first, then sort rows and choose a default row globally: no
     // selection means the first session-active row, otherwise the first row.
     const groups = []
@@ -827,10 +999,12 @@ export function createOmpAccounts({
     for (const providerId of targets) {
       const meta = byId.get(providerId)
       const entries = accountsByProvider.get(providerId) ?? []
+      const profile = providerProfile(providerId)
       const rows = []
       for (const entry of entries) {
         const row = rowFor(providerId, meta?.name ?? providerId, entry, {
           session: includeSession,
+          profile,
           selected: false,
         })
         if (!row) {
@@ -896,6 +1070,17 @@ export function createOmpAccounts({
    */
   async function statusAccount(input = {}, extra = {}) {
     const args = statusArgs(input, extra)
+    // A registry alias (`omp:work`) may also be passed as the address itself;
+    // substituting its row keeps the canonical id and the binding profile.
+    const address = typeof args.account === 'string'
+      ? args.account
+      : args.account === undefined
+        ? args.accountId
+        : undefined
+    if (typeof address === 'string') {
+      const alias = registryRowFor(address, args.accounts)
+      if (alias) args.account = alias
+    }
     const checkedAt = clock()
     const descriptor = descriptorFrom(args)
     if (!descriptor) {
@@ -914,13 +1099,36 @@ export function createOmpAccounts({
     }
 
     const supplied = descriptor.supplied
-    const explicitSelected = selectionIdFrom(args, args.accounts)
+    // Profile scope: route > factory > the row's binding. A row that records
+    // an explicit profile (including `null` root) may only be probed against
+    // the same store; probing it against another profile is refused before any
+    // RPC so another credential's status can never be reported.
+    const scope = profileScopeOf(args.route, factoryProfile.profile)
+    if (scope.invalid || descriptor.profileInvalid) {
+      return statusFailure(ERROR_CODES.INVALID_INPUT, 'OMP profile is invalid', checkedAt, descriptor.id)
+    }
+    let effectiveProfile = scope.specified ? scope.profile : null
+    if (!descriptor.staticOnly && descriptor.profileSpecified) {
+      if (scope.specified && scope.profile !== descriptor.profile) {
+        return statusFailure(
+          ERROR_CODES.INVALID_INPUT,
+          'OMP account belongs to a different profile',
+          checkedAt,
+          descriptor.id,
+        )
+      }
+      if (!scope.specified) effectiveProfile = descriptor.profile
+    }
+
+    const explicitSelected = selectionFrom(args, args.accounts)
     const suppliedSelection = typeof supplied.selected === 'boolean' ? supplied.selected : undefined
+    let selectionMatches = explicitSelected !== undefined && explicitSelected.id === descriptor.id
+    if (selectionMatches && !descriptor.staticOnly && explicitSelected.profile !== undefined) {
+      selectionMatches = explicitSelected.profile === effectiveProfile
+    }
     const selected = Object.hasOwn(args, 'selected')
       ? args.selected === true
-      : suppliedSelection ?? (explicitSelected === undefined
-        ? true
-        : descriptor.id === explicitSelected)
+      : suppliedSelection ?? (explicitSelected === undefined ? true : selectionMatches)
 
     if (descriptor.staticOnly) {
       const status = ACCOUNT_STATUS.includes(supplied.status) ? supplied.status : 'unknown'
@@ -950,7 +1158,7 @@ export function createOmpAccounts({
     const includeSession = isSessionScoped(args.session ?? args.sessionId ?? args.route?.session ?? args.route?.sessionId ?? factorySession)
     let entries
     try {
-      entries = await fetchAccounts(descriptor.providerId, args.signal)
+      entries = await fetchAccounts(descriptor.providerId, effectiveProfile, args.signal)
     } catch (error) {
       if (args.signal?.aborted) {
         const code = ERROR_CODES.CANCELLED
@@ -984,16 +1192,16 @@ export function createOmpAccounts({
       const detail = 'The OMP credential is no longer stored for this provider'
       const account = rowFor(
         descriptor.providerId,
-        cleanText(supplied.providerName, 200) ?? descriptor.providerId,
+        safeDisplayText(supplied.providerName) ?? descriptor.providerId,
         {
           credentialId: descriptor.credentialId,
           provider: descriptor.providerId,
-          label: cleanText(supplied.label, 200) ?? NEUTRAL_LABEL,
+          label: cleanText(supplied.label, MAX_LABEL_LENGTH) ?? NEUTRAL_LABEL,
           detail,
           type: supplied.authType === 'api_key' ? 'api_key' : 'oauth',
           active: false,
         },
-        { session: includeSession, selected },
+        { session: includeSession, profile: effectiveProfile, selected },
       )
       return {
         provider: PROVIDER,
@@ -1001,6 +1209,7 @@ export function createOmpAccounts({
         statusDetail: detail,
         detail,
         accountId: descriptor.id,
+        profile: effectiveProfile ?? null,
         checkedAt,
         ...(account
           ? { account: { ...account, status: 'signed-out', statusDetail: detail, detail } }
@@ -1010,9 +1219,9 @@ export function createOmpAccounts({
 
     const account = rowFor(
       descriptor.providerId,
-      cleanText(supplied.providerName, 200) ?? descriptor.providerId,
+      safeDisplayText(supplied.providerName) ?? descriptor.providerId,
       entry,
-      { session: includeSession, selected },
+      { session: includeSession, profile: effectiveProfile, selected },
     )
     const status = statusForType(entry.type)
     const detail = account?.detail ?? redactAccountText(entry.detail, { maxLength: MAX_DETAIL_LENGTH })
@@ -1022,6 +1231,7 @@ export function createOmpAccounts({
       ...(detail !== '' ? { statusDetail: detail } : {}),
       detail,
       accountId: descriptor.id,
+      profile: effectiveProfile ?? null,
       credentialId: descriptor.credentialId,
       activeKnown: includeSession,
       ...(includeSession ? { active: entry.active === true } : {}),
