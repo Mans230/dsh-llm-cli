@@ -34,7 +34,8 @@ import {
   bindingKeyOf,
   resolveLaunchContext,
 } from './launch.js'
-import { createSessionBindings } from './session-bindings.js'
+import { createSessionBindings, bindingProofFor } from './session-bindings.js'
+import { accountPaths } from './paths.js'
 import { runCapture as boundedRunCapture } from './transport.js'
 import { createCodexAccounts } from './codex-accounts.js'
 import { createGrokAccounts } from './grok-accounts.js'
@@ -577,15 +578,26 @@ export function wireAccounts(input = {}) {
       return legacy()
     }
     if (!row || row.provider !== provider) return legacy()
+    const identity = managedIdentity(
+      provider,
+      row,
+      input.route,
+      baseEnv,
+      targetPlatform,
+      { paths: input.paths, homeDir: input.homeDir },
+    )
+    // A display-only `default` row is legacy execution, exactly as the sticky
+    // binding manager classifies it; it never gets a durable identity.
+    if (identity.proof === null || identity.proof === 'legacy') return legacy()
     return {
       resolved: {
         kind: 'selection',
         source: 'selection',
         accountId: row.id,
         bindingKey: bindingKeyOf(row, { provider, platform: targetPlatform }),
-        scopeKey: '',
-        generation: 0,
-        proof: row.binding?.kind === 'default' ? 'legacy' : undefined,
+        scopeKey: identity.scopeKey,
+        generation: identity.generation,
+        proof: identity.proof,
       },
       context: resolveLaunchContext({
         provider,
@@ -625,6 +637,48 @@ export function wireAccounts(input = {}) {
         input.platform ?? platform,
       ),
       account: resolved.kind === 'legacy' ? null : getRegistry().get(resolved.accountId),
+    }
+  }
+
+  /**
+   * Project one explicit registry row to the same durable identity the binding
+   * manager resolves: a real proof (never undefined), the physical scope and the
+   * scope generation. The Codex thread creator compares this identity with the
+   * binding a command already carries, so a missing proof made every managed
+   * command-before-turn fail.
+   */
+  function managedIdentity(provider, row, route, baseEnv, targetPlatform, extra = {}) {
+    let scopeKey = ''
+    try {
+      scopeKey = accountPaths({
+        provider,
+        account: row,
+        mode: 'managed',
+        route,
+        env: baseEnv,
+        platform: targetPlatform,
+        paths: extra.paths,
+        config: normalized,
+        homeDir: extra.homeDir ?? input.homeDir,
+      }).scopeKey
+    } catch {
+      // A row whose store cannot be scoped is not a usable managed identity;
+      // the caller's launch-context resolution fails closed separately.
+      scopeKey = ''
+    }
+    let generation = 0
+    if (typeof input.generationOf === 'function' && scopeKey !== '') {
+      try {
+        const value = input.generationOf(scopeKey)
+        if (Number.isSafeInteger(value) && value >= 0) generation = value
+      } catch {
+        generation = 0
+      }
+    }
+    return {
+      scopeKey,
+      generation,
+      proof: bindingProofFor(row),
     }
   }
 
@@ -668,15 +722,34 @@ export function wireAccounts(input = {}) {
     if (!row || row.provider !== provider) {
       throw new AccountError(ERROR_CODES.CONFLICT, 'the selected account is no longer available')
     }
+    const identity = managedIdentity(
+      provider,
+      row,
+      input.route,
+      input.baseEnv ?? input.env ?? process.env,
+      input.platform ?? platform,
+      { paths: input.paths, homeDir: input.homeDir },
+    )
+    // A `default` row is legacy execution, never a managed identity.
+    if (identity.proof === null || identity.proof === 'legacy') {
+      return resolveLegacy({
+        provider,
+        route: input.route,
+        baseEnv: input.baseEnv ?? input.env ?? process.env,
+        platform: input.platform ?? platform,
+        paths: input.paths,
+        homeDir: input.homeDir,
+      })
+    }
     return {
       resolved: {
         kind: 'selection',
         source: 'selection',
         accountId: row.id,
         bindingKey: bindingKeyOf(row, { provider, platform: input.platform ?? platform }),
-        scopeKey: '',
-        generation: 0,
-        proof: undefined,
+        scopeKey: identity.scopeKey,
+        generation: identity.generation,
+        proof: identity.proof,
       },
       context: resolveLaunchContext({
         provider,
@@ -715,6 +788,29 @@ export function wireAccounts(input = {}) {
     return { ...prepared, release }
   }
 
+  /**
+   * Resolve one command operation and hold a store-use lease for its duration.
+   * Unlike `prepare` (turns) this does not persist a binding: command bridges
+   * write the identity at their own session/thread commit point, and a command
+   * that fails closed (for example an unwired provider transport) must leave no
+   * binding-only ref behind. The caller releases exactly once in its `finally`.
+   */
+  async function leaseLaunch(input = {}) {
+    if (state.disposed) throw unavailable('session bindings')
+    const prepared = resolveLaunch(input)
+    if (prepared.resolved.kind === 'legacy') {
+      return { ...prepared, release: async () => {} }
+    }
+    const bindings = getBindings()
+    const lease = await bindings.acquire({
+      dshSessionId: input.dshSessionId,
+      provider: input.provider,
+      resolved: prepared.resolved,
+      metadata: { signal: input.signal },
+    })
+    return { ...prepared, release: () => lease.release() }
+  }
+
   function getLaunch() {
     if (state.disposed) throw unavailable('launch')
     state.launch ??= Object.freeze({
@@ -723,6 +819,7 @@ export function wireAccounts(input = {}) {
       resolveLegacy,
       resolveAccount,
       prepare: prepareLaunch,
+      lease: leaseLaunch,
       apply: applyAccountLaunch,
       bindingKeyOf,
     })

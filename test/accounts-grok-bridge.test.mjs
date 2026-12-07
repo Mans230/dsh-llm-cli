@@ -32,7 +32,7 @@ function agentFor(cwd, sessionId = 'dsh-1') {
   return { id: `agent-${sessionId}`, sessionId, session: { header: { cwd } } }
 }
 
-function seededSession(cwd, dshSessionId = 'dsh-1', cliSessionId = 'cli-9') {
+function seededSession(cwd, dshSessionId = 'dsh-1', cliSessionId = 'cli-9', accountBinding) {
   return {
     dshSessionId,
     provider: PROVIDER,
@@ -40,6 +40,18 @@ function seededSession(cwd, dshSessionId = 'dsh-1', cliSessionId = 'cli-9') {
     cwd,
     replayThroughSeq: -1,
     updatedAt: 1,
+    ...(accountBinding ? { accountBinding } : {}),
+  }
+}
+
+/** The durable identity a managed launch for this home would persist. */
+function bindingFor(home, baseEnv = {}) {
+  const context = contextFor(home, baseEnv)
+  return {
+    accountId: context.accountId,
+    bindingKey: context.bindingKey,
+    generation: 0,
+    proof: context.proof,
   }
 }
 
@@ -219,7 +231,12 @@ test('managed ACP spawn sets GROK_HOME, clears ambient keys and keeps --no-leade
   const cwd = tempWorkspace()
   const baseEnv = { PATH: '/usr/bin', GROK_HOME: '/ambient/grok', XAI_API_KEY: 'secret' }
   const acp = fakeAcp()
-  const sessions = memorySessions([seededSession(cwd)])
+  const sessions = memorySessions([seededSession(
+    cwd,
+    'dsh-1',
+    'cli-9',
+    bindingFor('/profiles/grok-work', baseEnv),
+  )])
   const resolver = resolverFor({ 'dsh-1': '/profiles/grok-work' }, baseEnv)
   const bridge = bridgeFor(acp, { env: baseEnv, sessions, resolveLaunch: resolver.resolveLaunch })
 
@@ -244,7 +261,12 @@ test('a continuing session binding is honored instead of falling back to ambient
   const cwd = tempWorkspace()
   const baseEnv = { PATH: '/usr/bin', GROK_HOME: '/ambient/grok', XAI_API_KEY: 'secret' }
   const acp = fakeAcp()
-  const sessions = memorySessions([seededSession(cwd, 'dsh-1', 'cli-existing')])
+  const sessions = memorySessions([seededSession(
+    cwd,
+    'dsh-1',
+    'cli-existing',
+    bindingFor('/profiles/grok-bound', baseEnv),
+  )])
   const resolver = resolverFor({ 'dsh-1': '/profiles/grok-bound' }, baseEnv)
   const bridge = bridgeFor(acp, { env: baseEnv, sessions, resolveLaunch: resolver.resolveLaunch })
 
@@ -370,4 +392,51 @@ test('managed PTY is rejected before spawn; legacy PTY is preserved', async () =
   const result = await legacy.runCommand({ command: { name: 'export' }, agent: agentFor(cwd) })
   assert.equal(result.text, 'EXPORTED')
   assert.equal(pty.calls.length, 1)
+})
+
+test('a command-created Grok ref persists the account binding and resumes it', async () => {
+  const cwd = tempWorkspace()
+  const baseEnv = { PATH: '/usr/bin' }
+  const acp = fakeAcp()
+  const sessions = memorySessions()
+  const resolver = resolverFor({ 'dsh-1': '/profiles/grok-work' }, baseEnv)
+  const bridge = bridgeFor(acp, { env: baseEnv, sessions, resolveLaunch: resolver.resolveLaunch })
+
+  await bridge.runCommand({ command: { name: 'session-info' }, agent: agentFor(cwd) })
+  const ref = sessions.get('dsh-1', PROVIDER)
+  assert.equal(ref.accountBinding?.accountId, 'grok:work', 'the command-first ref carries its account')
+  assert.equal(ref.accountBinding?.proof, 'home', 'the trusted proof is persisted')
+  assert.equal(ref.accountBinding?.bindingKey, bindingFor('/profiles/grok-work', baseEnv).bindingKey,
+    'the binding key matches the launch')
+
+  const before = acp.calls.length
+  await bridge.runCommand({ command: { name: 'session-info' }, agent: agentFor(cwd) })
+  assert.equal(acp.calls.length, before + 1, 'the second command resumes through ACP')
+  const written = acp.written(acp.calls.length - 1)
+  assert.equal(written.some((message) => message.method === 'session/new'), false,
+    'the second command loads the persisted session instead of creating one')
+  assert.equal(sessions.get('dsh-1', PROVIDER).accountBinding?.accountId, 'grok:work',
+    'the identity is unchanged by the second command')
+})
+
+test('a bound Grok ref refuses a different account before spawning', async () => {
+  const cwd = tempWorkspace()
+  const baseEnv = { PATH: '/usr/bin' }
+  const acp = fakeAcp()
+  const sessions = memorySessions([seededSession(
+    cwd,
+    'dsh-1',
+    'cli-existing',
+    bindingFor('/profiles/grok-a', baseEnv),
+  )])
+  const resolver = resolverFor({ 'dsh-1': '/profiles/grok-b' }, baseEnv)
+  const bridge = bridgeFor(acp, { env: baseEnv, sessions, resolveLaunch: resolver.resolveLaunch })
+
+  await assert.rejects(
+    () => bridge.runCommand({ command: { name: 'context' }, agent: agentFor(cwd) }),
+    /different account|start a new conversation/i,
+  )
+  assert.equal(acp.calls.length, 0, 'no ACP process is spawned for a foreign account')
+  assert.equal(sessions.get('dsh-1', PROVIDER).accountBinding.accountId, 'grok:work',
+    'the bound identity is preserved')
 })

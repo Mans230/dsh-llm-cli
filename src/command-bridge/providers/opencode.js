@@ -2022,6 +2022,45 @@ export function createOpencodeBridge(options = {}) {
     return baseState
   }
 
+  const resolveLaunchOption = typeof options.resolveLaunch === 'function'
+    ? options.resolveLaunch
+    : undefined
+
+  /** Normalize the host envelope to the launch context plus binding snapshot. */
+  function normalizeLaunchValue(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+    const context = value.context && typeof value.context === 'object' ? value.context : value
+    if (context.mode !== 'legacy' && context.mode !== 'managed') return undefined
+    return { context, resolved: value.resolved ?? null }
+  }
+
+  async function resolveOperationLaunch(input = {}) {
+    if (resolveLaunchOption === undefined) return undefined
+    return normalizeLaunchValue(await resolveLaunchOption({
+      provider,
+      agent: input.agent,
+      dshSessionId: resolveDshSessionId(input),
+      cwd: input.cwd,
+      command: input.command,
+      signal: input.signal,
+    }))
+  }
+
+  /**
+   * Managed OpenCode slash commands have no verified server-root/scope
+   * transport in this build (WP44). Refuse before a session or process instead
+   * of silently running the command in the ambient store.
+   */
+  function assertManagedSupported(operation) {
+    if (operation?.context?.mode !== 'managed') return
+    const error = new Error(
+      'OpenCode managed commands need the managed server root/scope transport, '
+      + 'which is not supported in this build',
+    )
+    error.code = 'NOT_SUPPORTED'
+    throw error
+  }
+
   async function ensureSessionInternal(input) {
     const dshSessionId = resolveDshSessionId(input)
     // `input.cwd` and `options.cwd` are explicit wiring fallbacks. There is no
@@ -2265,6 +2304,8 @@ export function createOpencodeBridge(options = {}) {
     const signal = input.signal
 
     return serializeBySession(locks, `${selected}:${dshSessionId}`, async () => {
+      const operation = await resolveOperationLaunch({ ...input, provider: selected, dshSessionId })
+      assertManagedSupported(operation)
       let state = configuredState(input)
       if (state !== undefined && input.catalogUpdate !== undefined) {
         if (typeof state.refreshFromUpdate !== 'function') {
@@ -2341,11 +2382,11 @@ export function createOpencodeBridge(options = {}) {
   async function ensureSession(input = {}) {
     const selected = normalizeProvider(input.provider)
     const dshSessionId = resolveDshSessionId(input)
-    return serializeBySession(locks, `${selected}:${dshSessionId}`, () => ensureSessionInternal({
-      ...input,
-      provider: selected,
-      dshSessionId,
-    }))
+    return serializeBySession(locks, `${selected}:${dshSessionId}`, async () => {
+      const operation = await resolveOperationLaunch({ ...input, provider: selected, dshSessionId })
+      assertManagedSupported(operation)
+      return ensureSessionInternal({ ...input, provider: selected, dshSessionId })
+    })
   }
 
   /**
@@ -2386,6 +2427,9 @@ export function createOpencodeBridge(options = {}) {
     if (name === '') {
       throw new Error('OpenCode command bridge: the command has no usable name')
     }
+    // Managed commands fail closed before approval/session work.
+    const operation = await resolveOperationLaunch({ ...input, provider: selected })
+    assertManagedSupported(operation)
     let state = configuredState(input)
     if (state === undefined) {
       state = catalogCache.get(resolveDshSessionId(input))

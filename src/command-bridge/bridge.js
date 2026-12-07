@@ -225,6 +225,8 @@ function createUserQuestionConfirm(userQuestions) {
  *   per-operation account launch resolver. It is called for every catalog,
  *   session and command operation with the exact agent/session; a provider
  *   factory then receives the resolved context. Nothing is captured at mount.
+ *   An envelope may also carry `release()` for a store-use lease the bridge
+ *   releases in `finally` (success, throw, conflict and dispose).
  * @returns {object} the bridge lifecycle handle.
  */
 export function createCommandBridge({
@@ -429,6 +431,7 @@ export function createCommandBridge({
     const launch = envelope ? result.context : result
     const resolved = envelope ? result.resolved : undefined
     const account = envelope ? result.account : undefined
+    const release = typeof result.release === 'function' ? result.release : undefined
     const fields = {}
     if (resolved !== undefined && resolved !== null) {
       if (resolved.kind === 'conflict') throw launchConflictError(resolved)
@@ -436,7 +439,18 @@ export function createCommandBridge({
     }
     if (launch !== undefined && launch !== null) fields.launch = launch
     if (account !== undefined && account !== null) fields.account = account
+    if (release !== undefined) fields.release = release
     return fields
+  }
+
+  /** Release one store-use lease without masking the operation's own failure. */
+  async function releaseLaunch(release) {
+    if (typeof release !== 'function') return
+    try {
+      await release()
+    } catch (error) {
+      warn(`command bridge: account store lease release failed: ${describeError(error)}`)
+    }
   }
 
   /**
@@ -461,7 +475,14 @@ export function createCommandBridge({
       cwd: context.cwd,
       signal,
     })
-    return { ...context, ...launchFields(resolved) }
+    let fields
+    try {
+      fields = launchFields(resolved)
+    } catch (error) {
+      if (resolved !== null && typeof resolved === 'object') await releaseLaunch(resolved.release)
+      throw error
+    }
+    return { ...context, ...fields }
   }
 
   /** The registered source behind a facade (object or factory). */
@@ -477,8 +498,11 @@ export function createCommandBridge({
 
   /**
    * A provider may be registered as an object (unchanged) or as a factory that
-   * receives the per-operation context. Materialized factories are tracked per
-   * provider generation so disposal is deterministic.
+   * receives the per-operation context. Factories are materialized once per
+   * provider generation and then reused: provider session state, protocol
+   * clients, locks and caches must survive across catalog/session/command
+   * operations. Per-operation context still reaches every method call. A failed
+   * materialization is not cached, so a later retry can succeed.
    */
   async function materializeProvider(provider, context) {
     const source = providerSource(provider)
@@ -490,14 +514,31 @@ export function createCommandBridge({
       }
       return source
     }
-    const bridge = await source(context)
-    if (!isProviderBridge(bridge)) {
-      throw new TypeError(
-        `command bridge: provider factory "${providerLabel(provider)}" did not return a bridge`,
-      )
+    const slot = providerSlot(provider)
+    if (!slot.active) throw lifecycleError(`provider "${providerLabel(provider)}"`, 'disposed')
+    if (slot.instance !== undefined) return slot.instance
+    if (slot.instancePromise !== undefined) return slot.instancePromise
+    const pending = (async () => {
+      const bridge = await source(context)
+      if (!isProviderBridge(bridge)) {
+        throw new TypeError(
+          `command bridge: provider factory "${providerLabel(provider)}" did not return a bridge`,
+        )
+      }
+      if (!slot.active || disposed) {
+        await disposeAdapter(bridge)
+        throw lifecycleError(`provider "${providerLabel(provider)}"`, 'disposed')
+      }
+      slot.instance = bridge
+      slot.instances.add(bridge)
+      return bridge
+    })()
+    slot.instancePromise = pending
+    try {
+      return await pending
+    } finally {
+      if (slot.instancePromise === pending) slot.instancePromise = undefined
     }
-    providerSlot(provider).instances.add(bridge)
-    return bridge
   }
 
   function mergeContext(base, extra) {
@@ -512,20 +553,25 @@ export function createCommandBridge({
   async function invokeProvider(provider, method, args = []) {
     const hint = method === 'loadCatalog' ? (args[2] ?? {}) : (args[0] ?? {})
     const context = await operationContext(provider, hint.agent, hint.signal ?? args[1])
-    const bridge = await materializeProvider(provider, context)
-    const fn = bridge[method]
-    if (typeof fn !== 'function') {
-      // Preflight is optional on the provider contract; a facade must not turn
-      // its absence into a command failure.
-      if (method === 'preflightCommand') return undefined
-      throw new TypeError(
-        `command bridge: provider "${providerLabel(provider)}" does not expose ${method}()`,
-      )
+    const { release, ...operation } = context
+    try {
+      const bridge = await materializeProvider(provider, operation)
+      const fn = bridge[method]
+      if (typeof fn !== 'function') {
+        // Preflight is optional on the provider contract; a facade must not turn
+        // its absence into a command failure.
+        if (method === 'preflightCommand') return undefined
+        throw new TypeError(
+          `command bridge: provider "${providerLabel(provider)}" does not expose ${method}()`,
+        )
+      }
+      if (method === 'loadCatalog') {
+        return await fn.call(bridge, args[0], args[1], mergeContext(args[2], operation))
+      }
+      return await fn.call(bridge, { ...(args[0] ?? {}), context: operation })
+    } finally {
+      await releaseLaunch(release)
     }
-    if (method === 'loadCatalog') {
-      return fn.call(bridge, args[0], args[1], mergeContext(args[2], context))
-    }
-    return fn.call(bridge, { ...(args[0] ?? {}), context })
   }
 
   /** The public provider registry entry: the object itself or a lazy facade. */
@@ -645,6 +691,8 @@ export function createCommandBridge({
         adapter: undefined,
         source: undefined,
         instances: new Set(),
+        instance: undefined,
+        instancePromise: undefined,
       }
       providerSlots.set(providerId, slot)
     }
@@ -685,6 +733,8 @@ export function createCommandBridge({
     slot.adapter = undefined
     const instances = [...slot.instances]
     slot.instances.clear()
+    slot.instance = undefined
+    slot.instancePromise = undefined
     await disposeAdapter(adapter)
     for (const instance of instances) {
       if (instance === adapter) continue
@@ -1012,30 +1062,35 @@ export function createCommandBridge({
       // Resolve and materialize per operation. A retarget that happens while a
       // factory or launch resolver is still running discards that generation.
       const context = await operationContext(provider, state.agent, controller.signal)
-      if (disposed || state.disposed || state.generation !== generation) return
-      const bridge = await materializeProvider(provider, context)
-      if (disposed || state.disposed || state.generation !== generation) return
-      const key = catalogCacheKey(bridge, provider, context)
-      const catalog = await boundedCatalogLoad(
-        cache.get(
-          key,
-          (_key, signal) => bridge.loadCatalog(provider, signal, context),
-          controller.signal,
-        ),
-        controller,
-        provider,
-      )
-      if (disposed || state.disposed || state.generation !== generation) return
-      const dispose = registerForAgent(state.agent, {
-        provider,
-        catalog,
-        runCommand: (input) => runForAgent(state, input),
-      })
-      if (disposed || state.disposed || state.generation !== generation) {
-        dispose()
-        return
+      const { release, ...operation } = context
+      try {
+        if (disposed || state.disposed || state.generation !== generation) return
+        const bridge = await materializeProvider(provider, operation)
+        if (disposed || state.disposed || state.generation !== generation) return
+        const key = catalogCacheKey(bridge, provider, operation)
+        const catalog = await boundedCatalogLoad(
+          cache.get(
+            key,
+            (_key, signal) => bridge.loadCatalog(provider, signal, operation),
+            controller.signal,
+          ),
+          controller,
+          provider,
+        )
+        if (disposed || state.disposed || state.generation !== generation) return
+        const dispose = registerForAgent(state.agent, {
+          provider,
+          catalog,
+          runCommand: (input) => runForAgent(state, input),
+        })
+        if (disposed || state.disposed || state.generation !== generation) {
+          dispose()
+          return
+        }
+        state.disposeRegistration = dispose
+      } finally {
+        await releaseLaunch(release)
       }
-      state.disposeRegistration = dispose
     } catch (error) {
       if (disposed || state.disposed || state.generation !== generation) return
       warn(
@@ -1102,6 +1157,8 @@ export function createCommandBridge({
         adapter: typeof source === 'function' ? undefined : source,
         source,
         instances: new Set(),
+        instance: undefined,
+        instancePromise: undefined,
       }
       providerSlots.set(id, slot)
     } else {

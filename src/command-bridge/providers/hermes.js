@@ -1373,6 +1373,16 @@ function normalizeLaunchResult(value) {
   if (context.mode !== 'legacy' && context.mode !== 'managed') {
     throw new TypeError('Hermes command bridge: resolveLaunch returned an invalid launch context')
   }
+  // Keep the trusted resolved snapshot beside the context so the bridge can
+  // persist the same four-field identity without widening the public shape.
+  if (value.context && value.resolved && typeof value.resolved === 'object') {
+    Object.defineProperty(context, 'resolved', {
+      value: value.resolved,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    })
+  }
   return context
 }
 
@@ -1654,7 +1664,7 @@ export function createHermesBridge(options = {}) {
     ) || process.cwd()
   }
 
-  function persist(ref, sessionId) {
+  async function persist(ref, sessionId, launch) {
     const next = {
       ...ref,
       dshSessionId: ref.dshSessionId,
@@ -1664,6 +1674,17 @@ export function createHermesBridge(options = {}) {
       cwd: ref.cwd,
       replayThroughSeq: Number.isFinite(ref.replayThroughSeq) ? ref.replayThroughSeq : -1,
       updatedAt: now(),
+    }
+    const identity = bindingIdentity(launch)
+    // A managed identity is persisted at the same commit point as the CLI id;
+    // its conflict must surface, not degrade to a warning.
+    if (identity) {
+      if (typeof sessions.commit === 'function') {
+        await sessions.commit(next, { accountBinding: identity })
+        return { ref: { ...next, accountBinding: identity } }
+      }
+      sessions.set({ ...next, accountBinding: identity })
+      return { ref: { ...next, accountBinding: identity } }
     }
     try {
       sessions.set(next)
@@ -1744,6 +1765,45 @@ export function createHermesBridge(options = {}) {
     return sessionId
   }
 
+  /**
+   * The durable four-field identity a managed operation persists. Accepts the
+   * resolver's `resolved` snapshot (attached by `normalizeLaunchResult`) or the
+   * LaunchContext's trusted fields.
+   */
+  function bindingIdentity(launch) {
+    const source = launch?.resolved ?? launch
+    if (!source || source.mode === 'legacy' || source.kind === 'legacy' || source.kind === 'conflict') {
+      return undefined
+    }
+    const { accountId, bindingKey, proof } = source
+    if (typeof accountId !== 'string' || accountId === '') return undefined
+    if (typeof bindingKey !== 'string' || bindingKey === '') return undefined
+    if (typeof proof !== 'string' || proof === '' || proof === 'legacy') return undefined
+    const generation = Number.isSafeInteger(source.generation) && source.generation >= 0
+      ? source.generation
+      : 0
+    return { accountId, bindingKey, generation, proof }
+  }
+
+  function sameBinding(left, right) {
+    return Boolean(left) && Boolean(right) &&
+      left.accountId === right.accountId &&
+      left.bindingKey === right.bindingKey
+  }
+
+  async function persistRef(ref, launch) {
+    const identity = bindingIdentity(launch)
+    if (!identity) {
+      sessions.set(ref)
+      return
+    }
+    if (typeof sessions.commit === 'function') {
+      await sessions.commit(ref, { accountBinding: identity })
+      return
+    }
+    sessions.set({ ...ref, accountBinding: identity })
+  }
+
   async function ensureSessionInternal(input, launch) {
     const dshSessionId = resolveDshSessionId(input)
     const existing = sessions.get(dshSessionId, provider)
@@ -1752,6 +1812,7 @@ export function createHermesBridge(options = {}) {
     await assertProviderConfigured(profile, cwd)
 
     if (existing && typeof existing.cliSessionId === 'string' && existing.cliSessionId !== '') {
+      const identity = bindingIdentity(launch)
       const existingProfile = profileValue(existing.profile)
       if (existingProfile !== undefined && existingProfile !== profile) {
         throw new Error(
@@ -1765,6 +1826,14 @@ export function createHermesBridge(options = {}) {
         throw new Error(
           `Hermes session ${existing.cliSessionId} has no profile and cannot be resumed `
           + `under managed profile "${profile}"; start a new conversation`,
+        )
+      }
+      // Defence in depth: a managed ref must carry exactly this identity. An
+      // older managed ref without a persisted binding is not adopted.
+      if (identity && !sameBinding(existing.accountBinding, identity)) {
+        throw new Error(
+          `Hermes session ${existing.cliSessionId} belongs to a different account; `
+          + 'start a new conversation',
         )
       }
       const refreshed = {
@@ -1811,8 +1880,8 @@ export function createHermesBridge(options = {}) {
       replayThroughSeq: -1,
       updatedAt: now(),
     }
-    sessions.set(ref)
-    return { ...ref }
+    await persistRef(ref, launch)
+    return { ...ref, ...(bindingIdentity(launch) ? { accountBinding: bindingIdentity(launch) } : {}) }
   }
 
   async function ensureSession(input = {}) {
@@ -1895,7 +1964,7 @@ export function createHermesBridge(options = {}) {
         : parsed.text || parsed.result?.text)
       : parsed.result?.text || parsed.text
 
-    const persisted = persist({ ...ref, cliSessionId: sessionId }, sessionId)
+    const persisted = await persist({ ...ref, cliSessionId: sessionId }, sessionId, launch)
     const result = {
       text: boundCommandText(output || '', maxOutput),
       needsInput: false,

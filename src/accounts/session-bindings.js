@@ -96,7 +96,12 @@ function registryIsDegraded(registry) {
   }
 }
 
-function proofFor(row) {
+/**
+ * The trusted proof classification for one registry row. Exported so the host
+ * launch resolver can project an explicit account selection to the same
+ * four-field identity the binding manager persists (WP35/WP32 B1).
+ */
+export function bindingProofFor(row) {
   const binding = row?.binding
   switch (binding?.kind) {
     case 'codexHome':
@@ -114,6 +119,8 @@ function proofFor(row) {
       return null
   }
 }
+
+const proofFor = bindingProofFor
 
 function isProfileGlobal(provider) {
   return PROVIDERS[provider].activeScope === 'profile-global'

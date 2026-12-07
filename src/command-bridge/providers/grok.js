@@ -2229,10 +2229,63 @@ export function createGrokBridge(options = {}) {
     }
   }
 
+  /**
+   * The durable four-field identity a managed operation must persist. Accepts
+   * the resolver's `resolved` snapshot, falling back to the LaunchContext's own
+   * trusted fields (a context-only test seam). A legacy launch has no identity.
+   */
+  function bindingIdentity(operation) {
+    const resolved = operation?.resolved
+    const context = operation?.context
+    const source = resolved ?? context
+    if (!source) return undefined
+    if (source.kind === 'legacy' || source.kind === 'conflict' || source.mode === 'legacy') {
+      return undefined
+    }
+    const { accountId, bindingKey, proof } = source
+    if (typeof accountId !== 'string' || accountId === '') return undefined
+    if (typeof bindingKey !== 'string' || bindingKey === '') return undefined
+    if (typeof proof !== 'string' || proof === '' || proof === 'legacy') return undefined
+    const generation = Number.isSafeInteger(source.generation) && source.generation >= 0
+      ? source.generation
+      : 0
+    return { accountId, bindingKey, generation, proof }
+  }
+
+  function sameBinding(left, right) {
+    return Boolean(left) && Boolean(right) &&
+      left.accountId === right.accountId &&
+      left.bindingKey === right.bindingKey
+  }
+
+  /** Persist a ref and, for a managed operation, its four-field identity. */
+  async function persistRef(ref, operation) {
+    const identity = bindingIdentity(operation)
+    if (!identity) {
+      sessions.set(ref)
+      return
+    }
+    if (typeof sessions.commit === 'function') {
+      await sessions.commit(ref, { accountBinding: identity })
+      return
+    }
+    sessions.set({ ...ref, accountBinding: identity })
+  }
+
   async function ensureSessionInternal({ agent, signal, dshSessionId, cwd, launch }) {
     const operation = launch ?? legacyLaunch()
+    const identity = bindingIdentity(operation)
     const existing = sessions.get(dshSessionId, provider)
     if (existing && typeof existing.cliSessionId === 'string' && existing.cliSessionId !== '') {
+      // Defence in depth: the host resolver already refuses a legacy ref for a
+      // managed selection, but a bridge used directly must not resume a
+      // conversation that belongs to another account (D.4).
+      if (identity && !sameBinding(existing.accountBinding, identity)) {
+        throw new Error(
+          `Grok session ${existing.cliSessionId} belongs to a different account; `
+          + 'start a new conversation',
+        )
+      }
       if (typeof existing.cwd === 'string' && existing.cwd !== '') return { ...existing }
       const nativeCwd = firstString(agentCwd(agent), cwd) || process.cwd()
       const ref = { ...existing, cwd: nativeCwd }
@@ -2272,8 +2325,8 @@ export function createGrokBridge(options = {}) {
       replayThroughSeq: -1,
       updatedAt: now(),
     }
-    sessions.set(ref)
-    return { ...ref }
+    await persistRef(ref, operation)
+    return { ...ref, ...(bindingIdentity(operation) ? { accountBinding: bindingIdentity(operation) } : {}) }
   }
 
   async function ensureSession(input = {}) {

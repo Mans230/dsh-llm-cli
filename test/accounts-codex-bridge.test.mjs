@@ -534,6 +534,89 @@ test('a proven managed PTY runner receives the bound environment', async () => {
   assertEqual(ptyCalls[0].spec.env.ACCOUNT_SENTINEL, 'codex:alpha', 'the account env reaches the PTY')
 })
 
+test('the default Codex thread creator accepts a managed command-first binding', async () => {
+  const hostRoot = mkdtempSync(join(realRoot, 'b1-'))
+  const accountsFile = join(hostRoot, 'accounts.json')
+  const homeA = join(hostRoot, 'home-a')
+  mkdirSync(homeA)
+  const registry = createAccountRegistry({
+    file: accountsFile,
+    profileRoot: hostRoot,
+    accountsRoots: [hostRoot],
+  })
+  await registry.upsert({
+    id: 'codex:alpha',
+    provider: 'codex',
+    label: 'Alpha',
+    authType: 'oauth',
+    binding: { kind: 'codexHome', codexHome: homeA },
+  })
+  await registry.select('codex', 'codex:alpha')
+
+  const logFile = join(hostRoot, 'thread-env.log')
+  const stub = join(hostRoot, 'thread-app-server.mjs')
+  writeFileSync(stub, `import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const log = ${JSON.stringify(logFile)}
+const send = (packet) => console.log(JSON.stringify(packet))
+appendFileSync(log, 'home=' + (process.env.CODEX_HOME ?? '') + '\\n')
+for await (const line of createInterface({ input: process.stdin })) {
+  const packet = JSON.parse(line)
+  if (packet.method === 'initialize') { send({ id: packet.id, result: {} }); continue }
+  if (packet.method === 'initialized') continue
+  if (packet.method === 'thread/start') {
+    appendFileSync(log, 'thread/start\\n')
+    send({ id: packet.id, result: { thread: { id: 'thread-managed-1' } } })
+    continue
+  }
+  if (packet.id !== undefined) send({ id: packet.id, error: { code: -32601, message: 'unsupported' } })
+}
+`, 'utf8')
+
+  const sessions = { header: { cwd: hostRoot }, get: () => ({ header: { cwd: hostRoot } }) }
+  const mounted = mount({
+    accountsFile,
+    accountsRoots: [hostRoot],
+    sessionMapFile: join(hostRoot, 'sessions.json'),
+    providers: {
+      codex: {
+        bin: process.execPath,
+        appServerArgs: [stub],
+      },
+    },
+  }, { sessions })
+  const route = mounted.adapter.config.providers.codex
+  const dshSessionId = 'dsh-b1-managed'
+  const agent = { session: { id: dshSessionId, header: { cwd: hostRoot } } }
+
+  // Command first: resolve the managed selection exactly as a slash command does.
+  const fresh = await mounted.adapter.resolveCommandLaunch('codex', route, { dshSessionId, agent })
+  assert(fresh.binding !== undefined, 'a fresh managed selection carries a durable binding')
+  assertEqual(fresh.binding.proof, 'home', 'the resolved proof is trusted, not undefined')
+
+  // The default thread creator compares that binding with resolveAccount().
+  const created = await mounted.adapter.codexSessions.ensureThread({
+    dshSessionId,
+    cwd: hostRoot,
+    model: 'gpt-6.1-sol',
+    binding: fresh.binding,
+  })
+  assertEqual(created.threadId, 'thread-managed-1', 'the managed thread was created')
+
+  const ref = mounted.adapter.codexSessions.map.get(dshSessionId, 'codex')
+  assertEqual(ref.cliSessionId, 'thread-managed-1', 'the thread id is persisted')
+  assertEqual(ref.accountBinding, fresh.binding, 'the four-field identity is persisted at creation')
+
+  // A second command resolves the sticky bound identity, not a fresh selection.
+  const bound = await mounted.adapter.resolveCommandLaunch('codex', route, { dshSessionId, agent })
+  assertEqual(bound.binding, ref.accountBinding, 'the second command keeps the bound account')
+  assertEqual(bound.env.CODEX_HOME, homeA, 'the thread creator and command share the bound home')
+  const log = readFileSync(logFile, 'utf8')
+  assertMatch(log, new RegExp(`home=${homeA.replace(/\\/g, '\\\\')}`),
+    'the app-server spawned under the bound CODEX_HOME')
+  assertMatch(log, /thread\/start/, 'the default creator issued thread/start')
+})
+
 after(() => {
   rmSync(realRoot, { recursive: true, force: true })
 })

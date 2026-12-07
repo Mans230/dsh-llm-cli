@@ -246,6 +246,39 @@ test('the bin shim and -p are each emitted exactly once', async () => {
   assert.equal(call.options.env.HERMES_HOME, CUSTOM_HOME, 'the custom root reaches the child')
 })
 
+test('a managed Hermes command persists the account binding', async () => {
+  const sessions = memorySessions()
+  const headless = fakeHeadless()
+  const bridge = createHermesBridge({
+    sessions,
+    headless,
+    env: {},
+    resolveLaunch: () => hermesContext(),
+  })
+
+  await bridge.runCommand({
+    provider: HERMES_PROVIDER,
+    command: { name: 'version' },
+    rawInput: '',
+    agent: AGENT,
+  })
+
+  const ref = sessions.get('dsh-hermes', HERMES_PROVIDER)
+  assert.equal(ref.profile, 'team', 'the profile is persisted')
+  assert.equal(ref.accountBinding?.accountId, 'hermes:team', 'the command-first ref carries its account')
+  assert.equal(ref.accountBinding?.proof, 'profile', 'the trusted proof is persisted')
+
+  await bridge.runCommand({
+    provider: HERMES_PROVIDER,
+    command: { name: 'version' },
+    rawInput: '',
+    agent: AGENT,
+  })
+  const again = sessions.get('dsh-hermes', HERMES_PROVIDER)
+  assert.equal(again.accountBinding?.accountId, 'hermes:team', 'the second command keeps the identity')
+  assert.equal(again.cliSessionId, ref.cliSessionId, 'the second command resumes the same CLI session')
+})
+
 test('a mapped Hermes session refuses another profile before spawning', async () => {
   const sessions = memorySessions({
     dshSessionId: 'dsh-hermes',

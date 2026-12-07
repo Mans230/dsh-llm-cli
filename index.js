@@ -3842,8 +3842,48 @@ class CliAdapter {
       : process.env
     return {
       context,
+      resolved: prepared.resolved,
+      account: prepared.account,
       binding: resolvedAccountBinding(prepared.resolved, provider),
       env,
+    }
+  }
+
+  /**
+   * Bridge-level launch: the same sticky resolution as a command plus one
+   * store-use lease held across the catalog/session/command dispatch. No binding
+   * is persisted here; a provider writes its own four-field identity at the
+   * session/thread commit point.
+   */
+  async resolveBridgeLaunch(input = {}) {
+    if (!this.accounts || typeof this.accounts.getLaunch !== 'function') return undefined
+    const provider = input.provider
+    const route = provider ? this.config.providers?.[provider] : undefined
+    if (typeof provider !== 'string' || provider === '' || !route) return undefined
+    const dshSessionId = typeof input.dshSessionId === 'string' && input.dshSessionId !== ''
+      ? input.dshSessionId
+      : dshSessionIdFromAgent(input.agent)
+    if (!dshSessionId) return undefined
+    const launch = await this.accounts.getLaunch()
+    if (typeof launch.lease !== 'function') return undefined
+    const prepared = await launch.lease({
+      provider,
+      dshSessionId,
+      route,
+      baseEnv: process.env,
+      signal: input.signal,
+    })
+    const context = prepared.context
+    const env = context?.mode === 'managed'
+      ? applyAccountLaunch(route, [], { env: process.env }, context).options.env
+      : process.env
+    return {
+      context,
+      resolved: prepared.resolved,
+      account: prepared.account,
+      binding: resolvedAccountBinding(prepared.resolved, provider),
+      env,
+      release: prepared.release,
     }
   }
 
@@ -10067,7 +10107,13 @@ export function apply(ctx, config) {
   if (normalized.commandBridge) {
     let commandBridge
     try {
-      commandBridge = createCommandBridge({ ctx, logger: ctx.logger })
+      commandBridge = createCommandBridge({
+        ctx,
+        logger: ctx.logger,
+        // One store-use lease per catalog/session/command dispatch. The host
+        // resolves the sticky binding and the bridge releases in `finally`.
+        resolveLaunch: (request) => adapter.resolveBridgeLaunch(request),
+      })
 
       // A provider bridge is optional at runtime. A construction failure is
       // logged and skipped; it must never disable the other providers or the
@@ -10090,6 +10136,18 @@ export function apply(ctx, config) {
         remove: (dshSessionId, provider) => accessor().remove(dshSessionId, provider),
         resetWatermark: (dshSessionId, provider) => accessor().resetWatermark(dshSessionId, provider),
         load: () => accessor().load(),
+        // The leased commit surface (addendum B6). A reduced/fake map without it
+        // still gets the legacy set path so provider tests stay simple.
+        commit: (ref, options) => {
+          const map = accessor()
+          return typeof map.commit === 'function' ? map.commit(ref, options) : map.set(ref)
+        },
+        taint: (dshSessionId, provider, options) => {
+          const map = accessor()
+          return typeof map.taint === 'function'
+            ? map.taint(dshSessionId, provider, options)
+            : undefined
+        },
       })
 
       const ompRoute = normalized.providers.omp
@@ -10142,6 +10200,8 @@ export function apply(ctx, config) {
             spawnProcess: grokSpawn,
             bin: grokRoute.bin,
             binArgs: grokRoute.binArgs,
+            // Per-operation account resolution (WP55): never a mount-time env.
+            resolveLaunch: (request) => adapter.resolveCommandLaunch('grok', grokRoute, request),
             ...tuiOptions,
           })
         })
@@ -10187,6 +10247,10 @@ export function apply(ctx, config) {
             binArgs: opencodeRoute.binArgs,
             version,
             logger: ctx.logger,
+            // Per-operation resolution. Managed OpenCode command transport is
+            // not wired yet (WP44), so the bridge fails closed instead of
+            // silently running a slash command in the ambient store.
+            resolveLaunch: (request) => adapter.resolveCommandLaunch('opencode', opencodeRoute, request),
           }
           if (tuiOptions.pty !== undefined) {
             options.pty = tuiOptions.pty
@@ -10224,6 +10288,8 @@ export function apply(ctx, config) {
             spawn: hermesSpawn,
             cwd: normalized.cwd,
             profile: hermesRoute.profile,
+            // Per-operation account resolution; never captured at mount.
+            resolveLaunch: (request) => adapter.resolveCommandLaunch('hermes', hermesRoute, request),
             ...tuiOptions,
           })
         })

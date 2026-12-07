@@ -1811,3 +1811,54 @@ test('refreshCatalog replaces the live allowlist instead of keeping stale names'
   })
   assert.equal(second.text, 'refreshed output')
 })
+
+test('a managed OpenCode command fails closed before any session or PTY work', async () => {
+  const sessions = createMemorySessions()
+  const ptyCalls = []
+  const pty = {
+    tui: true,
+    async run(agent, spec) {
+      ptyCalls.push({ agent, spec })
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  const bridge = createOpencodeBridge({
+    sessions,
+    pty,
+    terminalType: 'bash',
+    catalog: await makeCatalog(),
+    // The host resolver reports a managed selection; the server-root/scope
+    // transport is WP44 work, so this build must refuse instead of running in
+    // the ambient store.
+    resolveLaunch: () => ({
+      context: {
+        mode: 'managed',
+        provider: 'opencode',
+        accountId: 'opencode:work',
+        bindingKey: 'binding-work',
+        proof: 'global',
+      },
+      resolved: {
+        kind: 'selection',
+        accountId: 'opencode:work',
+        bindingKey: 'binding-work',
+        generation: 0,
+        proof: 'global',
+      },
+    }),
+  })
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: 'opencode',
+      command: { name: 'compact' },
+      rawInput: '',
+      agent: agentFor(),
+      signal: new AbortController().signal,
+    }),
+    (error) => error.code === 'NOT_SUPPORTED'
+      && /managed/i.test(error.message),
+  )
+  assert.equal(ptyCalls.length, 0, 'no managed PTY session was spawned')
+  assert.equal(sessions.writes.length, 0, 'no session was created for the refused command')
+})
