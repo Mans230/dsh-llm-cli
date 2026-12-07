@@ -1,0 +1,57 @@
+[
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "connections": [
+      {
+        "type": "credential",
+        "id": "cred_openai_4",
+        "label": "Work",
+        "method": "oauth",
+        "value": { "access": "cli-access-secret", "refresh": "cli-refresh-secret" },
+        "token": "cli-token-secret"
+      },
+      {
+        "type": "credential",
+        "id": "cred_openai_3",
+        "label": "Work",
+        "method": "oauth"
+      },
+      {
+        "type": "credential",
+        "id": "cred_openai_key",
+        "label": "OpenAI Key",
+        "method": "key"
+      }
+    ]
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "connections": [
+      {
+        "type": "env",
+        "names": ["ANTHROPIC_API_KEY"]
+      }
+    ]
+  },
+  {
+    "id": "zai",
+    "name": "Z.AI",
+    "connections": [
+      {
+        "type": "credential",
+        "id": "cred_zai_1",
+        "label": "Z.AI",
+        "method": "external"
+      },
+      {
+        "type": "credential",
+        "id": "cred_zai_2",
+        "label": "Needs Login",
+        "method": "oauth",
+        "status": { "status": "needs_auth" }
+      }
+    ]
+  }
+]

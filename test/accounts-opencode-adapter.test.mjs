@@ -1,0 +1,370 @@
+/**
+ * Read-only OpenCode account adapter.
+ *
+ * Covers the safe CLI JSON source, duplicate labels with distinct credential
+ * ids, API-key vs OAuth vs environment methods, the optional active-flag
+ * projection from `GET /api/credential`, parse-change failure, bounded timeout,
+ * cancellation and the NOT_SUPPORTED read-only capabilities.
+ */
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { assert, assertEqual, assertMatch } from './_assert.mjs'
+import { createOpencodeAccounts } from '../src/accounts/opencode-accounts.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const authListJson = readFileSync(join(here, 'fixtures', 'accounts', 'opencode', 'auth-list.json'), 'utf8')
+const credentialsActive = JSON.parse(
+  readFileSync(join(here, 'fixtures', 'accounts', 'opencode', 'credentials-active.json'), 'utf8'),
+)
+
+const ROUTE = { bin: 'opencode', binArgs: [] }
+const SECRET_MARKERS = [
+  'cli-access-secret',
+  'cli-refresh-secret',
+  'cli-token-secret',
+  'server-refresh-secret',
+  'server-access-secret',
+  'server-api-key-secret',
+  'server-zai-token',
+  'server-zai-access',
+  'account-secret',
+  'sk-',
+]
+
+/**
+ * Fake capture with the host's `(route, args, { env, signal, timeoutMs })`
+ * signature. `hang` waits for the adapter's abort signal, so a timeout test
+ * does not leave a live timer behind.
+ */
+function fakeRunner(source, calls = []) {
+  const run = async (route, args, options = {}) => {
+    calls.push({
+      route,
+      args: [...args],
+      env: options.env,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    })
+    if (source === 'hang') {
+      return await new Promise((_, reject) => {
+        const abort = () => reject(Object.assign(new Error('child killed'), { name: 'AbortError' }))
+        if (options.signal?.aborted) {
+          abort()
+          return
+        }
+        options.signal?.addEventListener('abort', abort, { once: true })
+      })
+    }
+    if (source instanceof Error) throw source
+    if (typeof source === 'function') return source(route, args, options)
+    if (typeof source === 'object' && source !== null) return source
+    return { code: 0, stdout: String(source), stderr: '' }
+  }
+  return { run, calls }
+}
+
+function noSecrets(value, message) {
+  const text = JSON.stringify(value)
+  for (const marker of SECRET_MARKERS) {
+    assert(!text.includes(marker), `${message}: ${marker} must not cross the adapter boundary`)
+  }
+}
+
+function byCredentialId(result, credentialId) {
+  return result.accounts.find((row) => row.credentialId === credentialId)
+}
+
+// Capabilities are read-only, and no unsupported action reaches the runner.
+{
+  const { run, calls } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({ runCapture: run, route: ROUTE, env: {} })
+  assertEqual(adapter.id, 'opencode', 'the adapter id is the provider route')
+  assertEqual(adapter.provider, 'opencode', 'the adapter serves the opencode route')
+  assertEqual(adapter.capabilities.list, true, 'list is supported')
+  assertEqual(adapter.capabilities.status, true, 'status is supported')
+  for (const operation of ['add', 'use', 'remove', 'reAuth', 'deleteData']) {
+    assertEqual(adapter.capabilities[operation], false, `${operation} is not supported`)
+    assertEqual(
+      adapter.capabilities.unsupported[operation],
+      'NOT_SUPPORTED',
+      `${operation} documents NOT_SUPPORTED`,
+    )
+  }
+  assertEqual(adapter.capabilities.readOnly, true, 'the slice is marked read-only')
+  assertEqual(adapter.capabilities.binding, 'credential', 'OpenCode uses credential bindings')
+  assertEqual(adapter.capabilities.activeScope, 'profile-global', 'active state is profile-global')
+
+  for (const [name, call] of [
+    ['addAccount', () => adapter.addAccount({})],
+    ['useAccount', () => adapter.useAccount({})],
+    ['removeAccount', () => adapter.removeAccount({})],
+    ['reAuthAccount', () => adapter.reAuthAccount({})],
+    ['deleteAccountData', () => adapter.deleteAccountData({})],
+    ['deleteData', () => adapter.deleteData({})],
+  ]) {
+    const result = await call()
+    assertEqual(result.status, 'error', `${name} fails closed`)
+    assertEqual(result.code, 'NOT_SUPPORTED', `${name} reports a top-level code`)
+    assertEqual(result.error.code, 'NOT_SUPPORTED', `${name} returns a NOT_SUPPORTED error`)
+  }
+  assertEqual(calls.length, 0, 'unsupported actions never spawn the CLI')
+}
+
+// CLI JSON: multiple integrations, duplicate labels, method mapping and env row.
+{
+  const { run, calls } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({ runCapture: run, route: ROUTE, env: {} })
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.status, 'ok', 'a populated list is ok')
+  assertEqual(result.code, 'OK', 'successful list reports OK')
+  assertEqual(result.accounts.length, 6, 'every connection becomes one row')
+  assertEqual(result.groups.length, 3, 'rows are grouped by integration')
+  assertEqual(
+    result.groups.map((group) => group.name),
+    ['OpenAI', 'Anthropic', 'Z.AI'],
+    'groups carry the integration display name',
+  )
+  assertEqual(result.integrations, result.groups, 'the integration alias points at the same groups')
+
+  const openai = result.groups.find((group) => group.integrationId === 'openai')
+  assertEqual(openai.accounts.length, 3, 'all OpenAI credentials stay under OpenAI')
+
+  // Labels collide deliberately in the fixture; ids are the only key.
+  const workRows = openai.accounts.filter((row) => row.label === 'Work')
+  assertEqual(workRows.length, 2, 'duplicate labels are both preserved')
+  assertEqual(new Set(workRows.map((row) => row.id)).size, 2, 'duplicate labels get distinct ids')
+  assertEqual(new Set(workRows.map((row) => row.credentialId)).size, 2, 'credential ids are distinct')
+  for (const row of workRows) {
+    assertMatch(row.id, /^opencode:cred_/, 'the registry id is provider-prefixed and stable')
+    assertMatch(row.credentialId, /^cred_/, 'the credential id is the stable cred_... id')
+    assertEqual(row.binding.kind, 'opencodeCredential', 'credential rows carry the S0 binding')
+    assertEqual(row.binding.integrationId, 'openai', 'the binding carries the integration id')
+    assertEqual(row.binding.credentialId, row.credentialId, 'the binding carries the credential id')
+  }
+
+  const oauth = byCredentialId(result, 'cred_openai_4')
+  const key = byCredentialId(result, 'cred_openai_key')
+  const env = result.accounts.find((row) => row.authType === 'env')
+  assertEqual(oauth.method, 'OAuth', 'an oauth connection is labelled OAuth')
+  assertEqual(oauth.authType, 'oauth', 'an oauth connection has oauth authType')
+  assertEqual(key.method, 'API key', 'a key connection is labelled API key')
+  assertEqual(key.authType, 'api_key', 'a key connection has api_key authType')
+  assertEqual(env.method, 'Environment', 'an env connection is labelled Environment')
+  assertEqual(env.authType, 'env', 'an env connection has env authType')
+  assertEqual(env.bindingKind, 'unknown', 'an env connection is not a stored credential binding')
+  assertMatch(env.readOnlyReason, /ANTHROPIC_API_KEY/, 'an env row names its variable without its value')
+
+  const external = byCredentialId(result, 'cred_zai_1')
+  assertEqual(external.method, 'External', 'an external connection is labelled External')
+  assertEqual(external.status, 'stored', 'a stored credential is stored')
+  const needs = byCredentialId(result, 'cred_zai_2')
+  assertEqual(needs.status, 'needs-sign-in', 'an explicit needs_auth status is needs-sign-in')
+  assertEqual(needs.statusDetail, 'Needs sign-in', 'the needs-sign-in detail is display-only')
+
+  for (const row of result.accounts) {
+    assert(!Object.hasOwn(row, 'active'), 'without a server, active is omitted rather than guessed')
+    assertEqual(row.selected, false, 'no selection is invented without a server or registry hint')
+    assertEqual(row.activeScope, 'profile-global', 'every row carries the profile-global scope')
+    assertEqual(row.inUseBySessions, 0, 'the read-only list claims no sessions')
+  }
+  assertEqual(calls.length, 1, 'one CLI list command serves the whole account list')
+  assertEqual(calls[0].args, ['auth', 'list', '--format', 'json'], 'the machine-readable list is preferred')
+  assertEqual(calls[0].route, ROUTE, 'the supplied route is forwarded to the runner')
+  assertEqual(calls[0].timeoutMs, 30_000, 'the default bounded list timeout is forwarded')
+  noSecrets(result, 'the CLI list result')
+}
+
+// A registry selection hint marks a row without using its label as a key.
+{
+  const { run } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({ runCapture: run, route: ROUTE, env: {} })
+  const result = await adapter.listAccounts({
+    route: ROUTE,
+    accounts: [{ id: 'opencode:cred_openai_key', selected: true }],
+  })
+  const selected = byCredentialId(result, 'cred_openai_key')
+  assertEqual(selected.selected, true, 'a registry-selected credential is selected')
+  assert(!Object.hasOwn(selected, 'active'), 'a registry hint does not fabricate an active flag')
+}
+
+// Private-server active flag: only id/active survive; value/tokens are never read.
+{
+  const tuple = credentialsActive
+  const touched = []
+  for (const entry of tuple.data) {
+    for (const secretField of ['value', 'token', 'key', 'refresh', 'access']) {
+      if (!Object.hasOwn(entry, secretField)) continue
+      Object.defineProperty(entry, secretField, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          touched.push(`${entry.id}:${secretField}`)
+          throw new Error('secret-bearing field was read')
+        },
+      })
+    }
+  }
+
+  const fetchCalls = []
+  const fetchImpl = async (url, options) => {
+    fetchCalls.push({ url, options })
+    return { ok: true, status: 200, json: async () => tuple }
+  }
+  const { run } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({
+    runCapture: run,
+    fetch: fetchImpl,
+    route: ROUTE,
+    env: { OPENCODE_PASSWORD: 'env-password' },
+    server: { baseUrl: 'http://127.0.0.1:4555', password: 'server-password' },
+  })
+
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.status, 'ok', 'a server active-flag read keeps the CLI rows')
+  assertEqual(fetchCalls.length, 1, 'exactly one credential fetch is made')
+  assertEqual(fetchCalls[0].url, 'http://127.0.0.1:4555/api/credential', 'the credential route is used')
+  assertEqual(fetchCalls[0].options.method, 'GET', 'the active read is a GET')
+  assertEqual(
+    fetchCalls[0].options.headers.authorization,
+    `Basic ${Buffer.from('opencode:server-password').toString('base64')}`,
+    'the private server is authenticated with the in-memory password',
+  )
+  assertEqual(touched.length, 0, 'no value/token/key field is ever read')
+
+  const firstWork = byCredentialId(result, 'cred_openai_4')
+  const secondWork = byCredentialId(result, 'cred_openai_3')
+  assertEqual(firstWork.label, 'Work', 'the first duplicate label survives')
+  assertEqual(secondWork.label, 'Work', 'the second duplicate label survives')
+  assertEqual(firstWork.active, false, 'the inactive duplicate is matched by id, not label')
+  assertEqual(secondWork.active, true, 'the active duplicate is matched by id, not label')
+  assertEqual(firstWork.selected, false, 'an inactive credential is not selected')
+  assertEqual(secondWork.selected, true, 'the active credential is selected')
+  assertEqual(byCredentialId(result, 'cred_openai_key').active, false, 'an inactive API key is known inactive')
+  assertEqual(byCredentialId(result, 'cred_zai_1').active, true, 'active state also works across integrations')
+  const envRow = result.accounts.find((row) => row.authType === 'env')
+  assert(!Object.hasOwn(envRow, 'active'), 'an environment row has no server credential active flag')
+  noSecrets(result, 'the projected server list')
+}
+
+// A failed optional server read leaves the safe CLI list intact.
+{
+  const { run } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({
+    runCapture: run,
+    fetch: async () => {
+      throw Object.assign(new Error('token=sk-server-secret'), { code: 'EPIPE' })
+    },
+    route: ROUTE,
+    env: {},
+    server: { baseUrl: 'http://127.0.0.1:4556', token: 'server-token' },
+  })
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.status, 'ok', 'account rows still list when the optional active read fails')
+  assertEqual(result.warnings.length, 1, 'the active-read failure is reported as a warning')
+  assertEqual(result.errors.length, 0, 'an optional active-read failure is not a row error')
+  noSecrets(result, 'a failed server read')
+}
+
+// Parse changes fail closed: no rows, PARSE_CHANGED, no raw output.
+{
+  const cases = [
+    'not json at all',
+    '{"data":[]}',
+    '[{"id":"openai","name":"OpenAI"}]',
+    '[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_x","label":"x","method":"invite"}]}]',
+    '[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","label":"x","method":"oauth"}]}]',
+  ]
+  for (const source of cases) {
+    const { run } = fakeRunner(source)
+    const adapter = createOpencodeAccounts({ runCapture: run, route: ROUTE, env: {} })
+    const result = await adapter.listAccounts({ route: ROUTE })
+    assertEqual(result.status, 'error', `a changed shape fails closed: ${source.slice(0, 24)}`)
+    assertEqual(result.code, 'PARSE_CHANGED', 'a changed shape reports PARSE_CHANGED')
+    assertEqual(result.error.code, 'PARSE_CHANGED', 'the error carries PARSE_CHANGED')
+    assertEqual(result.accounts.length, 0, 'a changed shape never returns guessed rows')
+    assertEqual(result.groups.length, 0, 'a changed shape returns no groups')
+  }
+}
+
+// Bounded timeout, cancellation and spawn classification.
+{
+  const { run: hang } = fakeRunner('hang')
+  const adapter = createOpencodeAccounts({ runCapture: hang, route: ROUTE, env: {}, timeoutMs: 25 })
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.status, 'error', 'a timeout fails closed')
+  assertEqual(result.code, 'TIMEOUT', 'a timeout reports TIMEOUT')
+  assertEqual(result.error.code, 'TIMEOUT', 'the error carries TIMEOUT')
+  assertEqual(result.accounts.length, 0, 'a timed-out list returns no rows')
+
+  const controller = new AbortController()
+  controller.abort()
+  const { run, calls } = fakeRunner(authListJson)
+  const cancelledAdapter = createOpencodeAccounts({ runCapture: run, route: ROUTE, env: {} })
+  const cancelled = await cancelledAdapter.listAccounts({ route: ROUTE, signal: controller.signal })
+  assertEqual(cancelled.code, 'CANCELLED', 'a pre-aborted signal reports CANCELLED')
+  assertEqual(calls.length, 0, 'a pre-aborted signal never spawns the CLI')
+
+  const mid = new AbortController()
+  const midAdapter = createOpencodeAccounts({ runCapture: fakeRunner('hang').run, route: ROUTE, env: {} })
+  const pending = midAdapter.listAccounts({ route: ROUTE, signal: mid.signal })
+  mid.abort()
+  const aborted = await pending
+  assertEqual(aborted.code, 'CANCELLED', 'an in-flight abort reports CANCELLED')
+
+  const missing = createOpencodeAccounts({
+    runCapture: async () => {
+      throw Object.assign(new Error('spawn opencode ENOENT'), { code: 'ENOENT' })
+    },
+    route: ROUTE,
+    env: {},
+  })
+  assertEqual((await missing.listAccounts({ route: ROUTE })).code, 'CLI_MISSING', 'ENOENT maps to CLI_MISSING')
+
+  const failed = createOpencodeAccounts({
+    runCapture: async () => ({ code: 1, stdout: '', stderr: 'token=sk-child-secret' }),
+    route: ROUTE,
+    env: {},
+  })
+  const failedResult = await failed.listAccounts({ route: ROUTE })
+  assertEqual(failedResult.code, 'SPAWN_FAILED', 'a non-zero exit maps to SPAWN_FAILED')
+  noSecrets(failedResult, 'a failed child capture')
+}
+
+// statusAccount: stored / needs-sign-in / unknown, by row or id, never by label.
+{
+  const { run, calls } = fakeRunner(authListJson)
+  const adapter = createOpencodeAccounts({ runCapture: run, route: ROUTE, env: {} })
+  const listed = await adapter.listAccounts({ route: ROUTE })
+  const storedRow = byCredentialId(listed, 'cred_openai_key')
+  const needsRow = byCredentialId(listed, 'cred_zai_2')
+
+  const stored = await adapter.statusAccount({ account: storedRow })
+  assertEqual(stored.status, 'stored', 'a stored row reports stored')
+  assertEqual(stored.accountId, storedRow.id, 'the status result names the row id')
+
+  const needs = await adapter.statusAccount({ account: needsRow })
+  assertEqual(needs.status, 'needs-sign-in', 'a needs_auth row reports needs-sign-in')
+  assertEqual(needs.detail, 'Needs sign-in', 'the detail stays display-only')
+
+  const byId = await adapter.statusAccount({ accountId: 'cred_openai_3', accounts: listed.accounts })
+  assertEqual(byId.status, 'stored', 'a credential id resolves without using the label')
+  assertEqual(byId.credentialId, 'cred_openai_3', 'the stable credential id is returned')
+
+  const callsBeforeUnknown = calls.length
+  const unknown = await adapter.statusAccount({ accountId: 'cred_missing', accounts: listed.accounts })
+  assertEqual(unknown.status, 'unknown', 'an unknown credential id reports unknown')
+  assertEqual(unknown.code, 'INVALID_INPUT', 'the missing row is an input error')
+  assert(calls.length > callsBeforeUnknown, 'an unresolved id is checked against a fresh safe list')
+
+  const noRunner = createOpencodeAccounts({ route: ROUTE, env: {} })
+  const withoutCli = await noRunner.statusAccount({ accountId: 'cred_missing' })
+  assertEqual(withoutCli.status, 'unknown', 'a missing CLI leaves the status unknown')
+  assertEqual(withoutCli.code, 'CLI_MISSING', 'a missing CLI is classified')
+
+  const rowOnly = await noRunner.statusAccount({ account: storedRow })
+  assertEqual(rowOnly.status, 'stored', 'a supplied row can answer status without a CLI probe')
+  noSecrets({ stored, needs, byId, unknown, withoutCli, rowOnly }, 'status results')
+}
+
+console.log('accounts opencode adapter PASS')
