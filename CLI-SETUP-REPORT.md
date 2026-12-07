@@ -37,6 +37,13 @@ Read-only remote dashboards receive no setup action token or device instructions
 Set autoInstall:false to disable installation on first use; explicit Install CLI
 remains available. Missing operator-configured binaries are not silently replaced.
 
+Provider links extend this per-CLI sign-in with a list of linkable plans (Codex
+plan, Claude plan, Hermes Nous Portal, OpenCode Go / Go Plus), each with its own
+sign-in, sign-out, status and live quota. See
+`docs/superpowers/specs/provider-links-design.md`. The implementation ships in
+the stacked feature PRs, so the single native sign-in described above remains
+the current behaviour until those land.
+
 Evidence is in %TEMP%/dsh-cli-setup-20261017: setup-real-console.log,
 signin-real-final.log,probes-console.log,suites-console.log,mutations-final.log.
 Final results:14/14 suites for empty-cache,host-cache,master-default;
