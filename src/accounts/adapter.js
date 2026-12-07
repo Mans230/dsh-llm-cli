@@ -183,10 +183,17 @@ export function redactAccountText(value, options = {}) {
   return text.length > maxLength ? text.slice(0, maxLength) : text
 }
 
+/**
+ * Display labels are the one documented place an operator-entered email may
+ * remain, but they are still user text: secret-shaped values and ANSI escapes
+ * are scrubbed before the string reaches any consumer.
+ */
 function cleanLabel(value) {
   if (typeof value !== 'string') return undefined
-  const text = value
-    .replace(/[\r\n\t]+/g, ' ')
+  const text = redactAccountText(value, {
+    keepEmails: true,
+    maxLength: MAX_LABEL_LENGTH,
+  })
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -196,7 +203,9 @@ function cleanLabel(value) {
 
 function cleanIdentityText(value) {
   if (typeof value !== 'string') return undefined
-  const text = value.replace(/[\r\n\t]+/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  const text = redactAccountText(value, { keepEmails: true, maxLength: 200 })
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
   return text === '' ? undefined : text.slice(0, 200)
 }
 
@@ -213,6 +222,29 @@ function projectIdentity(value) {
   const principalType = cleanIdentityText(value.principalType)
   if (principalType) identity.principalType = principalType
   return Object.keys(identity).length > 0 ? identity : undefined
+}
+
+/**
+ * Sanitized display label for a public row. Exposed so the final projection
+ * (`public-view.js`) uses the same scrubber without importing adapter
+ * internals.
+ *
+ * @param {unknown} value
+ * @returns {string|undefined}
+ */
+export function projectAccountLabel(value) {
+  return cleanLabel(value)
+}
+
+/**
+ * Four-field display identity allowlist (email/plan/workspace/principal).
+ * Host-only by contract; callers must omit it for a remote projection.
+ *
+ * @param {unknown} value
+ * @returns {{email?: string, planType?: string, workspaceName?: string, principalType?: string}|undefined}
+ */
+export function projectAccountIdentity(value) {
+  return projectIdentity(value)
 }
 
 /** Exact secret-named quota keys, plus camel/snake token/secret suffixes. */
