@@ -18,6 +18,8 @@
  * exposed to callers.
  */
 import { createServer as createNetServer } from 'node:net'
+import { accountPaths } from '../accounts/paths.js'
+import { scopeKeyOf } from '../accounts/launch.js'
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 10_000
 const DEFAULT_MAX_ATTEMPTS = 3
@@ -50,6 +52,99 @@ function routeKeyPart(route) {
 function serverBaseUrl(server) {
   const value = server?.baseUrl ?? server?.url ?? server?.serverUrl ?? server?.origin
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return undefined
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function pathKey(value, platform) {
+  if (typeof value !== 'string' || value === '') return undefined
+  let text = value.replace(/\\/g, '/')
+  while (text.length > 1 && text.endsWith('/')) text = text.slice(0, -1)
+  return platform === 'win32' ? text.toLowerCase() : text
+}
+
+/**
+ * Normalize a trusted OpenCode store scope. The digest is always derived from
+ * both roots when they are present; a bare opaque `scopeKey` is accepted only
+ * when the caller already computed it from the same trusted roots.
+ */
+export function normalizeOpencodeScope(scope, platform = process.platform) {
+  if (!isPlainObject(scope)) return undefined
+  const paths = isPlainObject(scope.paths) ? scope.paths : undefined
+  const configRoot = firstString(scope.configRoot, paths?.configRoot)
+  const dataRoot = firstString(scope.dataRoot, paths?.dataRoot)
+  let scopeKey = firstString(scope.scopeKey)
+  if (!scopeKey && configRoot && dataRoot) {
+    try {
+      scopeKey = scopeKeyOf(null, {
+        provider: 'opencode',
+        platform,
+        paths: { configRoot, dataRoot },
+      })
+    } catch {
+      return undefined
+    }
+  }
+  if (!scopeKey && !(configRoot && dataRoot)) return undefined
+  return Object.freeze({
+    ...(scopeKey ? { scopeKey } : {}),
+    ...(configRoot ? { configRoot } : {}),
+    ...(dataRoot ? { dataRoot } : {}),
+  })
+}
+
+function deriveOpencodeScope({ env, platform, route, homeDir, config, paths }) {
+  try {
+    const resolved = accountPaths({
+      provider: 'opencode',
+      mode: 'legacy',
+      env,
+      platform,
+      route,
+      homeDir,
+      config,
+      paths,
+    })
+    return normalizeOpencodeScope({
+      scopeKey: resolved.scopeKey,
+      configRoot: resolved.paths.configRoot,
+      dataRoot: resolved.paths.dataRoot,
+    }, platform)
+  } catch {
+    return undefined
+  }
+}
+
+function scopeIdentity(scope, platform) {
+  if (scope === undefined) return undefined
+  return scope.scopeKey ?? [
+    'roots',
+    pathKey(scope.configRoot, platform) ?? '',
+    pathKey(scope.dataRoot, platform) ?? '',
+  ].join(':')
+}
+
+function scopeKeyPart(scope, platform) {
+  return scopeIdentity(scope, platform) ?? 'unverified'
+}
+
+function safeGeneration(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function scopeConflict(detail) {
+  const error = serverFailure('cannot switch', detail)
+  error.code = 'CONFLICT'
+  return error
 }
 
 function parsePort(url, fallback) {
@@ -208,6 +303,11 @@ export function createOpencodeServerManager({
   fetch: fetchImpl = globalThis.fetch,
   route,
   env = process.env,
+  scope,
+  platform = process.platform,
+  homeDir,
+  config,
+  paths,
   startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
 } = {}) {
@@ -240,6 +340,9 @@ export function createOpencodeServerManager({
   const waiters = new Map()
   /** active startup controllers for disposal. */
   const startups = new Set()
+  /** scope identity -> generation advanced by an explicit switch/invalidate. */
+  const scopeGenerations = new Map()
+  const declaredScope = normalizeOpencodeScope(scope, platform)
   let startupFailureSequence = 0
   let disposed = false
   let disposalPromise
@@ -254,6 +357,10 @@ export function createOpencodeServerManager({
       ...(record.version !== undefined ? { version: record.version } : {}),
       owned: record.owned,
       ...(record.headers !== undefined ? { headers: record.headers } : {}),
+      ...(record.scope !== undefined ? { scope: record.scope } : {}),
+      ...(record.scopeKey !== undefined ? { scopeKey: record.scopeKey } : {}),
+      scopeVerified: record.scopeVerified === true,
+      generation: record.generation ?? 0,
       release() {
         if (releasePromise !== undefined) return releasePromise
         const attempt = releaseRecord(record)
@@ -350,7 +457,7 @@ export function createOpencodeServerManager({
     if (record.externalHandle !== undefined) externalRecords.delete(record.externalHandle)
   }
 
-  async function acquireExternal(server, { owned } = {}) {
+  async function acquireExternal(server, { owned, scope: requestedScope, generation } = {}) {
     if (disposed) throw serverFailure('is shutting down')
     const baseUrl = serverBaseUrl(server)
     if (baseUrl === undefined) {
@@ -361,12 +468,27 @@ export function createOpencodeServerManager({
     if (!Number.isInteger(port) || port <= 0) {
       throw serverFailure('handle is malformed', 'it has no usable port')
     }
+    // A borrowed handle is verified only by its own explicit scope or by a
+    // trusted scope passed with it. A URL is never proof of a store.
+    const externalScope = normalizeOpencodeScope(requestedScope, platform)
+      ?? normalizeOpencodeScope(server?.scope, platform)
+    const identity = scopeIdentity(externalScope, platform)
+    const requestedGeneration = safeGeneration(generation)
+    if (identity !== undefined && requestedGeneration !== undefined
+      && requestedGeneration < (scopeGenerations.get(identity) ?? 0)) {
+      throw scopeConflict('the bound OpenCode store generation is stale')
+    }
     const recordOwned = owned === true || server?.owned === true
     const existing = externalRecords.get(server)
     if (existing !== undefined && !existing.closed) {
       if (existing.retiring) await closeRecord(existing)
       else {
         if (recordOwned) existing.owned = true
+        if (externalScope !== undefined) {
+          existing.scope = externalScope
+          existing.scopeKey = identity
+          existing.scopeVerified = true
+        }
         return addLease(existing)
       }
     }
@@ -383,6 +505,10 @@ export function createOpencodeServerManager({
       leases: 0,
       closed: false,
       closePromise: undefined,
+      ...(externalScope !== undefined ? { scope: externalScope } : {}),
+      ...(identity !== undefined ? { scopeKey: identity } : {}),
+      scopeVerified: externalScope !== undefined,
+      generation: requestedGeneration ?? (identity === undefined ? 0 : (scopeGenerations.get(identity) ?? 0)),
     }
     externalRecords.set(server, record)
     return addLease(record)
@@ -672,7 +798,7 @@ export function createOpencodeServerManager({
     return record
   }
 
-  async function startAttempt({ key, cwd, dshSessionId, controller, deadline }) {
+  async function startAttempt({ key, cwd, dshSessionId, controller, deadline, effectiveEnv, scope: verifiedScope, generation }) {
     if (route?.launchError) {
       throw serverFailure('cannot start', String(route.launchError))
     }
@@ -694,7 +820,7 @@ export function createOpencodeServerManager({
         String(port),
       ], {
         cwd,
-        env,
+        env: effectiveEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       })
@@ -719,11 +845,11 @@ export function createOpencodeServerManager({
         dshSessionId,
         controller,
         deadline,
-        initialPassword: typeof env?.OPENCODE_PASSWORD === 'string' ? env.OPENCODE_PASSWORD : undefined,
+        initialPassword: typeof effectiveEnv?.OPENCODE_PASSWORD === 'string' ? effectiveEnv.OPENCODE_PASSWORD : undefined,
         recordCancelled: (remove) => removeAbort.push(remove),
       })
-      const password = ready.password || (typeof env?.OPENCODE_PASSWORD === 'string' && env.OPENCODE_PASSWORD.length > 0
-        ? env.OPENCODE_PASSWORD
+      const password = ready.password || (typeof effectiveEnv?.OPENCODE_PASSWORD === 'string' && effectiveEnv.OPENCODE_PASSWORD.length > 0
+        ? effectiveEnv.OPENCODE_PASSWORD
         : undefined)
       if (password === undefined) {
         throw serverFailure('did not print a password')
@@ -741,6 +867,10 @@ export function createOpencodeServerManager({
         leases: 0,
         closed: false,
         closePromise: undefined,
+        ...(verifiedScope !== undefined ? { scope: verifiedScope } : {}),
+        ...(verifiedScope?.scopeKey !== undefined ? { scopeKey: verifiedScope.scopeKey } : {}),
+        scopeVerified: verifiedScope !== undefined,
+        generation: generation ?? 0,
       }
       records.set(key, record)
       // A server that later exits is not healthy for the next acquire.
@@ -769,7 +899,7 @@ export function createOpencodeServerManager({
     }
   }
 
-  async function startWithRetries({ key, cwd, dshSessionId }) {
+  async function startWithRetries({ key, cwd, dshSessionId, effectiveEnv, scope: verifiedScope, generation }) {
     const deadline = Date.now() + startupTimeoutMs
     const controller = new AbortController()
     controller.children = new Set()
@@ -784,7 +914,16 @@ export function createOpencodeServerManager({
           throw serverFailure('did not become ready before the startup deadline')
         }
         try {
-          return await startAttempt({ key, cwd, dshSessionId, controller, deadline })
+          return await startAttempt({
+            key,
+            cwd,
+            dshSessionId,
+            controller,
+            deadline,
+            effectiveEnv,
+            scope: verifiedScope,
+            generation,
+          })
         } catch (error) {
           if (disposed || controller.signal.aborted) {
             throw serverFailure('startup was cancelled')
@@ -846,19 +985,62 @@ export function createOpencodeServerManager({
     })
   }
 
-  async function acquire({ profileKey, cwd, dshSessionId, signal, server, owned } = {}) {
+  async function acquire({
+    profileKey,
+    cwd,
+    dshSessionId,
+    signal,
+    server,
+    owned,
+    scope: requestedScope,
+    generation,
+    env: envOverride,
+  } = {}) {
     if (disposed) throw serverFailure('is shutting down')
-    if (server !== undefined) return acquireExternal(server, { owned })
+    if (server !== undefined) {
+      return acquireExternal(server, { owned, scope: requestedScope, generation })
+    }
     if (signal?.aborted) throw serverFailure('startup was cancelled')
+
+    const effectiveEnv = envOverride ?? env
+    const verifiedScope = normalizeOpencodeScope(requestedScope, platform)
+      ?? declaredScope
+      ?? deriveOpencodeScope({
+        env: effectiveEnv,
+        platform,
+        route,
+        homeDir,
+        config,
+        paths,
+      })
+    if (verifiedScope === undefined) {
+      throw serverFailure('cannot start', 'the OpenCode store scope is unverified')
+    }
+    const identity = scopeIdentity(verifiedScope, platform)
+    const requestedGeneration = safeGeneration(generation)
+    const currentGeneration = identity === undefined
+      ? 0
+      : (scopeGenerations.get(identity) ?? 0)
+    if (requestedGeneration !== undefined && requestedGeneration < currentGeneration) {
+      throw scopeConflict('the bound OpenCode store generation is stale')
+    }
+    const recordGeneration = requestedGeneration ?? currentGeneration
 
     const key = JSON.stringify([
       String(profileKey ?? ''),
       routeKeyPart(route),
       normalizeCwd(cwd),
+      scopeKeyPart(verifiedScope, platform),
     ])
     const existing = records.get(key)
     if (existing !== undefined && !existing.closed) {
-      if (!existing.retiring) return addLease(existing)
+      if (requestedGeneration !== undefined && requestedGeneration < (existing.generation ?? 0)) {
+        throw scopeConflict('the bound OpenCode store generation is stale')
+      }
+      if (!existing.retiring) {
+        if (requestedGeneration !== undefined) existing.generation = requestedGeneration
+        return addLease(existing)
+      }
       await closeRecord(existing)
       records.delete(key)
     }
@@ -866,7 +1048,14 @@ export function createOpencodeServerManager({
     addWaiter(key)
     let pending = inFlight.get(key)
     if (pending === undefined) {
-      pending = startWithRetries({ key, cwd: typeof cwd === 'string' ? cwd : undefined, dshSessionId })
+      pending = startWithRetries({
+        key,
+        cwd: typeof cwd === 'string' ? cwd : undefined,
+        dshSessionId,
+        effectiveEnv,
+        scope: verifiedScope,
+        generation: recordGeneration,
+      })
       inFlight.set(key, pending)
       void pending.then(
         (record) => {
@@ -887,6 +1076,38 @@ export function createOpencodeServerManager({
       closeUnclaimed(key, records.get(key))
       throw error
     }
+  }
+
+  function generationOf(scopeArg) {
+    const normalized = normalizeOpencodeScope(scopeArg, platform) ?? declaredScope
+    const identity = scopeIdentity(normalized, platform)
+    if (identity === undefined) return 0
+    return scopeGenerations.get(identity) ?? 0
+  }
+
+  /**
+   * Advance one store generation after a credential switch. The switch is
+   * refused while any lease on that store is live: an active session cannot
+   * silently change credential underneath its own request.
+   */
+  async function invalidate(scopeArg) {
+    const normalized = normalizeOpencodeScope(scopeArg, platform) ?? declaredScope
+    const identity = scopeIdentity(normalized, platform)
+    if (identity === undefined) {
+      throw scopeConflict('the OpenCode store scope is unverified')
+    }
+    const affected = [...records.values(), ...externalRecords.values()].filter((record) =>
+      !record.closed
+      && (record.scopeKey === identity || scopeIdentity(record.scope, platform) === identity))
+    if (affected.some((record) => record.leases > 0)) {
+      throw scopeConflict('the OpenCode store is in use by an active session')
+    }
+    const next = (scopeGenerations.get(identity) ?? 0) + 1
+    scopeGenerations.set(identity, next)
+    for (const record of affected) {
+      await closeRecord(record)
+    }
+    return { scopeKey: identity, generation: next }
   }
 
   function dispose() {
@@ -935,5 +1156,5 @@ export function createOpencodeServerManager({
     return disposalPromise
   }
 
-  return { acquire, dispose }
+  return { acquire, invalidate, generationOf, dispose }
 }

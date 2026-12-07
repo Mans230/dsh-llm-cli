@@ -42,6 +42,57 @@ export interface AccountBinding {
   proof: 'legacy' | 'home' | 'profile' | 'global' | 'provider-managed'
 }
 
+/**
+ * One resolved launch. This is the internal resolver output, not a persisted
+ * session ref: it may carry the env/argv delta and trusted paths a provider
+ * needs for exactly one operation. Nothing here is ever written to disk.
+ */
+export interface LaunchContext {
+  provider: string
+  accountId?: string | null
+  bindingKey: string
+  scopeKey: string
+  mode: 'legacy' | 'managed'
+  envDelta: { env: Record<string, string>; clear: string[] }
+  argsPrefix: string[]
+  effectiveProfile: string | null
+  paths: Record<string, string | undefined>
+  proof: 'legacy' | 'home' | 'profile' | 'global' | 'provider-managed'
+}
+
+/** A resolved binding snapshot; `legacy` never carries an account binding. */
+export interface ResolvedLaunchBinding extends AccountBinding {
+  kind: 'legacy' | 'selection' | 'bound' | 'conflict'
+  source: 'session' | 'selection' | 'legacy'
+  scopeKey: string
+}
+
+/**
+ * Bridge callback that resolves the account launch for one operation. The host
+ * supplies it per operation so a provider factory never captures a mount-time
+ * environment. Returning `{resolved,context,account}` is the wiring shape; a
+ * bare LaunchContext is accepted for provider-level tests.
+ */
+export type ResolveLaunch = (
+  input: {
+    provider: string
+    agent: unknown
+    sessionId?: string
+    dshSessionId?: string
+    cwd?: string
+    signal?: AbortSignal
+  },
+) => LaunchContext | {
+  resolved?: ResolvedLaunchBinding | null
+  context?: LaunchContext
+  account?: unknown
+} | null | undefined
+  | Promise<LaunchContext | {
+    resolved?: ResolvedLaunchBinding | null
+    context?: LaunchContext
+    account?: unknown
+  } | null | undefined>
+
 export interface CliSessionRef {
   dshSessionId: string
   provider: string
@@ -81,6 +132,20 @@ export interface CatalogContext {
   /** Provider/CLI session id (e.g. an ACP `ses_...`); payload validation only. */
   cliSessionId?: string
   cwd?: string
+  /** Per-operation launch resolved by the host; absent for legacy/no-feature. */
+  launch?: LaunchContext
+  /** Durable binding identity, present only for a managed binding. */
+  binding?: ResolvedLaunchBinding
+  /** Trusted registry/account row when the host has one. */
+  account?: unknown
+}
+
+export interface ProviderOperationInput {
+  provider: string
+  agent: unknown
+  signal: AbortSignal
+  /** The same per-operation context `loadCatalog` receives. */
+  context?: CatalogContext
 }
 
 export interface ProviderBridge {
@@ -89,6 +154,14 @@ export interface ProviderBridge {
   catalogScope?: 'provider' | 'session'
   /** Overrides `catalogScope`; must return a non-empty cache key. */
   catalogKey?(provider: string, context?: CatalogContext): string
-  runCommand(input: { provider: string; command: CliCommand; rawInput: string; agent: unknown; signal: AbortSignal }): Promise<CommandRunResult>
-  ensureSession(input: { provider: string; agent: unknown; signal: AbortSignal }): Promise<CliSessionRef>
+  runCommand(input: ProviderOperationInput & { command: CliCommand; rawInput: string }): Promise<CommandRunResult>
+  ensureSession(input: ProviderOperationInput): Promise<CliSessionRef>
+  preflightCommand?(input: ProviderOperationInput & { command: CliCommand; rawInput: string }): Promise<void>
 }
+
+/** A provider may be registered as a factory called per operation/context. */
+export type ProviderBridgeFactory = (
+  context: CatalogContext,
+) => ProviderBridge | Promise<ProviderBridge>
+
+export type ProviderRegistration = ProviderBridge | ProviderBridgeFactory

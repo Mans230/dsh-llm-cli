@@ -15,6 +15,7 @@ import {
   createOpencodeBridge,
   dshSessionIdFromAgent,
 } from './providers/opencode.js'
+import { normalizeOpencodeScope } from './opencode-server.js'
 
 function normalizeCwd(cwd) {
   if (typeof cwd !== 'string' || cwd.length === 0) return ''
@@ -89,9 +90,12 @@ export function createManagedOpencodeBridge(options = {}) {
     profileKey = '',
     logger,
     catalog: configuredCatalog,
+    scope: configuredScopeOption,
+    platform = process.platform,
     ...providerOptions
   } = options
 
+  const configuredScope = normalizeOpencodeScope(configuredScopeOption, platform)
   const version = providerOptions.version
   const fallbackProviderState = configuredCatalog == null ? fallbackState(version) : undefined
   const fallback = configuredCatalog == null ? fallbackProviderState.catalog : configuredCatalog
@@ -109,11 +113,30 @@ export function createManagedOpencodeBridge(options = {}) {
   const reasonAt = new Map()
   let disposalPromise
 
+  /** The store an operation expects; a borrowed handle's own scope wins later. */
+  function scopeFor(input = {}) {
+    return normalizeOpencodeScope(input.scope, platform)
+      ?? normalizeOpencodeScope(input.context?.scope, platform)
+      ?? normalizeOpencodeScope(input.launch?.paths, platform)
+      ?? configuredScope
+  }
+
+  function generationFor(input = {}) {
+    const value = input.generation
+      ?? input.binding?.generation
+      ?? input.context?.binding?.generation
+      ?? input.context?.resolved?.generation
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  }
+
   function keyFor(input = {}) {
     const agent = input.agent
     const dsh = dshSessionIdFromAgent(agent) ?? input.dshSessionId ?? input.sessionId ?? ''
     const cwd = agentCwd(agent) ?? input.cwd ?? providerOptions.cwd ?? ''
-    return JSON.stringify([String(dsh), normalizeCwd(cwd)])
+    const scope = scopeFor(input)
+    const scopeKey = scope?.scopeKey
+      ?? (scope === undefined ? 'unverified' : `${scope.configRoot ?? ''}\u0000${scope.dataRoot ?? ''}`)
+    return JSON.stringify([String(dsh), normalizeCwd(cwd), scopeKey])
   }
 
   function stateFor(key) {
@@ -225,8 +248,10 @@ export function createManagedOpencodeBridge(options = {}) {
     return source
   }
 
-  function localLease(handle, owned) {
+  function localLease(handle, owned, scope) {
     let releasePromise
+    const leaseScope = normalizeOpencodeScope(scope, platform)
+      ?? normalizeOpencodeScope(handle?.scope, platform)
     return {
       baseUrl: serverBaseUrl(handle),
       port: serverPort(handle),
@@ -234,6 +259,9 @@ export function createManagedOpencodeBridge(options = {}) {
       token: typeof handle?.token === 'string' ? handle.token : undefined,
       version: typeof handle?.version === 'string' ? handle.version : undefined,
       ...(handle?.headers && typeof handle.headers === 'object' ? { headers: handle.headers } : {}),
+      ...(leaseScope !== undefined ? { scope: leaseScope } : {}),
+      ...(leaseScope?.scopeKey !== undefined ? { scopeKey: leaseScope.scopeKey } : {}),
+      scopeVerified: leaseScope !== undefined,
       owned,
       release() {
         if (releasePromise !== undefined) return releasePromise
@@ -260,6 +288,8 @@ export function createManagedOpencodeBridge(options = {}) {
 
     const configured = await resolveConfigured(input)
     if (configured !== undefined && configured !== null) {
+      const borrowedScope = normalizeOpencodeScope(configured.scope, platform)
+        ?? configuredScope
       if (manager !== undefined && typeof manager.acquire === 'function') {
         return {
           key,
@@ -268,15 +298,21 @@ export function createManagedOpencodeBridge(options = {}) {
             cwd: agentCwd(input.agent) ?? input.cwd ?? providerOptions.cwd,
             dshSessionId: dshSessionIdFromAgent(input.agent) ?? input.dshSessionId,
             signal: input.signal,
+            generation: generationFor(input),
             server: configured,
             owned: serverOwned,
+            scope: borrowedScope,
           }),
           acquired: true,
         }
       }
       const baseUrl = serverBaseUrl(configured)
       if (baseUrl === undefined) throw new Error('configured OpenCode server has no base URL')
-      return { key, lease: localLease(configured, serverOwned || configured.owned === true), acquired: true }
+      return {
+        key,
+        lease: localLease(configured, serverOwned || configured.owned === true, borrowedScope),
+        acquired: true,
+      }
     }
 
     if (!autoStart) {
@@ -292,6 +328,9 @@ export function createManagedOpencodeBridge(options = {}) {
         cwd: agentCwd(input.agent) ?? input.cwd ?? providerOptions.cwd,
         dshSessionId: dshSessionIdFromAgent(input.agent) ?? input.dshSessionId,
         signal: input.signal,
+        scope: scopeFor(input),
+        generation: generationFor(input),
+        ...(input.env !== undefined ? { env: input.env } : {}),
       }),
       acquired: true,
     }
@@ -461,6 +500,20 @@ export function createManagedOpencodeBridge(options = {}) {
     return state.catalog ?? refreshed
   }
 
+  function generationOf(scope) {
+    if (manager === undefined || typeof manager.generationOf !== 'function') return 0
+    return manager.generationOf(scope ?? configuredScope)
+  }
+
+  async function invalidate(scope) {
+    if (manager === undefined || typeof manager.invalidate !== 'function') {
+      const error = new Error('OpenCode store switching is unavailable without a managed server')
+      error.code = 'NOT_SUPPORTED'
+      throw error
+    }
+    return manager.invalidate(scope ?? configuredScope)
+  }
+
   function dispose() {
     if (disposalPromise !== undefined) return disposalPromise
     const run = (async () => {
@@ -511,6 +564,8 @@ export function createManagedOpencodeBridge(options = {}) {
     runCommand,
     preflightCommand,
     refreshCatalog,
+    invalidate,
+    generationOf,
     dispose,
   }
 }

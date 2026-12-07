@@ -45,6 +45,9 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g
  */
 const commandBridges = new WeakMap()
 
+/** Marks the lazy registry facade so the original source stays retrievable. */
+const PROVIDER_FACADE = Symbol('commandBridgeProviderFacade')
+
 /** Associate (or, with `undefined`, disassociate) a bridge with its plugin context. */
 export function setCommandBridge(ctx, bridge) {
   if (bridge === undefined) commandBridges.delete(ctx)
@@ -134,6 +137,34 @@ function cwdOf(agent) {
 }
 
 /**
+ * The DSH session id a provider/launch resolver should use. Session identity is
+ * preferred over the agent id so a command, catalog and turn share one key;
+ * this mirrors `handler.js` and the OMP turn adapter.
+ */
+function dshSessionIdOf(agent) {
+  const candidates = [
+    agent?.session?.id,
+    agent?.session?.header?.id,
+    agent?.session?.sessionId,
+    agent?.sessionId,
+    agent?.id,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return ''
+}
+
+/** The shape every provider bridge must expose to the host. */
+function isProviderBridge(value) {
+  return value !== null
+    && typeof value === 'object'
+    && typeof value.loadCatalog === 'function'
+    && typeof value.ensureSession === 'function'
+    && typeof value.runCommand === 'function'
+}
+
+/**
  * Build the confirmation seam over the standalone user-question service.
  * Slash commands run outside turns, so this deliberately does not use the
  * turn-enclosed approval service. Any failure or non-answer fails closed.
@@ -186,6 +217,11 @@ function createUserQuestionConfirm(userQuestions) {
  * @param {number} [options.ptyTimeoutMs] default timeout for `bridge.pty`.
  * @param {number} [options.providerDrainTimeoutMs] bound on waiting for spawns
  *   and commands during provider removal/replacement and global disposal.
+ * @param {(input: {provider: string, agent: unknown, sessionId: string,
+ *   dshSessionId: string, cwd?: string, signal?: AbortSignal}) => object|Promise<object>} [options.resolveLaunch]
+ *   per-operation account launch resolver. It is called for every catalog,
+ *   session and command operation with the exact agent/session; a provider
+ *   factory then receives the resolved context. Nothing is captured at mount.
  * @returns {object} the bridge lifecycle handle.
  */
 export function createCommandBridge({
@@ -197,6 +233,7 @@ export function createCommandBridge({
   catalogTimeoutMs = DEFAULT_CATALOG_TIMEOUT_MS,
   ptyTimeoutMs = DEFAULT_PTY_TIMEOUT_MS,
   providerDrainTimeoutMs = DEFAULT_PROVIDER_DRAIN_TIMEOUT_MS,
+  resolveLaunch,
 } = {}) {
   if (ctx === null || typeof ctx !== 'object') {
     throw new TypeError('command bridge: a plugin context is required')
@@ -207,7 +244,11 @@ export function createCommandBridge({
   if (typeof ctx.on !== 'function') {
     throw new Error('command bridge: the plugin context does not expose on()')
   }
+  if (resolveLaunch !== undefined && typeof resolveLaunch !== 'function') {
+    throw new TypeError('command bridge: resolveLaunch must be a function')
+  }
 
+  const launchResolver = typeof resolveLaunch === 'function' ? resolveLaunch : undefined
   const agents = requireService(ctx, 'agents')
   const terminals = requireService(ctx, 'terminals')
   const userQuestions = typeof confirm === 'function' ? undefined : requireService(ctx, 'userQuestions')
@@ -356,16 +397,145 @@ export function createCommandBridge({
     })
   }
 
-  /** Resolve a provider bridge that can answer the whole command contract. */
-  function providerBridge(provider) {
-    if (typeof provider !== 'string' || provider.trim() === '') return undefined
-    if (!Object.prototype.hasOwnProperty.call(providers, provider)) return undefined
-    const bridge = providers[provider]
-    if (bridge === null || typeof bridge !== 'object') return undefined
-    if (typeof bridge.loadCatalog !== 'function') return undefined
-    if (typeof bridge.ensureSession !== 'function') return undefined
-    if (typeof bridge.runCommand !== 'function') return undefined
+  function launchConflictError(resolved) {
+    const error = new Error(
+      resolved?.error?.message || 'the account binding could not be resolved',
+    )
+    error.name = 'AccountError'
+    error.code = typeof resolved?.error?.code === 'string'
+      ? resolved.error.code
+      : 'CONFLICT'
+    return error
+  }
+
+  /**
+   * Normalize one resolver answer into context fields. The host wiring returns
+   * `{resolved, context, account}`; a provider-only test seam may return a
+   * LaunchContext directly. A conflict fails closed instead of running against
+   * an unverified store.
+   */
+  function launchFields(result) {
+    if (result === undefined || result === null) return {}
+    if (typeof result !== 'object' || Array.isArray(result)) {
+      throw new TypeError('command bridge: resolveLaunch must return an object')
+    }
+    const envelope = Object.hasOwn(result, 'context')
+      || Object.hasOwn(result, 'resolved')
+      || Object.hasOwn(result, 'account')
+    const launch = envelope ? result.context : result
+    const resolved = envelope ? result.resolved : undefined
+    const account = envelope ? result.account : undefined
+    const fields = {}
+    if (resolved !== undefined && resolved !== null) {
+      if (resolved.kind === 'conflict') throw launchConflictError(resolved)
+      if (resolved.kind !== 'legacy') fields.binding = resolved
+    }
+    if (launch !== undefined && launch !== null) fields.launch = launch
+    if (account !== undefined && account !== null) fields.account = account
+    return fields
+  }
+
+  /**
+   * Resolve the exact operation context. With no resolver this is the original
+   * provider context `{agent, sessionId, cwd}`; with one it adds only a
+   * non-legacy binding, the LaunchContext and the trusted account row.
+   */
+  async function operationContext(provider, agent, signal) {
+    const context = {
+      agent,
+      sessionId: dshSessionIdOf(agent),
+      cwd: cwdOf(agent),
+    }
+    if (typeof context.sessionId !== 'string' || context.sessionId === '') delete context.sessionId
+    if (context.cwd === undefined) delete context.cwd
+    if (launchResolver === undefined) return context
+    const resolved = await launchResolver({
+      provider,
+      agent,
+      sessionId: context.sessionId,
+      dshSessionId: context.sessionId,
+      cwd: context.cwd,
+      signal,
+    })
+    return { ...context, ...launchFields(resolved) }
+  }
+
+  /** The registered source behind a facade (object or factory). */
+  function providerSource(provider) {
+    const current = providers[provider]
+    if (current !== null
+      && typeof current === 'object'
+      && current[PROVIDER_FACADE] === true) {
+      return providerSlots.get(provider)?.source
+    }
+    return current
+  }
+
+  /**
+   * A provider may be registered as an object (unchanged) or as a factory that
+   * receives the per-operation context. Materialized factories are tracked per
+   * provider generation so disposal is deterministic.
+   */
+  async function materializeProvider(provider, context) {
+    const source = providerSource(provider)
+    if (typeof source !== 'function') {
+      if (!isProviderBridge(source)) {
+        throw new TypeError(
+          `command bridge: provider "${providerLabel(provider)}" does not expose the full bridge contract`,
+        )
+      }
+      return source
+    }
+    const bridge = await source(context)
+    if (!isProviderBridge(bridge)) {
+      throw new TypeError(
+        `command bridge: provider factory "${providerLabel(provider)}" did not return a bridge`,
+      )
+    }
+    providerSlot(provider).instances.add(bridge)
     return bridge
+  }
+
+  function mergeContext(base, extra) {
+    return { ...(base ?? {}), ...(extra ?? {}) }
+  }
+
+  /**
+   * Invoke one provider method through a provider-bound facade. The facade
+   * makes a factory usable by the shared handler without capturing a mount-time
+   * environment: each call resolves launch for its own agent/session.
+   */
+  async function invokeProvider(provider, method, args = []) {
+    const hint = method === 'loadCatalog' ? (args[2] ?? {}) : (args[0] ?? {})
+    const context = await operationContext(provider, hint.agent, hint.signal ?? args[1])
+    const bridge = await materializeProvider(provider, context)
+    const fn = bridge[method]
+    if (typeof fn !== 'function') {
+      // Preflight is optional on the provider contract; a facade must not turn
+      // its absence into a command failure.
+      if (method === 'preflightCommand') return undefined
+      throw new TypeError(
+        `command bridge: provider "${providerLabel(provider)}" does not expose ${method}()`,
+      )
+    }
+    if (method === 'loadCatalog') {
+      return fn.call(bridge, args[0], args[1], mergeContext(args[2], context))
+    }
+    return fn.call(bridge, { ...(args[0] ?? {}), context })
+  }
+
+  /** The public provider registry entry: the object itself or a lazy facade. */
+  function exposedProvider(provider, source = providerSource(provider)) {
+    if (typeof source !== 'function' && launchResolver === undefined) return source
+    const facade = {
+      loadCatalog: (name, signal, context) =>
+        invokeProvider(provider, 'loadCatalog', [name, signal, context]),
+      ensureSession: (input) => invokeProvider(provider, 'ensureSession', [input]),
+      runCommand: (input) => invokeProvider(provider, 'runCommand', [input]),
+      preflightCommand: (input) => invokeProvider(provider, 'preflightCommand', [input]),
+    }
+    Object.defineProperty(facade, PROVIDER_FACADE, { value: true })
+    return facade
   }
 
   function disposeRegistration(state) {
@@ -469,6 +639,8 @@ export function createCommandBridge({
         controller: new AbortController(),
         active: true,
         adapter: undefined,
+        source: undefined,
+        instances: new Set(),
       }
       providerSlots.set(providerId, slot)
     }
@@ -507,7 +679,13 @@ export function createCommandBridge({
     }
     const adapter = slot.adapter
     slot.adapter = undefined
+    const instances = [...slot.instances]
+    slot.instances.clear()
     await disposeAdapter(adapter)
+    for (const instance of instances) {
+      if (instance === adapter) continue
+      await disposeAdapter(instance)
+    }
   }
 
   /**
@@ -806,15 +984,22 @@ export function createCommandBridge({
     state.provider = undefined
     disposeRegistration(state)
 
-    const bridge = providerBridge(provider)
-    if (bridge === undefined) return
+    const source = Object.prototype.hasOwnProperty.call(providers, provider)
+      ? providerSource(provider)
+      : undefined
+    if (typeof source !== 'function' && !isProviderBridge(source)) return
 
     state.provider = provider
     const controller = new AbortController()
     state.controller = controller
 
     try {
-      const context = { agent: state.agent, sessionId: state.agent.id, cwd: cwdOf(state.agent) }
+      // Resolve and materialize per operation. A retarget that happens while a
+      // factory or launch resolver is still running discards that generation.
+      const context = await operationContext(provider, state.agent, controller.signal)
+      if (disposed || state.disposed || state.generation !== generation) return
+      const bridge = await materializeProvider(provider, context)
+      if (disposed || state.disposed || state.generation !== generation) return
       const key = catalogCacheKey(bridge, provider, context)
       const catalog = await boundedCatalogLoad(
         cache.get(
@@ -870,20 +1055,20 @@ export function createCommandBridge({
    * expect that) but schedule their awaited cleanup into `whenSettled`, which
    * plugin disposal also awaits.
    */
-  function registerProvider(id, bridge) {
+  function registerProvider(id, source) {
     if (typeof id !== 'string' || id.trim() === '') {
       throw new TypeError('command bridge: a provider id must be a non-empty string')
     }
-    if (bridge === null || typeof bridge !== 'object'
-      || typeof bridge.loadCatalog !== 'function'
-      || typeof bridge.ensureSession !== 'function'
-      || typeof bridge.runCommand !== 'function') {
-      throw new TypeError('command bridge: a provider bridge must expose loadCatalog(), ensureSession(), and runCommand()')
+    if (typeof source !== 'function' && !isProviderBridge(source)) {
+      throw new TypeError(
+        'command bridge: a provider bridge must be an object exposing '
+        + 'loadCatalog(), ensureSession(), and runCommand(), or a factory returning one',
+      )
     }
-    const previous = providers[id]
     let slot = providerSlots.get(id)
+    const previous = providerSource(id)
 
-    if (previous !== undefined && previous !== bridge) {
+    if (previous !== undefined && previous !== source) {
       // A displaced adapter owns the records of its own generation only.
       if (slot !== undefined) {
         track(disposeProviderSlot(slot, `provider "${providerLabel(id)}" replaced`))
@@ -899,22 +1084,27 @@ export function createCommandBridge({
         generation: (slot?.generation ?? 0) + 1,
         controller: new AbortController(),
         active: true,
-        adapter: bridge,
+        adapter: typeof source === 'function' ? undefined : source,
+        source,
+        instances: new Set(),
       }
       providerSlots.set(id, slot)
     } else {
-      slot.adapter = bridge
+      slot.source = source
+      slot.adapter = typeof source === 'function' ? undefined : source
+      slot.instances ??= new Set()
     }
 
-    providers[id] = bridge
+    providers[id] = exposedProvider(id, source)
     for (const state of states.values()) {
       if (providerOf(state.agent) === id) track(retarget(state, id))
     }
     return () => {
-      if (providers[id] !== bridge) return
-      delete providers[id]
       const current = providerSlots.get(id)
-      if (current !== undefined && current.adapter === bridge) {
+      if (current !== undefined && current.source !== source) return
+      if (current === undefined && providerSource(id) !== source) return
+      delete providers[id]
+      if (current !== undefined) {
         track(disposeProviderSlot(current, `provider "${providerLabel(id)}" removed`))
       }
       for (const state of states.values()) {
