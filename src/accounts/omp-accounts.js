@@ -43,6 +43,7 @@ const PROVIDER_ACCOUNTS_METHOD = 'get_logout_accounts'
 const DEFAULT_TIMEOUT_MS = OMP_RPC_TIMEOUT_MS
 const MAX_DETAIL_LENGTH = 500
 const MAX_CONNECTION_LENGTH = 300
+const NEUTRAL_LABEL = 'OMP credential'
 const ACTIVE_SCOPE = PROVIDERS.omp.activeScope
 
 const CAPABILITIES = Object.freeze({
@@ -238,7 +239,16 @@ function parseAccounts(providerId, value) {
 }
 
 function isSessionScoped(value) {
-  return value !== undefined && value !== null && value !== false
+  // Only a real session locator may turn on the session-relative active label.
+  // A truthy flag, an empty object, an empty string, a number or an array is
+  // not a session: a no-session probe must never claim an account.
+  if (typeof value === 'string') return value.trim() !== ''
+  if (isPlainObject(value)) {
+    return [value.id, value.sessionId].some(
+      (candidate) => typeof candidate === 'string' && candidate.trim() !== '',
+    )
+  }
+  return false
 }
 
 function statusForType(type) {
@@ -281,7 +291,12 @@ function rowFor(providerId, providerName, entry, options = {}) {
   const account = {
     id,
     provider: PROVIDER,
-    label: typeof entry.label === 'string' && entry.label.trim() !== '' ? entry.label : id,
+    // An empty RPC label must never become an id-derived
+    // `omp:<provider>:<credential>` primary label; the stable id stays in `id`
+    // and the provider/detail carry the secondary context.
+    label: typeof entry.label === 'string' && entry.label.trim() !== ''
+      ? entry.label
+      : NEUTRAL_LABEL,
     authType,
     status,
     binding: {
@@ -973,7 +988,7 @@ export function createOmpAccounts({
         {
           credentialId: descriptor.credentialId,
           provider: descriptor.providerId,
-          label: cleanText(supplied.label, 200) ?? descriptor.id,
+          label: cleanText(supplied.label, 200) ?? NEUTRAL_LABEL,
           detail,
           type: supplied.authType === 'api_key' ? 'api_key' : 'oauth',
           active: false,

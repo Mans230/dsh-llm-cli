@@ -243,7 +243,7 @@ function assertNoSecrets(value, message) {
   assertNoSecrets(result, 'a normal multi-provider list')
 }
 
-// `active` is session-relative: a no-session probe never claims an account.
+// `active` is session-relative: only a real session locator may enable it.
 {
   const adapter = makeAdapter()
   const noSession = await adapter.listAccounts({ route: {}, accounts: [] })
@@ -251,6 +251,26 @@ function assertNoSecrets(value, message) {
     assert(!Object.hasOwn(row, 'active'), `${row.id} must not claim an active flag without a session`)
     assert(!Object.hasOwn(row, 'activeLabel'), `${row.id} must not label active without a session`)
     assertEqual(row.activeKnown, false, `${row.id} marks active as unknown`)
+  }
+
+  const notSessions = [
+    ['empty string', ''],
+    ['whitespace string', '   '],
+    ['zero', 0],
+    ['empty object', {}],
+    ['object with empty id', { id: '' }],
+    ['object with only sessionId', { sessionId: '   ' }],
+    ['true', true],
+    ['empty array', []],
+  ]
+  for (const [label, session] of notSessions) {
+    const result = await adapter.listAccounts({ route: {}, accounts: [], session })
+    assertEqual(result.accounts.length, 4, `${label} still lists rows`)
+    for (const row of result.accounts) {
+      assert(!Object.hasOwn(row, 'active'), `${label} must not enable an active flag`)
+      assert(!Object.hasOwn(row, 'activeLabel'), `${label} must not enable an active label`)
+      assertEqual(row.activeKnown, false, `${label} leaves active unknown`)
+    }
   }
 
   const session = await adapter.listAccounts({ route: {}, accounts: [], session: { id: 'sess-1' } })
@@ -264,6 +284,64 @@ function assertNoSecrets(value, message) {
   assertEqual(second.activeLabel, 'Not active in this session', 'the inactive label is explicit')
   assertEqual(zen.active, true, 'an API-key row can be active in a session')
   assert(!jsonIncludes(session, 'last used'), 'the adapter never claims proof of use')
+
+  const stringSession = await adapter.listAccounts({ route: {}, accounts: [], session: 'sess-string' })
+  assertEqual(
+    rowById(stringSession, 'omp:openai-codex:7').active,
+    true,
+    'a non-empty string session id is session-scoped',
+  )
+
+  const sessionIdObject = await adapter.listAccounts({
+    route: {},
+    accounts: [],
+    session: { sessionId: 'sess-object' },
+  })
+  assertEqual(
+    rowById(sessionIdObject, 'omp:openai-codex:7').active,
+    true,
+    'an object with a sessionId is session-scoped',
+  )
+
+  const mixedSession = await adapter.listAccounts({
+    route: {},
+    accounts: [],
+    session: { id: '   ', sessionId: 'sess-mixed' },
+  })
+  assertEqual(
+    rowById(mixedSession, 'omp:openai-codex:7').active,
+    true,
+    'a non-empty sessionId still scopes an object with a blank id',
+  )
+
+  const routeSession = await adapter.listAccounts({
+    route: { session: { id: 'sess-route' } },
+    accounts: [],
+  })
+  assertEqual(
+    rowById(routeSession, 'omp:openai-codex:7').active,
+    true,
+    'route.session enables the session-scoped active label',
+  )
+  assertEqual(
+    routeSession.accounts.every((row) => row.activeKnown === true),
+    true,
+    'route.session marks every row as active-known',
+  )
+
+  const routeEmpty = await adapter.listAccounts({ route: { session: '' }, accounts: [] })
+  assertEqual(
+    routeEmpty.accounts.every((row) => !Object.hasOwn(row, 'active')),
+    true,
+    'an empty route.session does not enable active labels',
+  )
+
+  const statusSession = await adapter.statusAccount({
+    route: { session: 'sess-status' },
+    accountId: 'omp:openai-codex:7',
+  })
+  assertEqual(statusSession.activeKnown, true, 'route.session scopes statusAccount too')
+  assertEqual(statusSession.active, true, 'statusAccount reports the session active flag')
 }
 
 // An authenticated provider with no rows is a provider-level note, not a row.
@@ -310,6 +388,33 @@ function assertNoSecrets(value, message) {
     result.accounts.every((row) => !/codex [12]/i.test(row.label)),
     'no invented per-credential ordinal is used',
   )
+}
+
+// An empty RPC label gets a neutral primary label, not the internal stable id.
+{
+  const catalog = [{ id: 'opencode-zen', name: 'OpenCode Console', available: true, authenticated: true }]
+  const rows = {
+    'opencode-zen': [
+      {
+        credentialId: 4,
+        provider: 'opencode-zen',
+        label: '   ',
+        detail: 'stored API key #4',
+        type: 'api_key',
+        active: false,
+      },
+    ],
+  }
+  const adapter = makeAdapter(defaultHandler(catalog, rows))
+  const result = await adapter.listAccounts({ route: {}, accounts: [] })
+  const row = result.accounts[0]
+  assertEqual(row.id, 'omp:opencode-zen:4', 'the stable id is still exposed for actions')
+  assertEqual(row.label, 'OMP credential', 'an empty RPC label uses the neutral label')
+  assert(row.label !== row.id, 'the primary label is not the id-derived credential string')
+  assert(!row.label.includes('omp:'), 'the primary label does not contain the internal id')
+  assertEqual(row.providerId, 'opencode-zen', 'the provider is kept as secondary context')
+  assertEqual(row.providerName, 'OpenCode Console', 'the provider name is kept as secondary context')
+  assertEqual(row.statusDetail, 'stored API key #4', 'the detail still carries the secondary context')
 }
 
 // Selection: explicit id marks one row; unset marks exactly one default row.
@@ -442,6 +547,47 @@ function assertNoSecrets(value, message) {
     calls.every((call) => call.method === 'get_login_providers' || call.method === 'get_logout_accounts'),
     'status never calls login or logout',
   )
+}
+
+// API-key status re-probes through the safe account list without a catalog call.
+{
+  const calls = []
+  const adapter = makeAdapter(defaultHandler(), calls)
+  const status = await adapter.statusAccount({
+    route: {},
+    accountId: 'omp:opencode-zen:3',
+  })
+  assertEqual(status.status, 'api-key', 'an API-key status maps to api-key')
+  assertEqual(status.statusDetail, 'stored API key #3', 'the API-key detail is preserved safely')
+  assertEqual(status.credentialId, 3, 'the re-probe reports the credential id')
+  assertEqual(status.activeKnown, false, 'status without a session leaves active unknown')
+  assert(!Object.hasOwn(status, 'active'), 'API-key status without a session does not claim active')
+  assertEqual(status.account.authType, 'api_key', 'the projected API-key row keeps its auth type')
+  assertEqual(status.account.status, 'api-key', 'the projected API-key row keeps its status')
+  assertEqual(status.account.label, 'API key #3', 'the projected API-key row keeps its label')
+  assertEqual(status.account.id, 'omp:opencode-zen:3', 'the projected API-key row keeps its stable id')
+  assert(
+    calls.every((call) => call.method === 'get_logout_accounts'),
+    'status re-probes only the account list, not the provider catalog',
+  )
+}
+
+// A throwing registry list is a warning, not a reason to lose OMP rows.
+{
+  const calls = []
+  const adapter = makeAdapter(defaultHandler(), calls)
+  const brokenRegistry = {
+    list() {
+      throw new Error('SECRET registry failure')
+    },
+  }
+  const result = await adapter.listAccounts({ route: {}, accounts: brokenRegistry })
+  assertEqual(result.status, 'ok', 'a degraded registry still returns the safe RPC rows')
+  assertEqual(result.accounts.length, 4, 'the degraded registry does not hide OMP credentials')
+  assertEqual(result.degraded, true, 'the result is marked degraded')
+  assertEqual(result.errors[0].code, 'REGISTRY_DEGRADED', 'the degraded registry is classified')
+  assertMatch(result.warnings[0], /REGISTRY_DEGRADED/, 'the warning names the code')
+  assert(!jsonIncludes(result, 'SECRET registry failure'), 'the raw registry error is not echoed')
 }
 
 // The catalog call can be skipped when the caller supplies names; the six
