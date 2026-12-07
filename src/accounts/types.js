@@ -51,6 +51,7 @@ export const BINDING_SCOPES = Object.freeze(['home', 'credential', 'none'])
 /** Row status reported by an adapter. */
 export const ACCOUNT_STATUS = Object.freeze([
   'signed-in',
+  'limited',
   'signed-out',
   'expired',
   'api-key',
