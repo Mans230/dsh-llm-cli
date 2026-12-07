@@ -486,11 +486,12 @@ function adapterFor(source, options = {}) {
   assertEqual(result.accounts.length, 7, 'a factory profile still lists its rows')
   assertEqual(calls[0].args, ['-p', 'factory', 'auth', 'list'], 'the factory profile becomes -p')
   assertEqual(calls[0].env.HERMES_PROFILE, undefined, 'an ambient profile selector is cleared')
-  // Parity with `bindingEnv`: a hermesCredential spawn clears HERMES_HOME and
-  // the config roots, so the probe must read the same default root.
-  assertEqual(calls[0].env.HERMES_HOME, undefined, 'the ambient install root is cleared')
-  assertEqual(calls[0].env.HERMES_CONFIG, undefined, 'the ambient config file is cleared')
-  assertEqual(calls[0].env.HERMES_CONFIG_DIR, undefined, 'the ambient config dir is cleared')
+  // WP19: a named legacy profile follows accountPaths. The custom install
+  // root is preserved exactly as a launch would leave it; only the profile
+  // selector is replaced by the single `-p` argument.
+  assertEqual(calls[0].env.HERMES_HOME, 'C:\\hermes-home', 'the ambient install root is preserved')
+  assertEqual(calls[0].env.HERMES_CONFIG, 'C:\\hermes-config.yaml', 'the ambient config file is preserved')
+  assertEqual(calls[0].env.HERMES_CONFIG_DIR, 'C:\\hermes-config', 'the ambient config dir is preserved')
   assertEqual(calls[0].env.PATH, 'C:\\Windows', 'unrelated environment is preserved')
   assertEqual(calls[0].env.PYTHONIOENCODING, 'utf-8', 'child stdout is requested as UTF-8')
   assertEqual(calls[0].env.PYTHONUTF8, '1', 'Python UTF-8 mode is requested')
@@ -716,11 +717,11 @@ function adapterFor(source, options = {}) {
   assertEqual(named.status, 'api-key', 'a matching binding profile is accepted under the factory scope')
 }
 
-// M3: the probe env and the spawn binding env agree on the Hermes root/config
-// variables. `bindingEnv` clears them for a credential spawn, so the probe
-// clears the same table and both target the default install root.
+// M3/WP19: a managed credential probe uses the very same env delta as its
+// spawn binding. `bindingEnv` clears the Hermes selector table, so the probe
+// clears the same names and both read the default install root.
 {
-  const binding = { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: null }
+  const binding = { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: 'work' }
   const spawn = bindingEnv(binding, { provider: 'hermes' })
   const { adapter, calls } = adapterFor(FIXTURE, {
     env: {
@@ -731,7 +732,14 @@ function adapterFor(source, options = {}) {
       PATH: 'C:\\Windows',
     },
   })
-  await adapter.listAccounts({ route: ROUTE })
+  await adapter.statusAccount({
+    route: ROUTE,
+    account: {
+      providerId: 'anthropic',
+      entryId: '8f03ee',
+      binding: { kind: 'hermesCredential', providerId: 'anthropic', entryId: '8f03ee', profile: 'work' },
+    },
+  })
   for (const name of spawn.clear) {
     assertEqual(
       calls[0].env[name],
@@ -739,6 +747,7 @@ function adapterFor(source, options = {}) {
       `${name} is cleared by both the probe and the spawn binding`,
     )
   }
+  assertEqual(calls[0].args, ['-p', 'work', 'auth', 'list', 'anthropic'], 'the binding profile is one -p')
   assertEqual(calls[0].env.PATH, 'C:\\Windows', 'the parity scrub leaves the rest of the env intact')
 }
 
