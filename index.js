@@ -5313,6 +5313,10 @@ class CliAdapter {
     } catch (error) {
       removePromptDir()
       removeEphemeralSession()
+      // The streaming `finally` below is not reached when planning/prompt/
+      // spawn preparation throws. Release the store-use lease here before
+      // rethrowing so a failed pre-spawn never leaves an active use behind.
+      await releaseAccount()
       this.recordFailure(provider, options.model, turnStartedAt, error.message)
       throw error
     }

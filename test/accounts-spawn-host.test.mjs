@@ -252,14 +252,14 @@ const mountEcho = (overrides = {}) => mount({ ...config, ...overrides }, { sessi
   const mounted = mountEcho({
     ...config,
     providers: providers({
-      codex: { buildArgs: () => ['not-a-string-argument'] },
+      codex: { buildArgs: () => [123] },
     }),
   })
   const failed = await drain(mounted.adapter, {
     ...turn('codex', 'gpt-5'),
     sessionId: 'throw-session',
   })
-  assert(failed.error, 'the invalid argument list fails the turn')
+  assertMatch(failed.error ?? '', /invalid CLI argument list/, 'the invalid argument list fails before spawn')
   assertEqual(lockFiles().length, 0, 'a planning/spawn throw releases the lease')
 }
 
