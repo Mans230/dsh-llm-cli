@@ -6,6 +6,7 @@
  * status projection, parse-change failure, bounded timeout/cancellation and
  * secret non-leakage.
  */
+import { join, resolve } from 'node:path'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
 import {
   OMP_AUTH_ONLY_NOTE,
@@ -100,8 +101,14 @@ function fakeRpc(handler, calls = []) {
 }
 
 function defaultHandler(catalog = CATALOG, rows = ACCOUNTS) {
-  return (method, params) => {
+  return (method, params, options = {}) => {
     if (method === 'get_login_providers') return response(method, { providers: catalog })
+    if (method === 'get_session_stats') {
+      return response(method, {
+        sessionId: options.resume,
+        sessionFile: join(options.sessionDir, `${options.resume}.jsonl`),
+      })
+    }
     if (method === 'get_logout_accounts') {
       return response(method, { accounts: rows[params.providerId] ?? [] })
     }
@@ -216,8 +223,8 @@ function assertNoSecrets(value, message) {
   assertEqual(zen.statusDetail, 'stored API key #3', 'the API-key detail is safe')
   assertEqual(zen.detail, 'stored API key #3', 'the detail alias matches statusDetail')
 
-  assertEqual(result.accounts.filter((row) => row.selected).length, 1, 'exactly one default row is selected')
-  assertEqual(result.accounts[0].selected, true, 'the first sorted row is the default selection')
+  assertEqual(result.accounts.filter((row) => row.selected).length, 0, 'no default row is invented without a registry selection')
+  assertEqual(result.accounts[0].selected, false, 'the first row is not a fake selected pin')
 
   assertEqual(calls[0].method, 'get_login_providers', 'the catalog is read first')
   assertEqual(calls[0].params, {}, 'the catalog request has no parameters')
@@ -243,7 +250,7 @@ function assertNoSecrets(value, message) {
   assertNoSecrets(result, 'a normal multi-provider list')
 }
 
-// `active` is session-relative: only a real session locator may enable it.
+// `active` is session-relative and requires a proved resume + session dir.
 {
   const adapter = makeAdapter()
   const noSession = await adapter.listAccounts({ route: {}, accounts: [] })
@@ -273,55 +280,45 @@ function assertNoSecrets(value, message) {
     }
   }
 
-  const session = await adapter.listAccounts({ route: {}, accounts: [], session: { id: 'sess-1' } })
+  const scope = { id: 'sess-1', sessionDir: resolve(process.cwd(), 'wp18-session') }
+  const session = await adapter.listAccounts({ route: {}, accounts: [], session: scope })
   const codex = rowById(session, 'omp:openai-codex:7')
   const second = rowById(session, 'omp:openai-codex:8')
   const zen = rowById(session, 'omp:opencode-zen:3')
-  assertEqual(codex.active, true, 'a session-scoped probe exposes the reported active row')
+  assertEqual(codex.active, true, 'a proved session exposes the reported active row')
   assertEqual(codex.activeLabel, 'Active in this session', 'active is labelled as session-relative')
-  assertEqual(codex.activeKnown, true, 'a session-scoped row has a known active flag')
+  assertEqual(codex.activeKnown, true, 'a proved session has a known active flag')
   assertEqual(second.active, false, 'a non-active row is explicitly false when session-scoped')
   assertEqual(second.activeLabel, 'Not active in this session', 'the inactive label is explicit')
   assertEqual(zen.active, true, 'an API-key row can be active in a session')
   assert(!jsonIncludes(session, 'last used'), 'the adapter never claims proof of use')
 
   const stringSession = await adapter.listAccounts({ route: {}, accounts: [], session: 'sess-string' })
-  assertEqual(
-    rowById(stringSession, 'omp:openai-codex:7').active,
-    true,
-    'a non-empty string session id is session-scoped',
-  )
+  assert(!Object.hasOwn(rowById(stringSession, 'omp:openai-codex:7'), 'active'), 'a bare string id is a label, not proof')
+  assertEqual(rowById(stringSession, 'omp:openai-codex:7').activeKnown, false, 'a bare string id leaves active unknown')
 
   const sessionIdObject = await adapter.listAccounts({
     route: {},
     accounts: [],
     session: { sessionId: 'sess-object' },
   })
-  assertEqual(
-    rowById(sessionIdObject, 'omp:openai-codex:7').active,
-    true,
-    'an object with a sessionId is session-scoped',
-  )
+  assertEqual(rowById(sessionIdObject, 'omp:openai-codex:7').activeKnown, false, 'an id without a dir is not proof')
 
   const mixedSession = await adapter.listAccounts({
     route: {},
     accounts: [],
     session: { id: '   ', sessionId: 'sess-mixed' },
   })
-  assertEqual(
-    rowById(mixedSession, 'omp:openai-codex:7').active,
-    true,
-    'a non-empty sessionId still scopes an object with a blank id',
-  )
+  assertEqual(rowById(mixedSession, 'omp:openai-codex:7').activeKnown, false, 'a sessionId without a dir is not proof')
 
   const routeSession = await adapter.listAccounts({
-    route: { session: { id: 'sess-route' } },
+    route: { session: scope },
     accounts: [],
   })
   assertEqual(
     rowById(routeSession, 'omp:openai-codex:7').active,
     true,
-    'route.session enables the session-scoped active label',
+    'route.session with a proved scope enables the active label',
   )
   assertEqual(
     routeSession.accounts.every((row) => row.activeKnown === true),
@@ -337,7 +334,7 @@ function assertNoSecrets(value, message) {
   )
 
   const statusSession = await adapter.statusAccount({
-    route: { session: 'sess-status' },
+    route: { session: scope },
     accountId: 'omp:openai-codex:7',
   })
   assertEqual(statusSession.activeKnown, true, 'route.session scopes statusAccount too')
@@ -487,13 +484,14 @@ function assertNoSecrets(value, message) {
 {
   const calls = []
   const adapter = makeAdapter(defaultHandler(), calls)
-  const listed = await adapter.listAccounts({ route: {}, accounts: [], session: 'sess-1' })
+  const scope = { id: 'sess-1', sessionDir: resolve(process.cwd(), 'wp18-status-session') }
+  const listed = await adapter.listAccounts({ route: {}, accounts: [], session: scope })
   const row = rowById(listed, 'omp:openai-codex:7')
 
   const status = await adapter.statusAccount({
     route: {},
     account: row,
-    session: 'sess-1',
+    session: scope,
     selected: true,
   })
   assertEqual(status.status, 'signed-in', 'status re-probes the stored OAuth credential')
@@ -544,7 +542,7 @@ function assertNoSecrets(value, message) {
   const accountCalls = calls.filter((call) => call.method === 'get_logout_accounts')
   assert(accountCalls.length > 0, 'status uses the safe account RPC')
   assert(
-    calls.every((call) => call.method === 'get_login_providers' || call.method === 'get_logout_accounts'),
+    calls.every((call) => ['get_login_providers', 'get_logout_accounts', 'get_session_stats'].includes(call.method)),
     'status never calls login or logout',
   )
 }

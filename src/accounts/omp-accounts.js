@@ -17,11 +17,13 @@
  * use a small fake.
  *
  * "Active" is session-relative in OMP. A no-session probe may mark the first
- * OAuth row active before any turn, so this adapter only exposes `active` when
- * the caller says the probe is session-scoped (`session`). Without that option
- * `activeKnown` is false and the row does not claim which account a session
- * used.
+ * OAuth row active before any turn. This adapter only exposes `active` when the
+ * caller supplies both a session id and its session directory *and* OMP's
+ * `get_session_stats` proves the resumed process is reading that same session
+ * file. Without that proof `activeKnown` is false and no row claims which
+ * account a session used.
  */
+import { posix, win32 } from 'node:path'
 import { projectAccountView, redactAccountText } from './adapter.js'
 import {
   ACCOUNT_STATUS,
@@ -36,15 +38,30 @@ export const OMP_READ_ONLY_REASON =
   'Read-only: OMP add, use, remove, re-auth, and delete-data are not supported.'
 export const OMP_AUTH_ONLY_NOTE =
   'Authenticated by the environment, models.yml, or an auth broker; no stored credential row.'
+/**
+ * OMP's catalog can contain 102 providers. Only relevant providers (explicit
+ * requests, registry bindings, and catalog-authenticated entries) may be
+ * queried, and even those are capped: a settings list must not fan out one RPC
+ * call per catalog entry.
+ */
+export const OMP_MAX_PROVIDER_QUERIES = 8
+export const OMP_SESSION_UNVERIFIED_NOTE =
+  'Active account is unknown: OMP only reports it inside a verified resumed session.'
+export const OMP_PROVIDER_LIMIT_NOTE =
+  'OMP queried only the first relevant providers; narrow the provider scope to list more.'
 
 const PROVIDER = OMP_PROVIDER
 const PROVIDER_CATALOG_METHOD = 'get_login_providers'
 const PROVIDER_ACCOUNTS_METHOD = 'get_logout_accounts'
+const SESSION_PROOF_METHOD = 'get_session_stats'
 const DEFAULT_TIMEOUT_MS = OMP_RPC_TIMEOUT_MS
 const MAX_DETAIL_LENGTH = 500
 const MAX_CONNECTION_LENGTH = 300
 const MAX_LABEL_LENGTH = 200
 const MAX_PROFILE_LENGTH = 200
+const MAX_SESSION_ID_LENGTH = 200
+const MAX_SESSION_DIR_LENGTH = 2048
+const MAX_PROVIDER_READ_CONCURRENCY = 2
 const NEUTRAL_LABEL = 'OMP credential'
 const ACTIVE_SCOPE = PROVIDERS.omp.activeScope
 
@@ -126,6 +143,22 @@ function normalizeProfile(value) {
 }
 
 /**
+ * A factory `profile: null` is an explicit root store, not "not specified".
+ * Keep that distinction so a route/factory root scope is carried to the RPC
+ * options and recorded on rows instead of silently falling back to an ambient
+ * profile.
+ *
+ * @returns {{specified: boolean, profile?: string|null, invalid?: true}}
+ */
+function normalizeFactoryProfile(value) {
+  if (value === undefined) return { specified: false }
+  if (value === null) return { specified: true, profile: null }
+  const normalized = normalizeProfile(value)
+  if (normalized.invalid) return { specified: true, invalid: true }
+  return { specified: true, profile: normalized.profile ?? null }
+}
+
+/**
  * Read an OMP credential binding's profile without collapsing an explicit
  * `null` (root) into "not specified". A persisted row records which store it
  * lives in only through its binding.
@@ -148,9 +181,120 @@ function profileScopeOf(route, factoryProfile) {
     if (normalized.invalid) return { specified: true, invalid: true }
     if (normalized.profile !== undefined) return { specified: true, profile: normalized.profile }
   }
-  return factoryProfile !== undefined
-    ? { specified: true, profile: factoryProfile }
-    : { specified: false, profile: null }
+  if (factoryProfile?.specified) {
+    return { specified: true, profile: factoryProfile.profile ?? null }
+  }
+  return { specified: false, profile: null }
+}
+
+function pathApiFor(platform) {
+  return platform === 'win32' ? win32 : posix
+}
+
+/** Comparison key for a path on the target platform, without a trailing separator. */
+function pathKey(value, platform) {
+  const api = pathApiFor(platform)
+  const resolved = api.resolve(value)
+  const trimmed = resolved.length > 1 ? resolved.replace(/[\\/]+$/, '') : resolved
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed
+}
+
+/**
+ * OMP session ids are UUID-like. Reject flag-shaped, control-character and
+ * over-long values so a session id can never become an argv flag.
+ */
+function cleanSessionId(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text === '' || text.length > MAX_SESSION_ID_LENGTH) return undefined
+  if (text.startsWith('-') || /[\u0000-\u001f\u007f]/.test(text)) return undefined
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(text)) return undefined
+  return text
+}
+
+/** A session directory must be an absolute, control-character-free path. */
+function cleanSessionDir(value, platform) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text === '' || text.length > MAX_SESSION_DIR_LENGTH) return undefined
+  if (/[\u0000-\u001f\u007f]/.test(text)) return undefined
+  const api = pathApiFor(platform)
+  if (!api.isAbsolute(text)) return undefined
+  return api.resolve(text)
+}
+
+/**
+ * Extract the requested session scope without treating its presence as proof.
+ * A scope is complete only when both the id and the session directory are
+ * present; an id alone (a label) can never enable `active`.
+ *
+ * @returns {{id?: string, sessionDir?: string, complete: boolean}|undefined}
+ */
+function sessionScopeFrom(args, factory) {
+  let id
+  let sessionDir
+  let requested = false
+
+  const accept = (value) => {
+    if (typeof value === 'string') {
+      requested = true
+      if (id === undefined) id = cleanSessionId(value)
+      return
+    }
+    if (!isPlainObject(value)) return
+    requested = true
+    if (id === undefined) id = cleanSessionId(value.id ?? value.sessionId)
+    if (sessionDir === undefined) {
+      sessionDir = cleanSessionDir(value.sessionDir ?? value.dir, factory.platform)
+    }
+  }
+
+  accept(args.session)
+  accept(args.route?.session)
+
+  for (const value of [args.sessionId, args.route?.sessionId]) {
+    if (value === undefined) continue
+    requested = true
+    if (id === undefined) id = cleanSessionId(value)
+  }
+  for (const value of [args.sessionDir, args.route?.sessionDir]) {
+    if (value === undefined) continue
+    requested = true
+    if (sessionDir === undefined) sessionDir = cleanSessionDir(value, factory.platform)
+  }
+  if (factory.session !== undefined) accept(factory.session)
+  if (factory.sessionDir !== undefined) {
+    requested = true
+    if (sessionDir === undefined) sessionDir = cleanSessionDir(factory.sessionDir, factory.platform)
+  }
+  if (!requested) return undefined
+  return {
+    ...(id !== undefined ? { id } : {}),
+    ...(sessionDir !== undefined ? { sessionDir } : {}),
+    complete: id !== undefined && sessionDir !== undefined,
+  }
+}
+
+/**
+ * A session file belongs to the requested session only when its containing
+ * directory is exactly the requested session directory. A prefix/infix match
+ * is not enough: `.../sessions-evil` must not prove `.../sessions`.
+ */
+function sessionFileProvesDir(sessionFile, sessionDir, platform) {
+  if (typeof sessionFile !== 'string' || sessionFile.trim() === '') return false
+  const api = pathApiFor(platform)
+  if (!api.isAbsolute(sessionDir) || !api.isAbsolute(sessionFile)) return false
+  return pathKey(api.dirname(api.resolve(sessionFile)), platform) === pathKey(sessionDir, platform)
+}
+
+function unverifiedSessionNote(reason) {
+  return {
+    provider: PROVIDER,
+    code: ERROR_CODES.PARTIAL,
+    detail: OMP_SESSION_UNVERIFIED_NOTE,
+    message: OMP_SESSION_UNVERIFIED_NOTE,
+    reason,
+  }
 }
 
 function parseChanged(method) {
@@ -296,19 +440,6 @@ function parseAccounts(providerId, value) {
     })
   }
   return accounts
-}
-
-function isSessionScoped(value) {
-  // Only a real session locator may turn on the session-relative active label.
-  // A truthy flag, an empty object, an empty string, a number or an array is
-  // not a session: a no-session probe must never claim an account.
-  if (typeof value === 'string') return value.trim() !== ''
-  if (isPlainObject(value)) {
-    return [value.id, value.sessionId].some(
-      (candidate) => typeof candidate === 'string' && candidate.trim() !== '',
-    )
-  }
-  return false
 }
 
 function statusForType(type) {
@@ -721,12 +852,26 @@ function messageForCode(code, operation) {
  * the caller can open the matching OMP session; a row queried that way records
  * the same profile in its binding instead of falsely claiming root.
  *
+ * The injected `rpc` must speak OMP's newline-delimited `{type,id}` protocol:
+ * it waits for `ready`, correlates a `response` by `id`, and honors these
+ * options:
+ *
+ * - `profile` (omit for the root store)
+ * - `sessionDir` + `resume` to open `omp --mode rpc --session-dir <dir>
+ *   --resume <id>`, or neither for the `--no-session` listing probe.
+ *
+ * A session is only trusted after `get_session_stats` returns the same session
+ * id and a `sessionFile` whose directory equals `sessionDir`; a caller-supplied
+ * id alone is a label, never proof.
+ *
  * @param {{
- *   rpc: (method: string, params: object, options: {signal: AbortSignal, timeoutMs: number, profile?: string}) => Promise<unknown>,
+ *   rpc: (method: string, params: object, options: {signal: AbortSignal, timeoutMs: number, profile?: string, sessionDir?: string, resume?: string}) => Promise<unknown>,
  *   now?: () => number,
  *   timeoutMs?: number,
  *   session?: unknown,
- *   profile?: string,
+ *   sessionDir?: string,
+ *   profile?: string|null,
+ *   platform?: NodeJS.Platform,
  * }} options
  */
 export function createOmpAccounts({
@@ -734,13 +879,16 @@ export function createOmpAccounts({
   now = Date.now,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   session: factorySession,
+  sessionDir: factorySessionDir,
   profile: factoryProfileValue,
+  platform = process.platform,
 } = {}) {
   if (typeof rpc !== 'function') throw new TypeError('createOmpAccounts requires rpc')
   const clock = typeof now === 'function' ? now : Date.now
   const limit = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS
-  const factoryProfile = normalizeProfile(factoryProfileValue)
+  const factoryProfile = normalizeFactoryProfile(factoryProfileValue)
   if (factoryProfile.invalid) throw new TypeError('OMP profile must be a non-empty, non-flag string')
+  const targetPlatform = platform === 'win32' ? 'win32' : 'posix'
 
   /** Run one RPC call with a child signal plus a hard wall clock. */
   async function withDeadline(operation, start, callerSignal) {
@@ -787,8 +935,12 @@ export function createOmpAccounts({
     }
   }
 
-  async function callRpc(method, params, signal, profile) {
-    const operation = method === PROVIDER_ACCOUNTS_METHOD ? 'account status' : 'account listing'
+  async function callRpc(method, params, signal, profile, sessionScope) {
+    const operation = method === PROVIDER_ACCOUNTS_METHOD
+      ? 'account status'
+      : method === SESSION_PROOF_METHOD
+        ? 'session proof'
+        : 'account listing'
     return await withDeadline(
       operation,
       (childSignal) => {
@@ -796,6 +948,12 @@ export function createOmpAccounts({
         // Root/unspecified probes add no profile key; a named profile tells the
         // injected RPC which OMP store to open.
         if (typeof profile === 'string') options.profile = profile
+        if (sessionScope?.sessionDir && sessionScope?.id) {
+          // Both flags are required: this is a real resumed session, not a
+          // `--no-session` probe whose first-row `active` would be meaningless.
+          options.sessionDir = sessionScope.sessionDir
+          options.resume = sessionScope.id
+        }
         return rpc(method, params ?? {}, options)
       },
       signal,
@@ -806,11 +964,74 @@ export function createOmpAccounts({
     return parseProviders(await callRpc(PROVIDER_CATALOG_METHOD, {}, signal, profile))
   }
 
-  async function fetchAccounts(providerId, profile, signal) {
+  async function fetchAccounts(providerId, profile, signal, sessionScope) {
     return parseAccounts(
       providerId,
-      await callRpc(PROVIDER_ACCOUNTS_METHOD, { providerId }, signal, profile),
+      await callRpc(PROVIDER_ACCOUNTS_METHOD, { providerId }, signal, profile, sessionScope),
     )
+  }
+
+  /**
+   * Prove a caller-supplied session scope against OMP itself. The stats frame
+   * must name the same session id and a file directly inside the requested
+   * session directory; otherwise the caller only supplied a label.
+   *
+   * @returns {Promise<{ok: boolean, reason?: string}>}
+   */
+  async function proveSession(sessionScope, profile, signal) {
+    if (!sessionScope?.complete) return { ok: false, reason: 'incomplete-scope' }
+    let data
+    try {
+      data = responseData(
+        SESSION_PROOF_METHOD,
+        await callRpc(SESSION_PROOF_METHOD, {}, signal, profile, sessionScope),
+      )
+    } catch (error) {
+      if (error?.code === ERROR_CODES.CANCELLED) throw error
+      const code = codeForError(error, 'status')
+      if (code === ERROR_CODES.PARSE_CHANGED) return { ok: false, reason: 'parse-change' }
+      throw error
+    }
+    if (data.sessionId !== sessionScope.id) return { ok: false, reason: 'session-mismatch' }
+    if (!sessionFileProvesDir(data.sessionFile, sessionScope.sessionDir, targetPlatform)) {
+      return { ok: false, reason: 'session-dir-mismatch' }
+    }
+    return { ok: true }
+  }
+
+  /**
+   * Query at most `MAX_PROVIDER_READ_CONCURRENCY` providers at once. The
+   * manager/cache layer may also bound probes host-wide; this adapter keeps its
+   * own ceiling so a large authenticated catalog cannot open an unbounded list.
+   */
+  async function mapWithConcurrency(items, limit, fn, onFailure) {
+    const results = new Array(items.length)
+    let next = 0
+    const workers = Array.from(
+      { length: Math.min(limit, items.length) },
+      async () => {
+        for (;;) {
+          const index = next
+          next += 1
+          if (index >= items.length) return
+          try {
+            results[index] = await fn(items[index], index)
+          } catch (error) {
+            // Abort sibling probes immediately; allSettled below waits for
+            // their cancellation to finish.
+            onFailure?.(error)
+            throw error
+          }
+        }
+      },
+    )
+    // Settle every worker before returning: an early parse/transport failure
+    // aborts the shared controller, but the remaining calls must still finish
+    // (or be cancelled) instead of escaping the adapter as unhandled work.
+    const outcomes = await Promise.allSettled(workers)
+    const failure = outcomes.find((outcome) => outcome.status === 'rejected')
+    if (failure) throw failure.reason
+    return results
   }
 
   function groupFor(providerId, meta, rows) {
@@ -885,7 +1106,7 @@ export function createOmpAccounts({
     // Otherwise a registry binding's profile scopes that provider. Conflicting
     // binding profiles for one provider are ambiguous and fail closed rather
     // than silently reading a different store.
-    const scope = profileScopeOf(args.route, factoryProfile.profile)
+    const scope = profileScopeOf(args.route, factoryProfile)
     if (scope.invalid) {
       return errorResult(ERROR_CODES.INVALID_INPUT, 'OMP profile is invalid', checkedAt)
     }
@@ -940,39 +1161,107 @@ export function createOmpAccounts({
       }
     }
 
-    // Query providers that can actually hold rows: catalog-authenticated
-    // providers, registry bindings, and explicit caller requests. The 102-entry
-    // catalog is not fanned out into 102 empty calls.
-    const targets = []
-    const targetSeen = new Set()
-    const addTarget = (id) => {
-      if (targetSeen.has(id)) return
-      targetSeen.add(id)
-      targets.push(id)
+    // Query providers that can actually hold rows. Explicit caller requests and
+    // registry bindings are guaranteed a slot; catalog-authenticated providers
+    // fill the rest up to a hard cap. The 102-entry catalog is never fanned out
+    // into 102 empty calls.
+    const candidates = []
+    const candidateSeen = new Set()
+    const addCandidate = (id) => {
+      if (candidateSeen.has(id)) return
+      candidateSeen.add(id)
+      candidates.push(id)
     }
+    for (const id of explicitIds) addCandidate(id)
+    for (const id of registryIds) addCandidate(id)
     for (const provider of catalog) {
-      if (provider.authenticated) addTarget(provider.id)
+      if (provider.authenticated) addCandidate(provider.id)
     }
-    for (const id of explicitIds) addTarget(id)
-    for (const id of registryIds) addTarget(id)
-    for (const id of targetSeen) {
+    const targets = candidates.slice(0, OMP_MAX_PROVIDER_QUERIES)
+    const notes = []
+    if (candidates.length > targets.length) {
+      const message = `${ERROR_CODES.PARTIAL}: ${OMP_PROVIDER_LIMIT_NOTE}`
+      warnings.push(redactAccountText(message))
+      notes.push({
+        provider: PROVIDER,
+        code: ERROR_CODES.PARTIAL,
+        detail: OMP_PROVIDER_LIMIT_NOTE,
+        message: OMP_PROVIDER_LIMIT_NOTE,
+      })
+    }
+    for (const id of targets) {
       if (!byId.has(id)) {
         byId.set(id, { id, name: names.get(id) ?? id, authenticated: false, available: true })
       }
     }
 
-    const includeSession = isSessionScoped(args.session ?? args.sessionId ?? args.route?.session ?? args.route?.sessionId ?? factorySession)
+    // A caller-supplied session id is only a locator. A real proof requires the
+    // actual session directory, a resumed RPC process, and stats from OMP that
+    // agree with both. Without that proof `activeUnknown`/no `active` is the
+    // only honest result.
+    const sessionScope = sessionScopeFrom(args, {
+      session: factorySession,
+      sessionDir: factorySessionDir,
+      platform: targetPlatform,
+    })
+    let verifiedSession
+    let sessionNote
+    if (sessionScope) {
+      if (!sessionScope.complete) {
+        sessionNote = unverifiedSessionNote('incomplete-scope')
+      } else if (targets.length > 0) {
+        let proofProfile = scope.specified ? scope.profile : null
+        if (!scope.specified) {
+          const profiles = new Set(targets.map((providerId) => providerProfile(providerId)))
+          if (profiles.size > 1) proofProfile = undefined
+          else if (profiles.size === 1) proofProfile = [...profiles][0]
+        }
+        if (proofProfile === undefined) {
+          sessionNote = unverifiedSessionNote('profile-ambiguous')
+        } else {
+          try {
+            const proof = await proveSession(sessionScope, proofProfile, args.signal)
+            if (proof.ok) verifiedSession = sessionScope
+            else sessionNote = unverifiedSessionNote(proof.reason)
+          } catch (error) {
+            const code = codeForError(error, 'listing')
+            if (code === ERROR_CODES.CANCELLED) {
+              return errorResult(
+                ERROR_CODES.CANCELLED,
+                messageForCode(ERROR_CODES.CANCELLED, 'listing'),
+                checkedAt,
+              )
+            }
+            sessionNote = unverifiedSessionNote(code === ERROR_CODES.TIMEOUT ? 'timeout' : 'proof-failed')
+            if (code === ERROR_CODES.TIMEOUT) {
+              warnings.push(redactAccountText(`${ERROR_CODES.TIMEOUT}: OMP session proof timed out`))
+            }
+          }
+        }
+      }
+    }
+    if (sessionNote) notes.push(sessionNote)
+
+    const includeSession = verifiedSession !== undefined
     const listController = new AbortController()
     const onAbort = () => listController.abort()
     args.signal?.addEventListener('abort', onAbort, { once: true })
 
     let accountsByProvider
     try {
-      const fetched = await Promise.all(
-        targets.map(async (providerId) => ({
+      const fetched = await mapWithConcurrency(
+        targets,
+        MAX_PROVIDER_READ_CONCURRENCY,
+        async (providerId) => ({
           providerId,
-          accounts: await fetchAccounts(providerId, providerProfile(providerId), listController.signal),
-        })),
+          accounts: await fetchAccounts(
+            providerId,
+            providerProfile(providerId),
+            listController.signal,
+            verifiedSession,
+          ),
+        }),
+        () => listController.abort(),
       )
       accountsByProvider = new Map(fetched.map((entry) => [entry.providerId, entry.accounts]))
     } catch (error) {
@@ -992,10 +1281,10 @@ export function createOmpAccounts({
     }
 
     const explicitSelected = selectionFrom(args, args.accounts)
-    // Build groups first, then sort rows and choose a default row globally: no
-    // selection means the first session-active row, otherwise the first row.
+    // Build groups first, then sort rows. There is no default selected pin: a
+    // no-session first row or a session-active row is evidence, not a registry
+    // selection.
     const groups = []
-    const notes = []
     for (const providerId of targets) {
       const meta = byId.get(providerId)
       const entries = accountsByProvider.get(providerId) ?? []
@@ -1037,12 +1326,8 @@ export function createOmpAccounts({
     })
 
     const rows = groups.flatMap((group) => group.accounts)
-    const defaultRow = includeSession
-      ? rows.find((row) => row.active === true) ?? rows[0]
-      : rows[0]
     for (const row of rows) {
       row.selected = selectedForList(explicitSelected, row)
-      if (explicitSelected === undefined && defaultRow && row === defaultRow) row.selected = true
     }
 
     return {
@@ -1103,7 +1388,7 @@ export function createOmpAccounts({
     // an explicit profile (including `null` root) may only be probed against
     // the same store; probing it against another profile is refused before any
     // RPC so another credential's status can never be reported.
-    const scope = profileScopeOf(args.route, factoryProfile.profile)
+    const scope = profileScopeOf(args.route, factoryProfile)
     if (scope.invalid || descriptor.profileInvalid) {
       return statusFailure(ERROR_CODES.INVALID_INPUT, 'OMP profile is invalid', checkedAt, descriptor.id)
     }
@@ -1128,7 +1413,7 @@ export function createOmpAccounts({
     }
     const selected = Object.hasOwn(args, 'selected')
       ? args.selected === true
-      : suppliedSelection ?? (explicitSelected === undefined ? true : selectionMatches)
+      : suppliedSelection ?? (explicitSelected !== undefined && selectionMatches)
 
     if (descriptor.staticOnly) {
       const status = ACCOUNT_STATUS.includes(supplied.status) ? supplied.status : 'unknown'
@@ -1150,15 +1435,49 @@ export function createOmpAccounts({
         detail,
         accountId: descriptor.id,
         activeKnown: false,
+        notes: [],
         checkedAt,
         ...(account ? { account } : {}),
       }
     }
 
-    const includeSession = isSessionScoped(args.session ?? args.sessionId ?? args.route?.session ?? args.route?.sessionId ?? factorySession)
+    // `active` is only meaningful inside a real resumed session. Prove the
+    // scope before querying rows; a mismatch or an incomplete locator leaves
+    // active unknown instead of trusting a label.
+    const sessionScope = sessionScopeFrom(args, {
+      session: factorySession,
+      sessionDir: factorySessionDir,
+      platform: targetPlatform,
+    })
+    let verifiedSession
+    const notes = []
+    if (sessionScope) {
+      if (!sessionScope.complete) {
+        notes.push(unverifiedSessionNote('incomplete-scope'))
+      } else {
+        try {
+          const proof = await proveSession(sessionScope, effectiveProfile, args.signal)
+          if (proof.ok) verifiedSession = sessionScope
+          else notes.push(unverifiedSessionNote(proof.reason))
+        } catch (error) {
+          const code = codeForError(error, 'status')
+          if (code === ERROR_CODES.CANCELLED) {
+            return statusFailure(ERROR_CODES.CANCELLED, messageForCode(code, 'status'), checkedAt, descriptor.id)
+          }
+          notes.push(unverifiedSessionNote(code === ERROR_CODES.TIMEOUT ? 'timeout' : 'proof-failed'))
+        }
+      }
+    }
+    const includeSession = verifiedSession !== undefined
+
     let entries
     try {
-      entries = await fetchAccounts(descriptor.providerId, effectiveProfile, args.signal)
+      entries = await fetchAccounts(
+        descriptor.providerId,
+        effectiveProfile,
+        args.signal,
+        verifiedSession,
+      )
     } catch (error) {
       if (args.signal?.aborted) {
         const code = ERROR_CODES.CANCELLED
@@ -1210,6 +1529,7 @@ export function createOmpAccounts({
         detail,
         accountId: descriptor.id,
         profile: effectiveProfile ?? null,
+        notes,
         checkedAt,
         ...(account
           ? { account: { ...account, status: 'signed-out', statusDetail: detail, detail } }
@@ -1235,6 +1555,7 @@ export function createOmpAccounts({
       credentialId: descriptor.credentialId,
       activeKnown: includeSession,
       ...(includeSession ? { active: entry.active === true } : {}),
+      notes,
       checkedAt,
       ...(account ? { account } : {}),
     }
