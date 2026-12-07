@@ -5,6 +5,8 @@ import { Card, CardHeader, CardTitle, CardDescription, CardPanel } from './ui/ca
 import { Button } from './ui/button'
 import { Tabs, TabsList, TabsTab, TabsPanel } from './ui/tabs'
 import { CLI_NAMES, WINDOWS, selectUsage, modelOptions, toChartSeries, compact, dollars, number } from './usage-data'
+import { AccountList } from './accounts-ui'
+import type { AccountSlotRenderer, AccountsClientError, AccountsClientStatus, AccountsInventory } from './accounts-ui'
 import { DASHBOARD_REFRESH_MS, DASHBOARD_REFRESH_SECONDS } from '../refresh.js'
 
 const colors = { inputTokens: 'var(--du-blue)', outputTokens: 'var(--du-teal)', cacheReadTokens: 'var(--du-cache)', totalTokens: 'var(--du-blue)', costUsd: 'var(--du-blue)', turns: 'var(--du-blue)', steps: 'var(--du-blue)' }
@@ -52,12 +54,73 @@ function Limit({ title, used, detail, note }) {
   return <div className="du-limit"><div className="du-row"><strong>{title}</strong><span>{known ? `${Math.round(percentage)}% used` : 'Usage not reported'}</span></div>{known ? <div className="du-limit-track" role="meter" aria-label={title} aria-valuenow={percentage} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${percentage}%`, background: percentage >= 90 ? 'var(--du-danger)' : percentage >= 70 ? 'var(--du-warning)' : 'var(--du-blue)' }}/></div> : <div className="du-limit-track" aria-hidden="true"><span style={{ width: '100%', background: 'var(--du-border)' }}/></div>}<p>{detail}</p>{note && <p>{note}</p>}</div>
 }
 
-export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false, onRefresh, auto = true, onAutoChange, providerStatus = [], providerActions = {}, onProviderAction = null, canManage = false, linksManagedOnHost = false }) {
+/** Where the explorer renders account rows. `external` leaves them to the caller. */
+export type AccountsPlacement = 'readiness' | 'external'
+
+/** The subset of the shared `useAccounts` result this view accepts. */
+export interface AccountsChannelState {
+  readonly status?: AccountsClientStatus
+  readonly data?: AccountsInventory | null
+  readonly error?: AccountsClientError | null
+  readonly forbidden?: boolean
+}
+
+/**
+ * A frozen owner inventory, or the shared hook's read result. `null`/absent
+ * means the caller does not render accounts and the explorer is unchanged.
+ */
+export type AccountsSource = AccountsInventory | AccountsChannelState | null
+
+/** Caller-rendered controls for one row; the mutation wave supplies these. */
+export type DashboardAccountActions = AccountSlotRenderer
+
+interface AccountsView {
+  status: AccountsClientStatus
+  data: AccountsInventory | null
+  error: AccountsClientError | null
+  forbidden: boolean
+}
+
+function accountsViewOf(source: AccountsSource | undefined): AccountsView | null {
+  if (!source) return null
+  if ('version' in source && source.version === 1 && Array.isArray(source.providers)) {
+    return { status: 'ready', data: source, error: null, forbidden: false }
+  }
+  const state = source as AccountsChannelState
+  const data = state.data ?? null
+  const status = state.status ?? (data ? 'ready' : 'idle')
+  return {
+    status,
+    data,
+    error: state.error ?? null,
+    forbidden: state.forbidden === true || status === 'forbidden',
+  }
+}
+
+/** Safe, fixed copy; never echo a transport message into the panel. */
+function accountsStateCopy(view: AccountsView): string {
+  if (view.status === 'forbidden') return 'Owner access is required to read accounts.'
+  if (view.status === 'error') return 'Account status unavailable.'
+  return 'Loading accounts…'
+}
+
+export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false, onRefresh, auto = true, onAutoChange, providerStatus = [], providerActions = {}, onProviderAction = null, canManage = false, linksManagedOnHost = false, accounts = null, accountsPlacement = 'readiness', accountActions = null, onAccountAction = null }) {
   const [provider, setProvider] = React.useState('all')
   const [model, setModel] = React.useState('all')
   const [metric, setMetric] = React.useState('totalTokens')
   const [query, setQuery] = React.useState('')
   const [tab, setTab] = React.useState('overview')
+  // Placement is caller-owned. `external` suppresses every account subtree
+  // here so hosted management can render its own list exactly once; a refused
+  // reader keeps last-good rows but loses the action-capable inventory flags.
+  const accountsView = accountsViewOf(accounts)
+  const placement = accountsPlacement === 'external' ? 'external' : 'readiness'
+  const showAccountRows = accountsView !== null && placement === 'readiness'
+  const accountInventory = accountsView?.data
+    ? accountsView.forbidden
+      ? { ...accountsView.data, canManage: false, canEnterSecrets: false }
+      : accountsView.data
+    : null
   // Keep the displayed totals labelled with the loaded snapshot while a new
   // range is loading; a failed refresh must never relabel old totals as new.
   const loadedDays = data.windowDays ?? days
@@ -86,31 +149,39 @@ export function UsageExplorer({ data, days = 7, onDaysChange, refreshing = false
   const hasOmpQuota = (provider === 'all' || provider === 'omp') && ompQuotas.some(report => (report.limits ?? []).length > 0)
   const hasHermesQuota = (provider === 'all' || provider === 'hermes') && hermesQuotas.some(report => (report.limits ?? []).length > 0)
   const chartActions = <label className="du-select du-metric"><span className="du-sr-only">Chart metric</span><select aria-label="Chart metric" value={metric} onChange={event => setMetric(event.target.value)}>{['totalTokens', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'costUsd', 'turns', 'steps'].map(key => <option key={key} value={key}>{labels[key]}</option>)}</select><ChevronDown size={13}/></label>
-  return <div className="du-explorer" data-ui>
+  return <div className="du-explorer" data-ui data-accounts-placement={accountsView ? placement : undefined}>
     <header className="du-header"><div><div className="du-product"><Terminal size={15}/>DeepSeek Harness / CLI analytics</div><h1>Usage, in focus.</h1><p>Explore your CLIs, models, and recorded usage.</p></div><Button variant="outline" onClick={onRefresh} disabled={refreshing} aria-label="Refresh usage"><RefreshCw size={14} className={refreshing ? 'du-spinning' : ''}/>{refreshing ? 'Refreshing…' : 'Refresh'}</Button></header>
-    <section className="du-readiness" aria-label="Provider status">{(data.routes ?? []).map(route => {
-      const installed = providerStatus.find(item => item.id === route.id)?.installed
-      const action = providerActions[route.id] ?? {}
-      const signedIn = typeof action.signedIn === 'boolean' ? action.signedIn : route.signedIn
-      const busy = action.busy === true
-      return <div key={route.id}>
-        <strong>{route.displayName || CLI_NAMES[route.id]}</strong>
-        {installed === false ? <span>CLI not installed</span> : null}
-        {canManage && installed !== false ? <span className="du-provider-actions">
-          {action.pending
-            ? <Button variant="ghost" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'cancel')}>Cancel</Button>
-            : signedIn === true
-              ? <Button variant="outline" size="sm" disabled={busy} onClick={() => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName || CLI_NAMES[route.id]} on the host? This removes the credentials the CLI stored.`)) onProviderAction?.(route.id, 'signout') }}>Sign out</Button>
-              : <Button variant="outline" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'signin')}>Sign in</Button>}
-          {action.url ? <a href={action.url} target="_blank" rel="noreferrer">Open sign-in page</a> : null}
-          {action.code ? <small>Code: <b>{action.code}</b></small> : null}
-          {action.pending ? <small>Waiting for browser approval.</small> : null}
-          {action.output ? <small>{action.output}</small> : null}
-          {action.error ? <small role="alert">{action.error}</small> : null}
-        </span> : null}
-        {!canManage && installed !== false ? <small>Sign-in controls are available to the Harness owner.</small> : null}
-      </div>
-    })}{linksManagedOnHost && (data.routes ?? []).some(route => (route.links ?? []).length > 0) ? <p className="du-help du-link-scope">Provider links are managed in Host management on the CLI host; this standalone view shows usage and route status only.</p> : null}</section>
+    <section className="du-readiness" aria-label="Provider status">
+      {showAccountRows && !accountInventory && accountsView ? <p className="du-accounts-state" data-slot="accounts-state" role="status">{accountsStateCopy(accountsView)}</p> : null}
+      {showAccountRows && accountInventory && accountInventory.providers.length === 0 ? <p className="du-accounts-state" data-slot="accounts-state" role="status">No accounts linked yet.</p> : null}
+      {showAccountRows && accountInventory && accountsView?.status === 'error' ? <p className="du-accounts-state" data-slot="accounts-state" role="status">Account status could not be refreshed; showing saved status.</p> : null}
+      {(data.routes ?? []).map(route => {
+        const installed = providerStatus.find(item => item.id === route.id)?.installed
+        const action = providerActions[route.id] ?? {}
+        const signedIn = typeof action.signedIn === 'boolean' ? action.signedIn : route.signedIn
+        const busy = action.busy === true
+        const accountProvider = accountInventory?.providers.find(item => item.id === route.id)
+        return <div key={route.id}>
+          <strong>{route.displayName || CLI_NAMES[route.id]}</strong>
+          {installed === false ? <span>CLI not installed</span> : null}
+          {canManage && installed !== false ? <span className="du-provider-actions">
+            {action.pending
+              ? <Button variant="ghost" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'cancel')}>Cancel</Button>
+              : signedIn === true
+                ? <Button variant="outline" size="sm" disabled={busy} onClick={() => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName || CLI_NAMES[route.id]} on the host? This removes the credentials the CLI stored.`)) onProviderAction?.(route.id, 'signout') }}>Sign out</Button>
+                : <Button variant="outline" size="sm" disabled={busy} onClick={() => onProviderAction?.(route.id, 'signin')}>Sign in</Button>}
+            {action.url ? <a href={action.url} target="_blank" rel="noreferrer">Open sign-in page</a> : null}
+            {action.code ? <small>Code: <b>{action.code}</b></small> : null}
+            {action.pending ? <small>Waiting for browser approval.</small> : null}
+            {action.output ? <small>{action.output}</small> : null}
+            {action.error ? <small role="alert">{action.error}</small> : null}
+          </span> : null}
+          {!canManage && installed !== false ? <small>Sign-in controls are available to the Harness owner.</small> : null}
+          {showAccountRows && accountInventory && accountProvider ? <div className="du-readiness-accounts" data-slot="readiness-accounts" data-provider={accountProvider.id}>
+            <AccountList inventory={accountInventory} providers={[accountProvider.id]} showProviderHeader={false} actionSlot={accountActions ?? undefined}/>
+          </div> : null}
+        </div>
+      })}{linksManagedOnHost && (data.routes ?? []).some(route => (route.links ?? []).length > 0) ? <p className="du-help du-link-scope">Provider links are managed in Host management on the CLI host; this standalone view shows usage and route status only.</p> : null}</section>
     {freeLimitFailures.map(entry => <p className="du-scope-warning" key={entry.model}>{entry.model} hit its free usage limit on its last recorded request ({stamp(entry.at)}). Choose another model if it still fails.{entry.retryAt > Date.now() ? ` Provider retry time: ${stamp(entry.retryAt)}.` : ''}</p>)}
     <div className="du-filterbar"><div className="du-scope-tabs" role="group" aria-label="CLI filter">{['all', ...Object.keys(CLI_NAMES)].map(id => <Button key={id} variant="ghost" size="sm" aria-pressed={provider === id} onClick={() => setScope(id)}>{id === 'all' ? 'All CLIs' : CLI_NAMES[id]}</Button>)}</div><div className="du-periods" role="group" aria-label="Time range">{WINDOWS.map(window => <Button key={window.label} variant="ghost" size="sm" aria-pressed={days === window.value} onClick={() => onDaysChange?.(window.value)}>{window.label}</Button>)}</div></div>
     <div className="du-context"><label className="du-select"><span>Model</span><select aria-label="Model filter" value={model === 'all' ? 'all' : `${provider}:${model}`} onChange={event => { const selected = options.find(row => `${row.provider}:${row.id}` === event.target.value); if (selected) { setProvider(selected.provider); setModel(selected.id) } else setModel('all') }}><option value="all">All models</option>{options.map(row => <option key={`${row.provider}:${row.id}`} value={`${row.provider}:${row.id}`}>{row.id}{provider === 'all' ? ` · ${CLI_NAMES[row.provider]}` : ''}</option>)}</select><ChevronDown size={13}/></label>{model !== 'all' && <Button variant="ghost" size="sm" onClick={() => setModel('all')}><X size={13}/>Clear model</Button>}<span className="du-freshness">Updated {new Date(data.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}<label><input type="checkbox" checked={auto} onChange={event => onAutoChange?.(event.target.checked)}/>Live · {DASHBOARD_REFRESH_SECONDS}s</label></span></div>
