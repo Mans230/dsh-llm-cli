@@ -1000,8 +1000,10 @@ owner peer while pending, never after terminal state.
 `test/run.mjs` now runs suites sequentially with a per-suite wall-clock
 watchdog.
 
-- Default budget: **120000 ms** per suite. Override with
-  `DSH_TEST_SUITE_TIMEOUT_MS`; `0` disables the watchdog for debugging.
+- Default budget: **300000 ms** per suite. Override with
+  `DSH_TEST_SUITE_TIMEOUT_MS`; `0` disables the watchdog for debugging. The
+  larger default accommodates installed-CLI smoke/signin suites under heavy
+  parallel CI load; the self-test pins a short override.
 - `node test/run.mjs --dir <dir>` (or `DSH_TEST_SUITE_DIR`) runs suites from
   another directory. A relative path resolves against the caller's cwd. The
   default remains `test/`.
