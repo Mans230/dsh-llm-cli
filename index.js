@@ -76,6 +76,10 @@ import {
   QUOTA_TTL_MS as LINK_QUOTA_TTL_MS,
 } from './src/provider-quota.js'
 import { wireAccounts } from './src/accounts/wiring.js'
+import { createAccountsApi } from './src/accounts/api.js'
+import { createAccountsRead } from './src/accounts/api-read.js'
+import { createAccountsManager } from './src/accounts/manager.js'
+import { createPendingManager } from './src/accounts/pending.js'
 
 export const name = 'llm-cli'
 export const inject = ['llm']
@@ -9130,6 +9134,123 @@ function sanitizeServerReason(error) {
   return text.length > 0 ? text.slice(0, 300) : 'unknown error'
 }
 
+/** Frame protection is applied at the accounts host mount, not in the frozen read module. */
+const ACCOUNTS_FRAME_HEADERS = Object.freeze({
+  'content-security-policy': "frame-ancestors 'none'",
+  'x-frame-options': 'DENY',
+})
+
+const ACCOUNTS_UNAVAILABLE_HEADERS = Object.freeze({
+  'cache-control': 'no-store, private',
+  'content-type': 'application/json; charset=utf-8',
+  'x-content-type-options': 'nosniff',
+  vary: 'Cookie, Origin',
+})
+
+/**
+ * Force the frame-ancestors headers onto every response a delegated handler
+ * emits. The WP21/WP23 header sets are frozen, so the host mount is the right
+ * layer for this defense-in-depth. A delegate cannot override the values.
+ */
+function withAccountsFrameHeaders(response) {
+  if (!response || typeof response.writeHead !== 'function') return response
+  return new Proxy(response, {
+    get(target, property) {
+      if (property === 'writeHead') {
+        return (status, headers) =>
+          target.writeHead(status, { ...(headers ?? {}), ...ACCOUNTS_FRAME_HEADERS })
+      }
+      const value = target[property]
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
+/** A sanitized 503 when the lazy API cannot serve the request at all. */
+function sendAccountsUnavailable(response) {
+  try {
+    if (response?.headersSent || response?.writableEnded) {
+      response.end?.()
+      return
+    }
+    const framed = withAccountsFrameHeaders(response)
+    framed.writeHead(503, ACCOUNTS_UNAVAILABLE_HEADERS)
+    framed.end(JSON.stringify({
+      ok: false,
+      status: 'error',
+      code: 'UNAVAILABLE',
+      error: { code: 'UNAVAILABLE', message: 'accounts read endpoint is unavailable' },
+    }))
+  } catch {
+    // The socket is already gone; nothing else can be reported.
+  }
+}
+
+/**
+ * Mount the read-only accounts endpoint on the existing webServer seam.
+ *
+ * `resolveApi` is the WP05 lazy accessor (`() => wiring.getApi()`). It is not
+ * called until the first request, so applying the plugin still constructs no
+ * registry, manager, adapter, pending operation or API. The WP21 gate inside
+ * the resolved API owns local/owner authentication, Origin/CSRF, the action
+ * token and `no-store`; this mount only adds frame protection.
+ *
+ * @param {{register?: Function}} webServer
+ * @param {() => object|Promise<object>} resolveApi
+ * @returns {{dispose: () => void}}
+ */
+export function mountAccountsRead(webServer, resolveApi) {
+  if (!webServer || typeof webServer.register !== 'function') {
+    throw new TypeError('accounts read mount needs a webServer with register()')
+  }
+  let disposed = false
+  let apiPromise
+  const loadApi = () => {
+    if (disposed) return Promise.resolve(undefined)
+    if (apiPromise === undefined) {
+      apiPromise = Promise.resolve()
+        .then(() => (typeof resolveApi === 'function' ? resolveApi() : undefined))
+        .then((value) => {
+          const candidate =
+            value && typeof value === 'object' && value.api && typeof value.api.handle === 'function'
+              ? value.api
+              : value
+          return candidate && typeof candidate.handle === 'function' ? candidate : undefined
+        })
+        .catch(() => undefined)
+    }
+    return apiPromise
+  }
+  const disposeRoute = webServer.register({
+    kind: 'exact',
+    path: '/llm-cli/accounts.json',
+    auth: 'required',
+    handler: async (request, response, peer) => {
+      const api = await loadApi()
+      if (disposed || !api) {
+        sendAccountsUnavailable(response)
+        return
+      }
+      try {
+        return await api.handle(request, withAccountsFrameHeaders(response), peer, 'json')
+      } catch {
+        sendAccountsUnavailable(response)
+      }
+    },
+  })
+  return {
+    dispose() {
+      if (disposed) return
+      disposed = true
+      try {
+        if (typeof disposeRoute === 'function') disposeRoute()
+      } catch {
+        // A host route disposer that is already gone is already released.
+      }
+    },
+  }
+}
+
 /** Register one adapter for every enabled route, the sign-in tools and the dashboard. */
 export function apply(ctx, config) {
   const normalized = normalizeConfig(config)
@@ -9180,13 +9301,31 @@ export function apply(ctx, config) {
   const adapter = new CliAdapter(ctx, normalized, manager, ledger)
   // The accounts slice is composed here but stays inert: no registry read,
   // adapter, probe or transport work happens until an owner request or a turn
-  // actually asks the seam for a component. WP31/WP31a consume this object.
+  // actually asks the seam for a component. WP31a mounts the read route; the
+  // one pending manager is created lazily and shared by the manager snapshot
+  // and the read delegate.
+  let accountsPending
+  const pendingForAccounts = () => {
+    accountsPending ??= createPendingManager({ logger: ctx.logger })
+    return accountsPending
+  }
+  ctx.effect?.(() => () => accountsPending?.dispose())
   const accountsWiring = wireAccounts({
     normalized,
     setup,
     signIn: manager,
     adapter,
     logger: ctx.logger,
+    factories: {
+      manager: (input) => createAccountsManager({ ...input, pending: pendingForAccounts() }),
+      api: (input) => createAccountsApi({
+        manager: input.manager,
+        read: createAccountsRead({
+          manager: input.manager,
+          pending: pendingForAccounts(),
+        }),
+      }),
+    },
   })
   ctx.effect?.(() => () => accountsWiring.dispose())
   // A tool-driven sign-out or settled sign-in changes the credential store
@@ -9296,7 +9435,11 @@ export function apply(ctx, config) {
       return handler(request, response)
     }
     const dashboardAssetsForRoutes = readDashboardAssets()
+    // The read-only accounts endpoint is mounted here, but its API, manager,
+    // registry and pending manager stay lazy until the first authorized read.
+    const accountsMount = mountAccountsRead(child.webServer, () => accountsWiring.getApi())
     const disposers = [
+      accountsMount.dispose,
       ...[dashboardAssetsForRoutes.css, dashboardAssetsForRoutes.script].map((asset) =>
         child.webServer.register({
           kind: 'exact',
