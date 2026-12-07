@@ -26,6 +26,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { assertCodexBinding, normalizeCodexBinding } from './codex-session.js'
 
 export const CODEX_PROVIDER = 'codex'
 export const catalogScope = 'session'
@@ -1415,6 +1416,10 @@ function createCodexProtocolClient({
  * @param {object} [options.catalogState] Alias for `catalog`.
  * @param {Function} [options.ensureThread] X3b seam: create/resume the durable
  *   Codex thread for one DSH session.
+ * @param {Function} [options.resolveLaunch] Per-command account resolver
+ *   `({provider,agent,dshSessionId,signal,cwd}) => ({binding?,env?,context?})`.
+ *   When present, every command path (thread creation, protocol and `/usage`)
+ *   uses that binding and environment; a managed result must include `env`.
  * @param {object} [options.pty] TUI-aware PTY runner (`run(agent, spec)`, `tui: true`).
  * @param {object} [options.ptyRunner] Alias for `pty`.
  * @param {Function|object} [options.protocol] Protocol client/function.
@@ -1464,19 +1469,41 @@ export function createCodexBridge(options = {}) {
   const pty = injectedPty
 
   const injectedProtocol = options.protocol ?? options.protocolClient
+  const hasInjectedProtocol = injectedProtocol !== undefined
+  const protocolOptions = {
+    bin,
+    timeoutMs: protocolTimeoutMs,
+    spawn: options.spawn ?? spawn,
+    killTree: options.killTree ?? defaultKillTree,
+  }
   let protocol
-  if (injectedProtocol !== undefined) {
+  if (hasInjectedProtocol) {
     protocol = normalizeProtocol(injectedProtocol)
     if (protocol === undefined) {
       throw new TypeError('Codex command bridge: options.protocol must be a function or { request() }')
     }
   } else {
-    protocol = normalizeProtocol(createCodexProtocolClient({
-      bin,
-      env,
-      timeoutMs: protocolTimeoutMs,
-      spawn: options.spawn ?? spawn,
-      killTree: options.killTree ?? defaultKillTree,
+    protocol = normalizeProtocol(createCodexProtocolClient({ ...protocolOptions, env }))
+  }
+
+  /**
+   * The account binding resolver is optional; without it the bridge keeps its
+   * byte-identical legacy behavior. With it, every command path resolves the
+   * same durable binding a turn would use and applies its environment to the
+   * protocol process.
+   */
+  const resolveLaunchFn = options.resolveLaunch
+    ?? options.launchResolver
+    ?? (typeof options.launch === 'function' ? options.launch : undefined)
+  if (resolveLaunchFn !== undefined && typeof resolveLaunchFn !== 'function') {
+    throw new TypeError('Codex command bridge: options.resolveLaunch must be a function')
+  }
+
+  function protocolClientFor(environment) {
+    if (hasInjectedProtocol) return protocol
+    return normalizeProtocol(createCodexProtocolClient({
+      ...protocolOptions,
+      env: environment ?? env,
     }))
   }
 
@@ -1548,6 +1575,64 @@ export function createCodexBridge(options = {}) {
     return baseState
   }
 
+  /**
+   * Resolve the account launch for one command. The host supplies this
+   * per-command resolver (never a mount-time env snapshot), so a session that
+   * is bound to a home keeps using that home after a registry selection change.
+   *
+   * Accepted result: `{ binding?, env?, context? }`. A managed context must
+   * carry an environment; falling back to ambient env would run Codex under
+   * the wrong credential store.
+   */
+  async function commandLaunch({ agent, dshSessionId, signal, cwd }) {
+    if (resolveLaunchFn === undefined) return undefined
+    const resolved = await resolveLaunchFn({
+      provider,
+      agent,
+      dshSessionId,
+      signal,
+      cwd,
+    })
+    if (resolved === undefined || resolved === null) return undefined
+    if (!isObject(resolved)) {
+      throw new TypeError('Codex command bridge: resolveLaunch must return an object')
+    }
+    const binding = normalizeCodexBinding(
+      resolved.binding ?? resolved.accountBinding ?? resolved.resolved,
+    )
+    const managed = resolved.managed === true || resolved.context?.mode === 'managed'
+    if (managed && !isObject(resolved.env)) {
+      throw new Error(
+        'Codex command bridge: a managed account launch must supply its environment',
+      )
+    }
+    return {
+      binding,
+      env: isObject(resolved.env) ? resolved.env : undefined,
+      managed,
+    }
+  }
+
+  function assertSessionBinding(dshSessionId, selectedProvider, binding) {
+    if (!binding) return
+    assertCodexBinding(sessions.get(dshSessionId, selectedProvider), binding)
+  }
+
+  async function persistSessionRef(ref, binding, stored) {
+    const { accountBinding: _persisted, ...plain } = ref
+    if (binding && binding.accountId !== null && !stored?.accountBinding) {
+      if (typeof sessions.commit === 'function') {
+        await sessions.commit(ref, { accountBinding: binding })
+        return
+      }
+      // A reduced fake/legacy map without the leased surface gets the binding
+      // inline; the real C3 map always exposes `commit`.
+      sessions.set({ ...plain, accountBinding: binding })
+      return
+    }
+    sessions.set(plain)
+  }
+
   async function ensureSessionInternal({
     provider: selectedProvider,
     agent,
@@ -1557,10 +1642,15 @@ export function createCodexBridge(options = {}) {
     model: modelOverride,
     create = true,
     ensureThread: ensureThreadOverride,
+    binding,
+    env: accountEnv,
   }) {
     throwIfAborted(signal)
     const existing = sessions.get(dshSessionId, selectedProvider)
     if (existing && typeof existing.cliSessionId === 'string' && existing.cliSessionId !== '') {
+      // A mapped thread belongs to the home that created it. Even an injected
+      // caller or a changed selection must not silently resume it.
+      assertCodexBinding(existing, binding)
       const refreshed = {
         ...existing,
         provider: selectedProvider,
@@ -1569,12 +1659,16 @@ export function createCodexBridge(options = {}) {
         updatedAt: now(),
       }
       try {
-        sessions.set(refreshed)
+        await persistSessionRef(refreshed, binding, existing)
       } catch {
         // A mapped id is still usable; a failed refresh must not block a command.
       }
       return { ...refreshed }
     }
+
+    // A binding-only ref is a managed session whose thread has not been created
+    // yet. It is not a resumable thread, but it must keep its identity.
+    if (existing) assertCodexBinding(existing, binding)
 
     const resolvedCwd = firstString(cwd, resolveCwd({ agent }, existing)) || process.cwd()
     if (create === false) {
@@ -1585,6 +1679,7 @@ export function createCodexBridge(options = {}) {
         cwd: resolvedCwd,
         replayThroughSeq: -1,
         updatedAt: 0,
+        ...(existing?.accountBinding ? { accountBinding: existing.accountBinding } : {}),
       }
     }
 
@@ -1604,6 +1699,8 @@ export function createCodexBridge(options = {}) {
       cwd: resolvedCwd,
       model: requestedModel,
       signal,
+      ...(binding ? { binding } : {}),
+      ...(accountEnv ? { env: accountEnv } : {}),
     })
     throwIfAborted(signal)
 
@@ -1622,6 +1719,7 @@ export function createCodexBridge(options = {}) {
     // C3 map. Merge that write instead of replacing it, or the next turn sees a
     // legacy ref with no model and opens a new thread.
     const stored = sessions.get(dshSessionId, selectedProvider)
+    if (stored) assertCodexBinding(stored, binding)
     const pinnedModel = firstString(
       isObject(created) ? created.model : undefined,
       stored?.model,
@@ -1643,19 +1741,25 @@ export function createCodexBridge(options = {}) {
       replayThroughSeq: storedWatermark >= 0 ? storedWatermark : 0,
       updatedAt: now(),
     }
-    sessions.set(ref)
+    await persistSessionRef(ref, binding, stored)
     return { ...ref }
   }
 
-  async function callProtocol({ method, params, signal, protocol: protocolOverride }) {
-    const caller = normalizeProtocol(protocolOverride) ?? protocol
+  async function callProtocol({ method, params, signal, protocol: protocolOverride, env: accountEnv }) {
+    const caller = normalizeProtocol(protocolOverride)
+      ?? (accountEnv !== undefined ? protocolClientFor(accountEnv) : protocol)
     if (typeof caller !== 'function') {
       throw new Error('Codex command bridge: a protocol client is required for this command')
     }
-    return caller({ method, params, signal })
+    return caller({
+      method,
+      params,
+      signal,
+      ...(accountEnv !== undefined ? { env: accountEnv } : {}),
+    })
   }
 
-  async function runRenameCommand({ rawInput, signal, ref, protocol: protocolOverride }) {
+  async function runRenameCommand({ rawInput, signal, ref, protocol: protocolOverride, env: accountEnv }) {
     const threadId = ref.cliSessionId
     if (typeof threadId !== 'string' || threadId === '') {
       throw new Error('Codex command bridge: the rename path needs a durable thread id')
@@ -1670,12 +1774,14 @@ export function createCodexBridge(options = {}) {
       params: { threadId, name },
       signal,
       protocol: protocolOverride,
+      env: accountEnv,
     })
     const read = await callProtocol({
       method: 'thread/read',
       params: { threadId },
       signal,
       protocol: protocolOverride,
+      env: accountEnv,
     })
     const confirmed = firstString(read?.thread?.name, read?.name)
     if (confirmed !== name) {
@@ -1697,12 +1803,13 @@ export function createCodexBridge(options = {}) {
    * `/usage` is account-scoped and read-only. It deliberately does not take a
    * thread id, create a thread, or call the reset/consume method.
    */
-  async function runUsageCommand({ signal, protocol: protocolOverride }) {
+  async function runUsageCommand({ signal, protocol: protocolOverride, env: accountEnv }) {
     const usage = await callProtocol({
       method: 'account/usage/read',
       params: {},
       signal,
       protocol: protocolOverride,
+      env: accountEnv,
     })
     return {
       text: renderUsage(usage, maxOutput),
@@ -1741,6 +1848,7 @@ export function createCodexBridge(options = {}) {
     signal,
     ref,
     terminalType: activeTerminalType,
+    env: accountEnv,
   }) {
     assertPtyRunner(entry, runner, activeTerminalType)
 
@@ -1755,6 +1863,7 @@ export function createCodexBridge(options = {}) {
       submit: true,
       signal,
       timeoutMs: ptyTimeoutMs,
+      ...(accountEnv ? { env: accountEnv } : {}),
     })
 
     const screen = cleanTerminalText(outcome?.text)
@@ -1787,6 +1896,12 @@ export function createCodexBridge(options = {}) {
   async function ensureSession(input = {}) {
     const selectedProvider = normalizeProvider(input.provider)
     const dshSessionId = resolveDshSessionId(input)
+    const launch = await commandLaunch({
+      agent: input.agent,
+      dshSessionId,
+      signal: input.signal,
+      cwd: input.cwd,
+    })
     // Lazy by default: C7 calls ensureSession before runCommand, so creating a
     // thread here would spend one before the command's fail-closed checks. A
     // caller that needs a real id before dispatch (the PTY path) passes
@@ -1800,6 +1915,8 @@ export function createCodexBridge(options = {}) {
       model: input.model,
       create: input.create === true,
       ensureThread: input.ensureThread,
+      binding: launch?.binding,
+      env: launch?.env,
     }))
   }
 
@@ -1867,10 +1984,27 @@ export function createCodexBridge(options = {}) {
 
     const dshSessionId = resolveDshSessionId(input)
     return serialize(dshSessionId, async () => {
+      // Resolve the account launch inside the per-session serialization so a
+      // turn and a command cannot observe different selections, and so a
+      // registry change between commands is picked up on the next command.
+      const launch = await commandLaunch({
+        agent: input.agent,
+        dshSessionId,
+        signal: input.signal,
+        cwd: input.cwd,
+      })
+      const accountBinding = launch?.binding
+      const accountEnv = launch?.env
+
       // `/usage` is account-scoped and read-only; it must not require, create,
-      // or persist a durable thread.
+      // or persist a durable thread. It still uses the session's bound home.
       if (entry.execution === 'protocol' && entry.name === 'usage') {
-        return runUsageCommand({ signal: input.signal, protocol: input.protocol })
+        assertSessionBinding(dshSessionId, selectedProvider, accountBinding)
+        return runUsageCommand({
+          signal: input.signal,
+          protocol: input.protocol,
+          env: accountEnv,
+        })
       }
 
       const ref = await ensureSessionInternal({
@@ -1882,6 +2016,8 @@ export function createCodexBridge(options = {}) {
         model: input.model,
         create: true,
         ensureThread: input.ensureThread,
+        binding: accountBinding,
+        env: accountEnv,
       })
 
       if (entry.execution === 'protocol') {
@@ -1890,6 +2026,7 @@ export function createCodexBridge(options = {}) {
           signal: input.signal,
           ref,
           protocol: input.protocol,
+          env: accountEnv,
         })
       }
       if (entry.execution === 'pty') {
@@ -1901,6 +2038,7 @@ export function createCodexBridge(options = {}) {
           signal: input.signal,
           ref,
           terminalType: activeTerminalType,
+          env: accountEnv,
         })
       }
 
