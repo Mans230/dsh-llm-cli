@@ -1,0 +1,202 @@
+{
+  "usage": {
+    "generatedAt": 1765017600000,
+    "windowDays": 7,
+    "routes": [
+      {
+        "id": "codex",
+        "displayName": "Codex",
+        "models": [
+          {
+            "id": "gpt-5-codex",
+            "contextWindow": 272000,
+            "maxOutputTokens": 128000,
+            "source": "reported"
+          }
+        ],
+        "signedIn": true
+      },
+      { "id": "grok", "displayName": "Grok", "models": [], "signedIn": true },
+      { "id": "opencode", "displayName": "OpenCode", "models": [], "signedIn": true },
+      { "id": "omp", "displayName": "OMP", "models": [], "signedIn": true },
+      { "id": "hermes", "displayName": "Hermes", "models": [], "signedIn": true }
+    ],
+    "cliUsage": {
+      "codex": {
+        "available": true,
+        "totalTokens": 180,
+        "inputTokens": 120,
+        "outputTokens": 60,
+        "cacheReadTokens": 0,
+        "capabilities": { "cost": false, "cache": true },
+        "models": [],
+        "timeline": []
+      },
+      "grok": { "available": false },
+      "opencode": { "available": false },
+      "omp": { "available": false },
+      "hermes": { "available": false }
+    },
+    "recent": [],
+    "plans": {}
+  },
+  "accounts": {
+    "version": 1,
+    "revision": "rev-dashboard-fixture-1",
+    "generatedAt": 1765017600000,
+    "remote": false,
+    "canManage": true,
+    "canEnterSecrets": true,
+    "actionToken": "tok_dashboard_fixture_secret",
+    "registry": { "degraded": false },
+    "providers": [
+      {
+        "id": "codex",
+        "installed": true,
+        "status": "ok",
+        "checkedAt": 1765017595000,
+        "stale": false,
+        "capabilities": {
+          "list": true,
+          "add": ["device"],
+          "use": "home",
+          "remove": false,
+          "reAuth": false,
+          "deleteData": false
+        },
+        "accounts": [
+          {
+            "id": "codex:dashboard-work",
+            "provider": "codex",
+            "label": "Dashboard Work",
+            "linkIds": [],
+            "authType": "oauth",
+            "status": "signed-in",
+            "bindingKind": "codexHome",
+            "activeScope": "spawn",
+            "selected": true,
+            "activeKnown": true,
+            "nextUp": false,
+            "inUseBySessions": 0,
+            "checkedAt": 1765017595000,
+            "stale": false,
+            "readOnlyReason": "Managed by the host CLI.",
+            "actions": {
+              "add": false,
+              "use": false,
+              "remove": false,
+              "reAuth": false,
+              "deleteData": false,
+              "rename": false
+            }
+          }
+        ],
+        "notes": [],
+        "errors": [],
+        "pending": []
+      },
+      {
+        "id": "grok",
+        "installed": false,
+        "status": "empty",
+        "checkedAt": null,
+        "stale": false,
+        "capabilities": {
+          "list": true,
+          "add": false,
+          "use": false,
+          "remove": false,
+          "reAuth": false,
+          "deleteData": false
+        },
+        "accounts": [],
+        "notes": [],
+        "errors": [],
+        "pending": []
+      },
+      {
+        "id": "opencode",
+        "installed": true,
+        "status": "ok",
+        "checkedAt": 1765017595000,
+        "stale": false,
+        "capabilities": {
+          "list": true,
+          "add": false,
+          "use": "activate",
+          "remove": false,
+          "reAuth": false,
+          "deleteData": false
+        },
+        "accounts": [
+          {
+            "id": "opencode:dashboard-review",
+            "provider": "opencode",
+            "label": "Dashboard Review",
+            "linkIds": [],
+            "authType": "oauth",
+            "status": "signed-in",
+            "bindingKind": "opencodeCredential",
+            "activeScope": "profile-global",
+            "selected": true,
+            "activeKnown": true,
+            "active": true,
+            "nextUp": false,
+            "inUseBySessions": 0,
+            "checkedAt": 1765017595000,
+            "stale": false,
+            "actions": {
+              "add": false,
+              "use": false,
+              "remove": false,
+              "reAuth": false,
+              "deleteData": false,
+              "rename": false
+            }
+          }
+        ],
+        "notes": [],
+        "errors": [],
+        "pending": []
+      },
+      {
+        "id": "omp",
+        "installed": true,
+        "status": "empty",
+        "checkedAt": 1765017595000,
+        "stale": false,
+        "capabilities": {
+          "list": true,
+          "add": false,
+          "use": false,
+          "remove": false,
+          "reAuth": false,
+          "deleteData": false
+        },
+        "accounts": [],
+        "notes": [],
+        "errors": [],
+        "pending": []
+      },
+      {
+        "id": "hermes",
+        "installed": true,
+        "status": "empty",
+        "checkedAt": 1765017595000,
+        "stale": false,
+        "capabilities": {
+          "list": true,
+          "add": false,
+          "use": false,
+          "remove": false,
+          "reAuth": false,
+          "deleteData": false
+        },
+        "accounts": [],
+        "notes": [],
+        "errors": [],
+        "pending": []
+      }
+    ]
+  }
+}
