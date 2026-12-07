@@ -208,8 +208,14 @@ Each CLI gets a Host-management card:
   reset times, and a note when quota is unavailable.
 - Clicking the card expands or collapses the link list. Only explicit buttons
   run a command, so a card click never starts a sign-in.
+- A `readOnly` link (for example OpenCode Go) shows its `manageNote` instead of
+  Link/Unlink, and a `null` status probe reads "Status unknown", not "Not
+  linked".
 - A remote Harness owner sees the same safe actions. Installing a binary stays
   host-only.
+- Link management and live quota stay in this Host-management card. The
+  standalone usage page shows route-level status and sign-in and points at Host
+  management rather than rendering a second, inert copy of the link controls.
 
 ## Rollout
 

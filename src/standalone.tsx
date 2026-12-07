@@ -67,7 +67,7 @@ function Standalone() {
     setDays(value)
     const url = new URL(location.href); url.searchParams.delete('hours'); url.searchParams.set('days', String(value || 'all')); history.replaceState(null, '', url)
   }
-  return <>{error && <p role="alert">{error}</p>}<UsageExplorer data={data} days={days} onDaysChange={changeDays} auto={auto} onAutoChange={setAuto} refreshing={refreshing} onRefresh={() => { force.current = true; setTick(value => value + 1) }} providerActions={auth} onProviderAction={providerAction} canManage={!!setup?.actionToken}/></>
+  return <>{error && <p role="alert">{error}</p>}<UsageExplorer data={data} days={days} onDaysChange={changeDays} auto={auto} onAutoChange={setAuto} refreshing={refreshing} onRefresh={() => { force.current = true; setTick(value => value + 1) }} providerActions={auth} onProviderAction={providerAction} canManage={!!setup?.actionToken} linksManagedOnHost/></>
 }
 const mount = document.getElementById('du-root')
 if (mount) {

@@ -79,6 +79,77 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function kindLabel(kind) {
+      if (kind === 'oauth') return 'OAuth'
+      if (kind === 'api-key') return 'API key'
+      return kind ? String(kind) : ''
+    }
+
+    function windowLabel(minutes) {
+      const n = Number(minutes)
+      if (!Number.isFinite(n) || n <= 0) return ''
+      const size = n >= 1440 ? `${Math.round(n / 1440)}d` : n >= 60 ? `${Math.round(n / 60)}h` : `${Math.round(n)}m`
+      return `${size} (${Math.round(n)} min)`
+    }
+
+    /** Per-link quota bars, shown only when a probe reported limits. */
+    function LinkQuota({ quota }) {
+      // setup.json's fallback list stores a quota *source* string ('codex'), not
+      // a probe result. Only a real quota object can be rendered.
+      if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return null
+      const limits = Array.isArray(quota.limits) ? quota.limits : []
+      const note = typeof quota.note === 'string' ? quota.note : typeof quota.unavailableReason === 'string' ? quota.unavailableReason : ''
+      const error = typeof quota.error === 'string' ? quota.error : ''
+      const checked = Number.isFinite(Number(quota.checkedAt)) ? when(quota.checkedAt) : ''
+      if (limits.length === 0) {
+        // With no bars there is no last-good value to timestamp. Show the
+        // reason once; a first-probe failure must not claim "Last checked"
+        // beside "Refresh failed" (the probe just failed).
+        const reason = note || quota.unavailableReason || error || 'Quota unavailable'
+        return h('div', { className: 'du-link-quota' },
+          h('p', { className: 'du-link-note' }, reason),
+        )
+      }
+      return h('div', { className: 'du-link-quota' }, limits.map((limit, index) => {
+        const known = limit?.usedPercent !== undefined && limit?.usedPercent !== null && Number.isFinite(Number(limit.usedPercent))
+        const percentage = known ? Math.max(0, Math.min(100, Number(limit.usedPercent))) : 0
+        const windowText = windowLabel(limit?.windowMinutes)
+        const title = limit?.label ?? quota.source ?? 'Provider quota'
+        return h('div', { className: 'du-limit du-link-limit', key: limit?.id ?? `${title}:${index}` },
+          h('div', { className: 'du-row' },
+            h('strong', null, title),
+            h('span', null, known ? `${Math.round(percentage)}% used` : 'Usage not reported'),
+          ),
+          known
+            ? h('div', {
+                className: 'du-limit-track',
+                role: 'meter',
+                'aria-label': `${title} quota`,
+                'aria-valuenow': percentage,
+                'aria-valuemin': 0,
+                'aria-valuemax': 100,
+                'aria-valuetext': `${Math.round(percentage)}% used`,
+              }, h('span', {
+                style: {
+                  width: `${percentage}%`,
+                  background: percentage >= 90 ? 'var(--du-danger)' : percentage >= 70 ? 'var(--du-warning)' : 'var(--du-blue)',
+                },
+              }))
+            : null,
+          h('p', null,
+            limit?.resetsAt ? `Resets ${when(limit.resetsAt)}` : 'Reset time unknown',
+            windowText ? ` \u00b7 ${windowText} window` : '',
+            limit?.status ? ` \u00b7 ${limit.status}` : '',
+          ),
+        )
+      }),
+      // A failed refresh keeps the last good bars and their timestamp; say so
+      // instead of letting the stale gauge look freshly checked.
+      error ? h('p', { className: 'du-link-error', role: 'alert' },
+        `Refresh failed: ${error}${checked ? ` \u00b7 showing the value checked ${checked}` : ' \u00b7 no last good value'}`) : null,
+      )
+    }
+
     /** The plugin's page in the Plugins panel and in Settings. */
     function LlmCliPage(props) {
       const [state, setState] = React.useState({ status: 'loading' })
@@ -91,6 +162,8 @@ window.__ModuleLoader__.load({
       const forceNext = React.useRef(false)
       const [setup, setSetup] = React.useState(null)
       const [auth, setAuth] = React.useState({})
+      // Cards start expanded; the header toggles this list and never runs a command.
+      const [expanded, setExpanded] = React.useState({})
       const dashboardToken = React.useRef('')
       React.useEffect(() => {
         if (props?.view === 'summary') return
@@ -101,28 +174,34 @@ window.__ModuleLoader__.load({
           .catch(() => { if (live) setSetup(null) })
         return () => { live = false }
       }, [props?.view])
-      const providerAction = (provider, action) => {
+      // Native CLI actions are keyed by the route; link actions get their own
+      // key so two links on one CLI can wait or fail independently.
+      const providerAction = (provider, action, link) => {
         if (!setup?.actionToken) return
-        setAuth(current => ({ ...current, [provider]: { ...current[provider], busy: true, error: '' } }))
+        const key = link ? `${provider}:${link}` : provider
+        setAuth(current => ({ ...current, [key]: { ...current[key], provider, link, busy: true, error: '' } }))
         fetch('/llm-cli/setup', {
           method: 'POST',
           headers: { accept: 'application/json', 'content-type': 'application/json', 'x-llm-cli-setup': setup.actionToken },
-          body: JSON.stringify({ provider, action }),
+          body: JSON.stringify({ provider, action, ...(link ? { link } : {}) }),
         }).then(async response => {
           const value = await response.json()
           if (!response.ok) throw new Error(value.error ?? `HTTP ${response.status}`)
           return value
         }).then(value => {
-          setAuth(current => ({ ...current, [provider]: { ...value, busy: false } }))
+          setAuth(current => ({ ...current, [key]: { ...value, provider, link, busy: false } }))
           setSetup(current => current ? { ...current, providers: current.providers?.map(row => row.id === provider ? { ...row, ...value } : row) } : current)
           forceNext.current = true
           setTick(value => value + 1)
-        }).catch(error => setAuth(current => ({ ...current, [provider]: { ...current[provider], busy: false, error: error.message } })))
+        }).catch(error => setAuth(current => ({ ...current, [key]: { ...current[key], provider, link, busy: false, error: error.message } })))
       }
       React.useEffect(() => {
         if (!setup?.actionToken || !Object.values(auth).some(value => value.pending)) return
         const timer = setInterval(() => {
-          for (const [provider, value] of Object.entries(auth)) if (value.pending && !value.busy) providerAction(provider, 'status')
+          for (const [key, value] of Object.entries(auth)) {
+            if (!value.pending || value.busy) continue
+            providerAction(value.provider ?? key.split(':')[0], 'status', value.link)
+          }
         }, 5000)
         return () => clearInterval(timer)
       }, [auth, setup?.actionToken])
@@ -187,6 +266,12 @@ window.__ModuleLoader__.load({
               setAuth(current => {
                 const next = { ...current }
                 for (const route of data.routes ?? []) {
+                  for (const link of Array.isArray(route.links) ? route.links : []) {
+                    const key = `${route.id}:${link.id}`
+                    if (!next[key]) continue
+                    next[key] = { ...next[key], signedIn: link.signedIn }
+                    if (link.signedIn === true) next[key] = { ...next[key], pending: false, url: undefined, code: undefined, error: '' }
+                  }
                   if (!next[route.id]) continue
                   next[route.id] = { ...next[route.id], signedIn: route.signedIn }
                   if (route.signedIn === true) next[route.id] = { ...next[route.id], pending: false, url: undefined, code: undefined, error: '' }
@@ -307,7 +392,7 @@ window.__ModuleLoader__.load({
                   h('div', { style: S.k }, route.displayName),
                   h('div', { style: S.v }, `${route.usage.turns} turn${route.usage.turns === 1 ? '' : 's'}`),
                   h('div', { style: S.k }, `${route.usage.costTurns === 0 ? '\u2014' : `$${Number(route.usage.costUsd || 0).toFixed(4)}`} \u00b7 ${counts(route.usage.inputTokens)} in / ${counts(route.usage.outputTokens)} out`),
-                  h('div', { style: S.k }, `${route.signedIn === null ? 'sign-in unknown' : route.signedIn ? 'signed in' : route.signInOptional ? 'no sign-in needed' : 'not signed in'} \u00b7 ${route.models.length} models`),
+                  h('div', { style: S.k }, `${route.signedIn === null ? 'sign-in unknown' : route.signedIn ? 'signed in' : route.signInOptional ? 'free models need no sign-in' : 'not signed in'} \u00b7 ${route.models.length} models`),
                 ),
               ),
             )
@@ -321,20 +406,111 @@ window.__ModuleLoader__.load({
               const installed = setup.providers?.find(row => row.id === route.id)
               const current = auth[route.id] ?? {}
               const signedIn = typeof current.signedIn === 'boolean' ? current.signedIn : route.signedIn
-              return h('div', { key: route.id, style: S.card },
-                h('div', { style: S.k }, route.displayName),
+              // setup.json also advertises links, so an older usage payload with
+              // no `links` array still gets a readable list (status unknown).
+              const links = Array.isArray(route.links) && route.links.length > 0
+                ? route.links
+                : (Array.isArray(installed?.links) ? installed.links : [])
+              const optional = route.signInOptional === true || links.some(link => link.optional === true)
+              const anyLinked = links.some(link => link.signedIn === true)
+              // The free copy belongs to the native free surface. Once a CLI
+              // shows paid link rows, an unlinked route should not call itself
+              // "Free - no sign-in required".
+              const freeSurface = optional && !anyLinked && links.length === 0
+              const noAccount = optional && !anyLinked && links.length > 0
+              const open = expanded[route.id] !== false
+              // `aria-controls` must name an element that actually exists; the
+              // list is only mounted when there is at least one link and the
+              // card is expanded.
+              const controls = links.length > 0 && open ? `du-provider-links-${route.id}` : undefined
+              return h('div', { key: route.id, className: 'du-provider-card', 'data-provider': route.id, style: { ...S.card, flex: '1 1 300px', minWidth: '260px' } },
+                h('button', {
+                  type: 'button',
+                  className: 'du-provider-card-head',
+                  'aria-expanded': open,
+                  'aria-controls': controls,
+                  onClick: () => setExpanded(current => ({ ...current, [route.id]: !(current[route.id] ?? true) })),
+                },
+                  h('span', { className: 'du-provider-card-name' }, route.displayName),
+                  freeSurface
+                    ? h('span', { className: 'du-free-badge' }, 'Free \u2014 no sign-in required')
+                    : noAccount
+                      ? h('span', { className: 'du-free-badge' }, 'No account linked')
+                      : null,
+                  h('span', { className: 'du-provider-card-chevron', 'aria-hidden': 'true' }, open ? '\u25be' : '\u25b8'),
+                ),
                 !installed?.installed ? h('p', { style: S.note }, 'CLI not installed') : null,
                 !installed?.installed && !setup.remote ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'install') }, 'Install CLI') : null,
                 !installed?.installed && setup.remote ? h('p', { style: S.note }, 'Install this CLI on the host.') : null,
                 !signedIn && !current.pending && (installed?.installed || !setup.remote) ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'signin') }, installed?.installed ? (route.signInOptional ? 'Sign in for paid models' : 'Sign in') : 'Install and sign in') : null,
                 signedIn && !current.pending ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => { if (typeof window === 'undefined' || window.confirm(`Sign out of ${route.displayName} on the host? This removes the credentials the CLI stored.`)) providerAction(route.id, 'signout') } }, 'Sign out') : null,
                 current.pending ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'cancel') }, 'Cancel sign-in') : null,
+                installed?.installed && !current.pending ? h('button', { type: 'button', style: S.button, disabled: current.busy, onClick: () => providerAction(route.id, 'status') }, 'Check status') : null,
                 current.url ? h('p', null, h('a', { href: current.url, target: '_blank', rel: 'noreferrer', style: S.link }, 'Open sign-in page')) : null,
                 current.code ? h('p', null, 'Device code: ', h('strong', null, current.code)) : null,
                 current.pending ? h('p', { style: S.note }, 'Waiting for browser approval. Status checks run every 5 seconds.') : null,
                 current.output ? h('p', { style: S.note }, current.output) : null,
-                current.busy ? h('p', { style: S.note }, 'Working on the host…') : null,
+                current.busy ? h('p', { style: S.note }, 'Working on the host\u2026') : null,
                 current.error || installed?.error ? h('p', { style: S.note }, current.error || installed.error) : null,
+                links.length > 0 && open ? h('ul', { id: `du-provider-links-${route.id}`, className: 'du-provider-links' }, links.map(link => {
+                  const key = `${route.id}:${link.id}`
+                  const row = auth[key] ?? {}
+                  const linkSignedIn = typeof row.signedIn === 'boolean' ? row.signedIn : link.signedIn
+                  // A paid link is never "free"; the route-level badge already
+                  // explains the optional free surface. An unknown probe result
+                  // (`null`) is unknown, not "Not linked".
+                  const status = linkSignedIn === true
+                    ? 'Signed in'
+                    : linkSignedIn === false
+                      ? 'Not linked'
+                      : 'Status unknown'
+                  const hint = [link.provider, kindLabel(link.kind)].filter(Boolean).join(' \u00b7 ')
+                  const readOnly = link.readOnly === true
+                  return h('li', { key: link.id, className: 'du-provider-link' },
+                    h('div', { className: 'du-provider-link-head' },
+                      h('div', { className: 'du-provider-link-label-wrap' },
+                        h('div', { className: 'du-provider-link-label' }, link.label),
+                        hint ? h('div', { className: 'du-link-hint' }, hint) : null,
+                      ),
+                      h('span', { className: `du-link-status${linkSignedIn === true ? ' du-link-on' : ''}` }, status),
+                    ),
+                    h('div', { className: 'du-link-actions' },
+                      readOnly
+                        // This link shares another link's credential; mutating it
+                        // here would sign out that other link too.
+                        ? h('span', { className: 'du-link-note du-link-manage' }, link.manageNote ?? 'Manage this credential from the CLI.')
+                        : row.pending
+                          // Cancel the pending CLI login; never sign the
+                          // credential out to stop the wait.
+                          ? h('button', {
+                              type: 'button', style: S.button, disabled: row.busy,
+                              'aria-label': `Cancel ${link.label} sign-in`,
+                              onClick: () => providerAction(route.id, 'cancel', link.id),
+                            }, 'Cancel')
+                          : linkSignedIn === true
+                            ? h('button', {
+                                type: 'button', style: S.button, disabled: row.busy,
+                                'aria-label': `Unlink ${link.label} from ${route.displayName}`,
+                                onClick: () => { if (typeof window === 'undefined' || window.confirm(`Unlink ${link.label} from ${route.displayName}? This removes only that link's stored credential.`)) providerAction(route.id, 'unlink', link.id) },
+                              }, 'Unlink')
+                            : h('button', {
+                                type: 'button', style: S.button, disabled: row.busy,
+                                'aria-label': `Link ${link.label} for ${route.displayName}`,
+                                onClick: () => providerAction(route.id, 'link', link.id),
+                              }, 'Link'),
+                      row.pending ? h('span', { className: 'du-link-note' }, 'Waiting for browser approval.') : null,
+                      row.busy ? h('span', { className: 'du-link-note' }, 'Working on the host\u2026') : null,
+                      row.error || link.error ? h('span', { className: 'du-link-error', role: 'alert' }, row.error || link.error) : null,
+                    ),
+                    // Device instructions belong to this link's own pending
+                    // state, not the route card. The code stays in memory and is
+                    // never logged or persisted.
+                    row.url ? h('p', { className: 'du-link-device' },
+                      h('a', { href: row.url, target: '_blank', rel: 'noreferrer', style: S.link }, 'Open sign-in page')) : null,
+                    row.code ? h('p', { className: 'du-link-device' }, 'Device code: ', h('strong', null, row.code)) : null,
+                    h(LinkQuota, { quota: link.quota }),
+                  )
+                })) : null,
               )
             })),
 

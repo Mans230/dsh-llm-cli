@@ -30,11 +30,51 @@ full.omp = usage('omp', ['openai-codex/gpt-6.1-sol', 'nous/deepseek/deepseek-v4.
 full.omp.quotas = [{ provider: 'openai-codex', account: 4, plan: 'team', limits: [{ id: 'openai-codex:primary', label: '5 hours', usedPercent: 71, remainingPercent: 29, resetsAt: now + 3600000, windowMinutes: 300, status: 'ok' }] }]
 full.hermes = { available: true, totalTokens: 30000, inputTokens: 20000, outputTokens: 10000, cacheReadTokens: 0, turns: 4, sessionCount: 4, costUsd: 0.02, capabilities: { cost: true }, models: [], timeline: [], daily: [], sessions: [] }
 full.hermes.quotas = [{ provider: 'anthropic', account: 'anthropic', plan: 'Pro', limits: [{ id: 'anthropic:session', label: 'Session', usedPercent: 42, resetsAt: now + 3600000, status: 'reported' }] }]
+const linksFor = (id) => {
+  const base = { signedIn: false, error: '', quota: null }
+  if (id === 'codex') return [{
+    ...base, id: 'codex-plan', label: 'Codex plan', provider: 'openai', kind: 'oauth', optional: false, default: true, signedIn: true,
+    quota: { source: 'codex', checkedAt: now, limits: [{ id: 'primary', label: '5-hour limit', usedPercent: 18, resetsAt: now + 3600000, windowMinutes: 300, status: 'ok' }] },
+  }]
+  if (id === 'grok') return [{
+    ...base, id: 'grok-plan', label: 'Grok plan', provider: 'xai', kind: 'oauth', optional: false, default: true,
+    // A failed refresh keeps the last good bars and their timestamp, and adds
+    // an error. The UI must call that stale rather than showing it as fresh.
+    quota: {
+      source: 'grok', checkedAt: now - 7200000, error: 'grok usage probe timed out',
+      limits: [{ id: 'grok-weekly', label: 'Weekly premium', usedPercent: 20, resetsAt: now + 86400000, windowMinutes: 10080, status: 'ok' }],
+    },
+  }]
+  if (id === 'opencode') return [
+    { ...base, id: 'opencode-console', label: 'OpenCode account', provider: 'opencode', kind: 'oauth', optional: true, default: true, signedIn: true },
+    {
+      ...base, id: 'opencode-go', label: 'OpenCode Go / Go Plus', provider: 'opencode', kind: 'oauth', optional: true, readOnly: true, signedIn: true,
+      manageNote: 'Uses the OpenCode Console credential; manage it from OpenCode.',
+      quota: { source: 'opencode-go', checkedAt: now, limits: [], note: 'Quota needs an OpenCode API key' },
+    },
+    // A null probe is "Status unknown", not "Not linked".
+    { ...base, id: 'codex-plan', label: 'Codex plan', provider: 'openai', kind: 'oauth', optional: true, signedIn: null },
+    {
+      ...base, id: 'claude-api', label: 'Claude (Anthropic API key)', provider: 'anthropic', kind: 'api-key', optional: true,
+      // First-probe failure: no last-good value and the probe just failed.
+      quota: { source: 'anthropic', checkedAt: now, error: 'quota probe timed out', unavailableReason: 'quota probe timed out', limits: [] },
+    },
+  ]
+  if (id === 'omp') return [{
+    ...base, id: 'omp-default', label: 'OMP account', provider: 'openai-codex', kind: 'oauth', optional: true, default: true, signedIn: true,
+    quota: { source: 'omp', checkedAt: now, limits: [{ id: 'omp-primary', label: '5 hours', usedPercent: 71, resetsAt: now + 3600000, windowMinutes: 300, status: 'ok' }] },
+  }]
+  if (id === 'hermes') return [{
+    ...base, id: 'hermes-default', label: 'Hermes account', provider: 'openai-codex', kind: 'oauth', optional: true, default: true,
+    quota: { source: 'hermes', checkedAt: now, limits: [], unavailableReason: 'Hermes returned no openai-codex usage report' },
+  }]
+  return []
+}
 const payload = days => ({
   generatedAt: now, windowDays: days, turns: 2, providers: [], models: [],
   recent: [{ at: now, model: 'gpt-6.1-sol', provider: 'codex', inputTokens: 400, outputTokens: 20, firstTextMs: 120, ms: 2500, ok: true }, { at: now, model: 'opencode/free', provider: 'opencode', ms: 500, ok: false, error: 'Free usage limit reached. (HTTP 429)', retryAt: now + 3600000 }],
   cliUsage: { windowDays: days, ...Object.fromEntries(Object.entries(full).map(([id, row]) => [id, id === 'opencode' || id === 'hermes' ? row : windowCliUsage(row, days > 0 ? now - days * 86400000 : 0, id, days)])) },
-  routes: Object.entries(full).map(([id, row]) => ({ id, displayName: id, signedIn: id !== 'grok', usage: { turns: 0, costTurns: 0, costUsd: 0 }, models: [...row.models.map(model => ({ id: model.id, contextWindow: 128000, providerContextWindow: 256000, maxOutputTokens: 16000, source: 'CLI catalog' })), { id: 'unused-model', contextWindow: 128000 }] })),
+  routes: Object.entries(full).map(([id, row]) => ({ id, displayName: id, signedIn: id !== 'grok', signInOptional: id === 'opencode' || id === 'omp' || id === 'hermes', links: linksFor(id), usage: { turns: 0, costTurns: 0, costUsd: 0 }, models: [...row.models.map(model => ({ id: model.id, contextWindow: 128000, providerContextWindow: 256000, maxOutputTokens: 16000, source: 'CLI catalog' })), { id: 'unused-model', contextWindow: 128000 }] })),
   plans: { grokWeekly: { usedPercent: 20, resetsAt: now + 86400000 } },
 })
 const initial = payload(7)
@@ -44,6 +84,8 @@ writeFileSync('export/redesign/example.html', html)
 const browser = await chromium.launch({ ...(process.env.DSH_BROWSER_CHANNEL === 'chromium' ? {} : { channel: 'chrome' }), headless: true })
 const errors = []
 const requests = []
+const setupPosts = []
+const cancelled = new Set()
 const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } })
 page.on('pageerror', error => errors.push(error.message))
 await page.route('http://dashboard.test/**', async route => {
@@ -52,7 +94,19 @@ await page.route('http://dashboard.test/**', async route => {
   if (url.pathname.endsWith('usage.json')) {
     const days = url.searchParams.get('days') === 'all' ? 0 : Number(url.searchParams.get('days') || 7)
     await route.fulfill({ json: payload(days) })
-  } else if (url.pathname.endsWith('setup.json')) await route.fulfill({ json: { actionToken: 'fixture', remote: false, providers: payload(7).routes.map(route => ({ id: route.id, installed: true })) } })
+  } else if (url.pathname.endsWith('setup.json')) await route.fulfill({ json: { actionToken: 'fixture', remote: false, providers: payload(7).routes.map(row => ({ id: row.id, installed: true, links: row.links })) } })
+  else if (url.pathname === '/llm-cli/setup' && route.request().method() === 'POST') {
+    const body = JSON.parse(route.request().postData() || '{}')
+    setupPosts.push(body)
+    const key = `${body.provider}:${body.link ?? ''}`
+    if (body.action === 'link' || body.action === 'signin') cancelled.delete(key)
+    if (body.action === 'cancel') cancelled.add(key)
+    const pending = body.action === 'link' || body.action === 'signin'
+      || (body.action === 'status' && !cancelled.has(key))
+    await route.fulfill({ json: body.action === 'cancel'
+      ? { ...body, cancelled: true, signedIn: false, pending: false }
+      : { ...body, signedIn: false, pending, url: pending ? 'https://provider.test/device' : undefined, code: pending ? 'ABCD-EFGH' : undefined } })
+  }
   else if (url.pathname.startsWith('/llm-cli/assets/')) {
     const css = url.pathname.endsWith('.css')
     await route.fulfill({ contentType: css ? 'text/css' : 'text/javascript', body: readFileSync(css ? 'dist/dashboard.css' : 'dist/standalone.js', 'utf8') })
@@ -68,6 +122,8 @@ try {
   assert(!/Signed (?:in|out)/.test(await readiness.textContent()), 'the status labels are replaced by actions')
   assertEqual(await readiness.getByRole('button', { name: 'Sign out' }).count(), 4, 'signed-in routes offer Sign out')
   assertEqual(await readiness.getByRole('button', { name: 'Sign in', exact: true }).count(), 1, 'the signed-out route offers Sign in')
+  assert((await readiness.textContent()).includes('Provider links are managed in Host management'), 'the standalone bundle scopes link management to the host')
+  assertEqual(await readiness.getByRole('button', { name: /^(?:Un)?Link / }).count(), 0, 'the standalone bundle renders no inert link controls')
   await page.getByText(/opencode\/free hit its free usage limit/).waitFor()
   assertEqual(await page.locator('.du-panel').first().evaluate(el => getComputedStyle(el).borderRadius), '10px', 'scoped coss styles load')
   assertEqual(await page.locator('.dsh-dashboard').first().evaluate(el => getComputedStyle(el).getPropertyValue('--du-blue').trim()), '#3370e6', 'theme tokens apply to the scope root')
@@ -155,7 +211,89 @@ try {
   await page.getByRole('tab', { name: 'Limits & budgets' }).click()
   await page.getByText('Grok weekly premium limit', { exact: true }).waitFor()
   await page.screenshot({ path: `export/redesign/hosted-react${hostVersion}-limits.png`, fullPage: true })
+  // Provider links live in Host management on the plugin page.
+  const management = page.locator('.du-management')
+  await management.locator('summary').click()
+  const card = id => management.locator(`.du-provider-card[data-provider="${id}"]`)
+  const codexCard = card('codex')
+  await codexCard.getByText('Codex plan', { exact: true }).waitFor()
+  assertEqual(await codexCard.locator('.du-limit-track[role=meter]').count(), 1, `React ${hostVersion} renders per-link quota bars`)
+  const opencodeCard = card('opencode')
+  const linkRow = (scope, label) => scope.locator('.du-provider-link').filter({ hasText: label })
+  const opencodeText = await opencodeCard.textContent()
+  assert(!opencodeText.includes('Free \u2014 no sign-in required (link a plan for paid models)'), `React ${hostVersion} paid links never say they are free`)
+  assert(!/Signed out/.test(opencodeText), `React ${hostVersion} optional links never say Signed out`)
+  assert(opencodeText.includes('Status unknown'), `React ${hostVersion} a null link probe renders as unknown`)
+  assert(opencodeText.includes('Not linked'), `React ${hostVersion} an unlinked paid link renders as not linked`)
+  const goRow = linkRow(opencodeCard, 'OpenCode Go / Go Plus')
+  assert((await goRow.textContent()).includes('Uses the OpenCode Console credential; manage it from OpenCode.'), `React ${hostVersion} a read-only link shows its manage note`)
+  assertEqual(await goRow.getByRole('button').count(), 0, `React ${hostVersion} a read-only link has no Link/Unlink control`)
+  await goRow.getByText('Quota needs an OpenCode API key', { exact: true }).waitFor()
+  const hermesCard = card('hermes')
+  const hermesRow = linkRow(hermesCard, 'Hermes account')
+  await hermesRow.getByText('Hermes returned no openai-codex usage report', { exact: true }).waitFor()
+  assert((await hermesCard.textContent()).includes('No account linked'), `React ${hostVersion} paid links use a neutral unlinked badge`)
+  assert(!(await hermesCard.textContent()).includes('Free \u2014 no sign-in required'), `React ${hostVersion} paid links are not called free`)
+  const claudeRow = linkRow(opencodeCard, 'Claude (Anthropic API key)')
+  await claudeRow.getByText('quota probe timed out', { exact: true }).waitFor()
+  assertEqual(await claudeRow.getByText('quota probe timed out', { exact: true }).count(), 1, `React ${hostVersion} a first-probe failure is not duplicated`)
+  assert(!(await claudeRow.textContent()).includes('Last checked'), `React ${hostVersion} a first-probe failure has no false last-checked time`)
+  const grokRow = linkRow(card('grok'), 'Grok plan')
+  await grokRow.getByText(/Refresh failed: grok usage probe timed out/).waitFor()
+  assert((await grokRow.textContent()).includes('showing the value checked'), `React ${hostVersion} a failed refresh renders the stale timestamp`)
+  assertEqual(await grokRow.locator('.du-limit-track[role=meter]').count(), 1, `React ${hostVersion} a failed refresh keeps the last good quota`)
+  const beforeActions = setupPosts.length
+  await opencodeCard.locator('.du-provider-card-head').click()
+  await opencodeCard.locator('.du-provider-links').waitFor({ state: 'detached' })
+  assertEqual(await opencodeCard.locator('.du-provider-card-head').getAttribute('aria-controls'), null, `React ${hostVersion} a collapsed card does not point aria-controls at a missing list`)
+  await opencodeCard.locator('.du-provider-card-head').click()
+  await opencodeCard.getByText('OpenCode account', { exact: true }).waitFor()
+  assertEqual(await opencodeCard.locator('.du-provider-card-head').getAttribute('aria-controls'), 'du-provider-links-opencode', `React ${hostVersion} an expanded card points aria-controls at its list`)
+  assertEqual(setupPosts.length, beforeActions, `React ${hostVersion} card header click starts no action`)
+  const setupAction = (action, link) => request => {
+    if (!request.url().endsWith('/llm-cli/setup') || request.method() !== 'POST') return false
+    const body = JSON.parse(request.postData() || '{}')
+    return body.action === action && body.link === link
+  }
+  // A non-default link owns its own pending state: show the device URL/code in
+  // that row and cancel only the login, not the credential.
+  const codexPlanRow = linkRow(opencodeCard, 'Codex plan')
+  await Promise.all([
+    page.waitForRequest(setupAction('link', 'codex-plan')),
+    codexPlanRow.getByRole('button', { name: 'Link Codex plan for opencode' }).click(),
+  ])
+  await codexPlanRow.getByText(/Device code:/).waitFor()
+  assert((await codexPlanRow.textContent()).includes('ABCD-EFGH'), `React ${hostVersion} a pending link shows its device code`)
+  assertEqual(await codexPlanRow.getByRole('link', { name: 'Open sign-in page' }).getAttribute('href'), 'https://provider.test/device', `React ${hostVersion} a pending link shows its device URL`)
+  const [cancelRequest] = await Promise.all([
+    page.waitForRequest(setupAction('cancel', 'codex-plan')),
+    codexPlanRow.getByRole('button', { name: 'Cancel Codex plan sign-in' }).click(),
+  ])
+  const cancelPost = JSON.parse(cancelRequest.postData())
+  assertEqual(cancelPost.action, 'cancel', `React ${hostVersion} link Cancel posts the cancel action`)
+  assertEqual(cancelPost.link, 'codex-plan', `React ${hostVersion} link Cancel names the link`)
+  await codexPlanRow.getByRole('button', { name: 'Link Codex plan for opencode' }).waitFor()
+  assert(!(await codexPlanRow.textContent()).includes('Device code:'), `React ${hostVersion} link Cancel clears the pending code`)
+  // The route-level default sign-in still owns the card-level pending state.
+  const grokCard = card('grok')
+  await grokCard.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await grokCard.getByText(/Device code:/).waitFor()
+  assert((await grokCard.textContent()).includes('ABCD-EFGH'), `React ${hostVersion} route-level sign-in shows its device code`)
+  await Promise.all([
+    page.waitForRequest(setupAction('cancel', undefined)),
+    grokCard.getByRole('button', { name: 'Cancel sign-in' }).click(),
+  ])
+  await grokCard.getByRole('button', { name: 'Sign in', exact: true }).waitFor()
+  const [request] = await Promise.all([
+    page.waitForRequest(req => req.url().endsWith('/llm-cli/setup') && req.method() === 'POST'),
+    grokCard.getByRole('button', { name: 'Link Grok plan for grok' }).click(),
+  ])
+  const post = JSON.parse(request.postData())
+  assertEqual(post.provider, 'grok', `React ${hostVersion} Link posts the provider`)
+  assertEqual(post.action, 'link', `React ${hostVersion} Link posts the link action`)
+  assertEqual(post.link, 'grok-plan', `React ${hostVersion} Link posts the link id`)
+  await page.screenshot({ path: `export/redesign/hosted-react${hostVersion}-links.png`, fullPage: true })
   }
   assertEqual(errors, [], 'both real browser entry points have no uncaught errors')
-  console.log('ok  browser: standalone + React 18/19 hosts, filters, models, ranges, refresh, quotas, light/dark, desktop/phone')
+  console.log('ok  browser: standalone + React 18/19 hosts, filters, models, ranges, refresh, quotas, provider links, light/dark, desktop/phone')
 } finally { if (errors.length) console.error('Browser errors:', errors); await browser.close() }
