@@ -19,6 +19,14 @@
  * Host fallback.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import {
+  DEFAULT_LIMITS,
+  createRateLimiter,
+  mapErrorToHttp,
+  parseAccountsAction,
+  parseAccountsQuery,
+  retryAfterSeconds,
+} from './api-validation.js'
 
 /** The only request header allowed to carry the dedicated action token. */
 export const ACCOUNTS_ACTION_HEADER = 'x-llm-cli-accounts'
@@ -320,10 +328,21 @@ function sendError(response, status, code, message, extraHeaders = {}, existingH
   return send(response, status, errorBody(code, message), extraHeaders, existingHeaders)
 }
 
+function retryHeaders(retryAfterMs) {
+  return { 'retry-after': retryAfterSeconds(retryAfterMs) }
+}
+
+function sendValidationFailure(response, result) {
+  const extra = Number.isFinite(result?.retryAfterMs) ? retryHeaders(result.retryAfterMs) : {}
+  const code = String(result?.code ?? 'INVALID_INPUT')
+  const message = String(result?.message ?? 'the accounts request is invalid')
+  return sendError(response, Number(result?.status ?? statusForError(result)), code, message, extra)
+}
+
 function statusForError(error) {
   const status = Number(error?.status ?? error?.httpStatus)
   if (Number.isSafeInteger(status) && status >= 400 && status <= 599) return status
-  return HTTP_STATUS[String(error?.code ?? '')] ?? HTTP_STATUS.INTERNAL
+  return mapErrorToHttp(error?.code)
 }
 
 function errorCodeFor(error, status) {
@@ -453,6 +472,12 @@ function newActionToken(options) {
  * }} [options]
  */
 export function createAccountsApi(options = {}) {
+  const limits = {
+    ...DEFAULT_LIMITS,
+    ...(options.limits ?? {}),
+    rate: { ...DEFAULT_LIMITS.rate, ...(options.limits?.rate ?? {}) },
+  }
+  const rateLimiter = options.rateLimiter ?? createRateLimiter({ limits: limits.rate, now: options.now })
   const state = {
     disposed: false,
     disposers: [],
@@ -596,9 +621,19 @@ export function createAccountsApi(options = {}) {
       }
 
       if (gate.method === 'GET') {
-        if (url.searchParams.has('operationId') && url.searchParams.get('operationId') !== '') {
+        const parsedQuery = parseAccountsQuery(request, { limits, url })
+        if (!parsedQuery.ok) return sendValidationFailure(response, parsedQuery)
+        const query = parsedQuery.value
+        const key = query.kind === 'operation'
+          ? `${gate.principal.subject}|${query.operationId}`
+          : gate.principal.subject
+        const bucket = query.kind === 'operation' ? 'poll' : query.force ? 'force' : 'read'
+        const allowance = rateLimiter.take(bucket, key)
+        if (!allowance.ok) return sendValidationFailure(response, allowance)
+
+        if (query.kind === 'operation') {
           if (typeof options.read?.operation !== 'function') return unavailable(response)
-          const result = await options.read.operation(request, gate.principal, url.searchParams.get('operationId'))
+          const result = await options.read.operation(request, gate.principal, query.operationId)
           if (gate.principal.signal.aborted) {
             return sendError(response, 403, 'FORBIDDEN', 'owner access revoked')
           }
@@ -606,7 +641,10 @@ export function createAccountsApi(options = {}) {
           return send(response, payload.status, payload.body, payload.headers)
         }
         if (typeof options.read?.inventory !== 'function') return unavailable(response)
-        const result = await options.read.inventory(request, gate.principal, { actionToken: state.token })
+        const result = await options.read.inventory(request, gate.principal, {
+          actionToken: state.token,
+          query,
+        })
         if (gate.principal.signal.aborted) {
           return sendError(response, 403, 'FORBIDDEN', 'owner access revoked')
         }
@@ -619,7 +657,18 @@ export function createAccountsApi(options = {}) {
 
       const post = typeof options.action === 'function' ? options.action : options.action?.post
       if (typeof post !== 'function') return unavailable(response)
-      const result = await post(request, gate.principal)
+      const parsedAction = await parseAccountsAction(request, {
+        limits,
+        principal: gate.principal,
+        signal: gate.principal.signal,
+      })
+      if (!parsedAction.ok) return sendValidationFailure(response, parsedAction)
+      // A cancel is capped by its own bucket and never consumes a mutation
+      // start slot; every other action is one mutation admission.
+      const bucket = parsedAction.value.action === 'cancel' ? 'cancel' : 'mutation'
+      const allowance = rateLimiter.take(bucket, gate.principal.subject)
+      if (!allowance.ok) return sendValidationFailure(response, allowance)
+      const result = await post(request, gate.principal, parsedAction.value)
       if (gate.principal.signal.aborted) {
         return sendError(response, 403, 'FORBIDDEN', 'owner access revoked')
       }
@@ -632,7 +681,8 @@ export function createAccountsApi(options = {}) {
         ? 'accounts request failed'
         : String(error?.message ?? 'accounts request failed')
       // Do not echo internal paths, native ids or token material on 500.
-      return sendError(response, status, code, message)
+      const extra = Number.isFinite(error?.retryAfterMs) ? retryHeaders(error.retryAfterMs) : {}
+      return sendError(response, status, code, message, extra)
     }
   }
 
@@ -684,6 +734,8 @@ export function createAccountsApi(options = {}) {
   return {
     get actionToken() { return state.token },
     get routes() { return [...state.disposers] },
+    get limits() { return limits },
+    get rateLimiter() { return rateLimiter },
     register,
     handle,
     dispose,
