@@ -36,16 +36,34 @@ const linksFor = (id) => {
     ...base, id: 'codex-plan', label: 'Codex plan', provider: 'openai', kind: 'oauth', optional: false, default: true, signedIn: true,
     quota: { source: 'codex', checkedAt: now, limits: [{ id: 'primary', label: '5-hour limit', usedPercent: 18, resetsAt: now + 3600000, windowMinutes: 300, status: 'ok' }] },
   }]
-  if (id === 'grok') return [{ ...base, id: 'grok-plan', label: 'Grok plan', provider: 'xai', kind: 'oauth', optional: false, default: true }]
+  if (id === 'grok') return [{
+    ...base, id: 'grok-plan', label: 'Grok plan', provider: 'xai', kind: 'oauth', optional: false, default: true,
+    // A failed refresh keeps the last good bars and their timestamp, and adds
+    // an error. The UI must call that stale rather than showing it as fresh.
+    quota: {
+      source: 'grok', checkedAt: now - 7200000, error: 'grok usage probe timed out',
+      limits: [{ id: 'grok-weekly', label: 'Weekly premium', usedPercent: 20, resetsAt: now + 86400000, windowMinutes: 10080, status: 'ok' }],
+    },
+  }]
   if (id === 'opencode') return [
-    { ...base, id: 'opencode-console', label: 'OpenCode account', provider: 'opencode', kind: 'oauth', optional: true, default: true },
-    { ...base, id: 'claude-plan', label: 'Claude (Anthropic API key)', provider: 'anthropic', kind: 'api-key', optional: true },
+    { ...base, id: 'opencode-console', label: 'OpenCode account', provider: 'opencode', kind: 'oauth', optional: true, default: true, signedIn: true },
+    {
+      ...base, id: 'opencode-go', label: 'OpenCode Go / Go Plus', provider: 'opencode', kind: 'oauth', optional: true, readOnly: true, signedIn: true,
+      manageNote: 'Uses the OpenCode Console credential; manage it from OpenCode.',
+      quota: { source: 'opencode-go', checkedAt: now, limits: [], note: 'Quota needs an OpenCode API key' },
+    },
+    // A null probe is "Status unknown", not "Not linked".
+    { ...base, id: 'codex-plan', label: 'Codex plan', provider: 'openai', kind: 'oauth', optional: true, signedIn: null },
+    { ...base, id: 'claude-api', label: 'Claude (Anthropic API key)', provider: 'anthropic', kind: 'api-key', optional: true },
   ]
   if (id === 'omp') return [{
     ...base, id: 'omp-default', label: 'OMP account', provider: 'openai-codex', kind: 'oauth', optional: true, default: true, signedIn: true,
     quota: { source: 'omp', checkedAt: now, limits: [{ id: 'omp-primary', label: '5 hours', usedPercent: 71, resetsAt: now + 3600000, windowMinutes: 300, status: 'ok' }] },
   }]
-  if (id === 'hermes') return [{ ...base, id: 'hermes-default', label: 'Hermes account', provider: 'openai-codex', kind: 'oauth', optional: true, default: true }]
+  if (id === 'hermes') return [{
+    ...base, id: 'hermes-default', label: 'Hermes account', provider: 'openai-codex', kind: 'oauth', optional: true, default: true,
+    quota: { source: 'hermes', checkedAt: now, limits: [], unavailableReason: 'Hermes returned no openai-codex usage report' },
+  }]
   return []
 }
 const payload = days => ({
@@ -92,6 +110,8 @@ try {
   assert(!/Signed (?:in|out)/.test(await readiness.textContent()), 'the status labels are replaced by actions')
   assertEqual(await readiness.getByRole('button', { name: 'Sign out' }).count(), 4, 'signed-in routes offer Sign out')
   assertEqual(await readiness.getByRole('button', { name: 'Sign in', exact: true }).count(), 1, 'the signed-out route offers Sign in')
+  assert((await readiness.textContent()).includes('Provider links are managed in Host management'), 'the standalone bundle scopes link management to the host')
+  assertEqual(await readiness.getByRole('button', { name: /^(?:Un)?Link / }).count(), 0, 'the standalone bundle renders no inert link controls')
   await page.getByText(/opencode\/free hit its free usage limit/).waitFor()
   assertEqual(await page.locator('.du-panel').first().evaluate(el => getComputedStyle(el).borderRadius), '10px', 'scoped coss styles load')
   assertEqual(await page.locator('.dsh-dashboard').first().evaluate(el => getComputedStyle(el).getPropertyValue('--du-blue').trim()), '#3370e6', 'theme tokens apply to the scope root')
@@ -187,14 +207,29 @@ try {
   await codexCard.getByText('Codex plan', { exact: true }).waitFor()
   assertEqual(await codexCard.locator('.du-limit-track[role=meter]').count(), 1, `React ${hostVersion} renders per-link quota bars`)
   const opencodeCard = card('opencode')
+  const linkRow = (scope, label) => scope.locator('.du-provider-link').filter({ hasText: label })
   const opencodeText = await opencodeCard.textContent()
-  assert(opencodeText.includes('Free \u2014 no sign-in required (link a plan for paid models)'), `React ${hostVersion} optional links describe the free state`)
+  assert(!opencodeText.includes('Free \u2014 no sign-in required (link a plan for paid models)'), `React ${hostVersion} paid links never say they are free`)
   assert(!/Signed out/.test(opencodeText), `React ${hostVersion} optional links never say Signed out`)
+  assert(opencodeText.includes('Status unknown'), `React ${hostVersion} a null link probe renders as unknown`)
+  assert(opencodeText.includes('Not linked'), `React ${hostVersion} an unlinked paid link renders as not linked`)
+  const goRow = linkRow(opencodeCard, 'OpenCode Go / Go Plus')
+  assert((await goRow.textContent()).includes('Uses the OpenCode Console credential; manage it from OpenCode.'), `React ${hostVersion} a read-only link shows its manage note`)
+  assertEqual(await goRow.getByRole('button').count(), 0, `React ${hostVersion} a read-only link has no Link/Unlink control`)
+  await goRow.getByText('Quota needs an OpenCode API key', { exact: true }).waitFor()
+  const hermesRow = linkRow(card('hermes'), 'Hermes account')
+  await hermesRow.getByText('Hermes returned no openai-codex usage report', { exact: true }).waitFor()
+  const grokRow = linkRow(card('grok'), 'Grok plan')
+  await grokRow.getByText(/Refresh failed: grok usage probe timed out/).waitFor()
+  assert((await grokRow.textContent()).includes('showing the value checked'), `React ${hostVersion} a failed refresh renders the stale timestamp`)
+  assertEqual(await grokRow.locator('.du-limit-track[role=meter]').count(), 1, `React ${hostVersion} a failed refresh keeps the last good quota`)
   const beforeActions = setupPosts.length
   await opencodeCard.locator('.du-provider-card-head').click()
   await opencodeCard.locator('.du-provider-links').waitFor({ state: 'detached' })
+  assertEqual(await opencodeCard.locator('.du-provider-card-head').getAttribute('aria-controls'), null, `React ${hostVersion} a collapsed card does not point aria-controls at a missing list`)
   await opencodeCard.locator('.du-provider-card-head').click()
   await opencodeCard.getByText('OpenCode account', { exact: true }).waitFor()
+  assertEqual(await opencodeCard.locator('.du-provider-card-head').getAttribute('aria-controls'), 'du-provider-links-opencode', `React ${hostVersion} an expanded card points aria-controls at its list`)
   assertEqual(setupPosts.length, beforeActions, `React ${hostVersion} card header click starts no action`)
   const grokCard = card('grok')
   const [request] = await Promise.all([

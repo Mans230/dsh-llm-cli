@@ -94,10 +94,20 @@ window.__ModuleLoader__.load({
 
     /** Per-link quota bars, shown only when a probe reported limits. */
     function LinkQuota({ quota }) {
-      if (!quota) return null
+      // setup.json's fallback list stores a quota *source* string ('codex'), not
+      // a probe result. Only a real quota object can be rendered.
+      if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return null
       const limits = Array.isArray(quota.limits) ? quota.limits : []
+      const note = typeof quota.note === 'string' ? quota.note : typeof quota.unavailableReason === 'string' ? quota.unavailableReason : ''
+      const error = typeof quota.error === 'string' ? quota.error : ''
+      const checked = Number.isFinite(Number(quota.checkedAt)) ? when(quota.checkedAt) : ''
       if (limits.length === 0) {
-        return h('p', { className: 'du-link-note' }, quota.unavailableReason ?? 'Quota unavailable')
+        return h('div', { className: 'du-link-quota' },
+          h('p', { className: 'du-link-note' }, note || error || 'Quota unavailable'),
+          // A first-probe failure has no last-good timestamp; still show why.
+          error && note ? h('p', { className: 'du-link-error', role: 'alert' }, `Refresh failed: ${error}`) : null,
+          error && checked ? h('p', { className: 'du-link-note' }, `Last checked ${checked}`) : null,
+        )
       }
       return h('div', { className: 'du-link-quota' }, limits.map((limit, index) => {
         const known = limit?.usedPercent !== undefined && limit?.usedPercent !== null && Number.isFinite(Number(limit.usedPercent))
@@ -131,7 +141,12 @@ window.__ModuleLoader__.load({
             limit?.status ? ` \u00b7 ${limit.status}` : '',
           ),
         )
-      }))
+      }),
+      // A failed refresh keeps the last good bars and their timestamp; say so
+      // instead of letting the stale gauge look freshly checked.
+      error ? h('p', { className: 'du-link-error', role: 'alert' },
+        `Refresh failed: ${error}${checked ? ` \u00b7 showing the value checked ${checked}` : ' \u00b7 no last good value'}`) : null,
+      )
     }
 
     /** The plugin's page in the Plugins panel and in Settings. */
@@ -398,12 +413,16 @@ window.__ModuleLoader__.load({
               const optional = route.signInOptional === true || links.some(link => link.optional === true)
               const anyLinked = links.some(link => link.signedIn === true)
               const open = expanded[route.id] !== false
+              // `aria-controls` must name an element that actually exists; the
+              // list is only mounted when there is at least one link and the
+              // card is expanded.
+              const controls = links.length > 0 && open ? `du-provider-links-${route.id}` : undefined
               return h('div', { key: route.id, className: 'du-provider-card', 'data-provider': route.id, style: { ...S.card, flex: '1 1 300px', minWidth: '260px' } },
                 h('button', {
                   type: 'button',
                   className: 'du-provider-card-head',
                   'aria-expanded': open,
-                  'aria-controls': `du-provider-links-${route.id}`,
+                  'aria-controls': controls,
                   onClick: () => setExpanded(current => ({ ...current, [route.id]: !(current[route.id] ?? true) })),
                 },
                   h('span', { className: 'du-provider-card-name' }, route.displayName),
@@ -427,14 +446,16 @@ window.__ModuleLoader__.load({
                   const key = `${route.id}:${link.id}`
                   const row = auth[key] ?? {}
                   const linkSignedIn = typeof row.signedIn === 'boolean' ? row.signedIn : link.signedIn
-                  const optionalLink = link.optional === true || route.signInOptional === true
-                  // Optional CLIs stay usable with no account: never call that state "signed out".
+                  // A paid link is never "free"; the route-level badge already
+                  // explains the optional free surface. An unknown probe result
+                  // (`null`) is unknown, not "Not linked".
                   const status = linkSignedIn === true
                     ? 'Signed in'
-                    : optionalLink
-                      ? 'Free \u2014 no sign-in required (link a plan for paid models)'
-                      : 'Not linked'
+                    : linkSignedIn === false
+                      ? 'Not linked'
+                      : 'Status unknown'
                   const hint = [link.provider, kindLabel(link.kind)].filter(Boolean).join(' \u00b7 ')
+                  const readOnly = link.readOnly === true
                   return h('li', { key: link.id, className: 'du-provider-link' },
                     h('div', { className: 'du-provider-link-head' },
                       h('div', { className: 'du-provider-link-label-wrap' },
@@ -444,17 +465,21 @@ window.__ModuleLoader__.load({
                       h('span', { className: `du-link-status${linkSignedIn === true ? ' du-link-on' : ''}` }, status),
                     ),
                     h('div', { className: 'du-link-actions' },
-                      linkSignedIn === true
-                        ? h('button', {
-                            type: 'button', style: S.button, disabled: row.busy,
-                            'aria-label': `Unlink ${link.label} from ${route.displayName}`,
-                            onClick: () => { if (typeof window === 'undefined' || window.confirm(`Unlink ${link.label} from ${route.displayName}? This removes only that link's stored credential.`)) providerAction(route.id, 'unlink', link.id) },
-                          }, 'Unlink')
-                        : h('button', {
-                            type: 'button', style: S.button, disabled: row.busy,
-                            'aria-label': `Link ${link.label} for ${route.displayName}`,
-                            onClick: () => providerAction(route.id, 'link', link.id),
-                          }, 'Link'),
+                      readOnly
+                        // This link shares another link's credential; mutating it
+                        // here would sign out that other link too.
+                        ? h('span', { className: 'du-link-note du-link-manage' }, link.manageNote ?? 'Manage this credential from the CLI.')
+                        : linkSignedIn === true
+                          ? h('button', {
+                              type: 'button', style: S.button, disabled: row.busy,
+                              'aria-label': `Unlink ${link.label} from ${route.displayName}`,
+                              onClick: () => { if (typeof window === 'undefined' || window.confirm(`Unlink ${link.label} from ${route.displayName}? This removes only that link's stored credential.`)) providerAction(route.id, 'unlink', link.id) },
+                            }, 'Unlink')
+                          : h('button', {
+                              type: 'button', style: S.button, disabled: row.busy,
+                              'aria-label': `Link ${link.label} for ${route.displayName}`,
+                              onClick: () => providerAction(route.id, 'link', link.id),
+                            }, 'Link'),
                       row.pending ? h('span', { className: 'du-link-note' }, 'Waiting for browser approval.') : null,
                       row.busy ? h('span', { className: 'du-link-note' }, 'Working on the host\u2026') : null,
                       row.error || link.error ? h('span', { className: 'du-link-error', role: 'alert' }, row.error || link.error) : null,
