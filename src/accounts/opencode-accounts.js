@@ -803,6 +803,11 @@ export function createOpencodeAccounts({
     if (!fetchImpl || (serverHandle === undefined && typeof fetchOption !== 'function' && typeof server !== 'function')) {
       return { skipped: true }
     }
+    // A borrowed handle whose store the host could not verify is read-only: a
+    // URL alone is not proof that it serves this profile's config+data roots.
+    if (serverHandle?.scopeVerified === false || serverHandle?.readOnly === true) {
+      return { skipped: true }
+    }
     if (signal?.aborted) return { code: ERROR_CODES.CANCELLED }
 
     const storeScope = storeScopeOf(args, factoryScope)
