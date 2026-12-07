@@ -1,0 +1,322 @@
+{
+  "version": 1,
+  "revision": "rev-fixture-local-1",
+  "generatedAt": 1765017600000,
+  "remote": false,
+  "canManage": true,
+  "canEnterSecrets": true,
+  "actionToken": "",
+  "registry": {
+    "degraded": false
+  },
+  "providers": [
+    {
+      "id": "codex",
+      "installed": true,
+      "status": "ok",
+      "checkedAt": 1765017595000,
+      "stale": false,
+      "capabilities": {
+        "list": true,
+        "add": [
+          "device",
+          "key"
+        ],
+        "use": "home",
+        "remove": true,
+        "reAuth": true,
+        "deleteData": true
+      },
+      "accounts": [
+        {
+          "id": "codex:fixture-work",
+          "provider": "codex",
+          "label": "Work (fixture)",
+          "linkIds": [
+            "codex-plan"
+          ],
+          "authType": "oauth",
+          "status": "signed-in",
+          "statusDetail": "Selected for new sessions; existing conversations keep their binding.",
+          "bindingKind": "codexHome",
+          "activeScope": "spawn",
+          "selected": true,
+          "activeKnown": false,
+          "nextUp": false,
+          "inUseBySessions": 0,
+          "checkedAt": 1765017595000,
+          "stale": false,
+          "actions": {
+            "add": true,
+            "use": true,
+            "remove": true,
+            "reAuth": true,
+            "deleteData": true,
+            "rename": true
+          },
+          "identity": {
+            "email": "owner@example.invalid",
+            "planType": "pro",
+            "workspaceName": "Fixture Workspace",
+            "principalType": "user"
+          },
+          "quota": {
+            "checkedAt": 1765017500000,
+            "stale": false,
+            "limits": [
+              {
+                "id": "five-hour",
+                "label": "5 hour",
+                "usedPercent": 42,
+                "resetsAt": 1765021200000,
+                "windowMinutes": 300
+              },
+              {
+                "id": "weekly",
+                "label": "Weekly",
+                "usedPercent": 18,
+                "resetsAt": 1765353600000,
+                "windowMinutes": 10080
+              }
+            ],
+            "note": "Fixture quota snapshot."
+          }
+        },
+        {
+          "id": "codex:fixture-limited",
+          "provider": "codex",
+          "label": "Personal (fixture)",
+          "linkIds": [
+            "codex-plan"
+          ],
+          "authType": "oauth",
+          "status": "limited",
+          "statusDetail": "Rate limited until the reported reset.",
+          "bindingKind": "codexHome",
+          "activeScope": "spawn",
+          "selected": false,
+          "activeKnown": false,
+          "nextUp": false,
+          "inUseBySessions": 0,
+          "checkedAt": 1765017595000,
+          "stale": false,
+          "actions": {
+            "add": true,
+            "use": true,
+            "remove": true,
+            "reAuth": true,
+            "deleteData": true,
+            "rename": true
+          },
+          "quota": {
+            "checkedAt": 1765017500000,
+            "stale": false,
+            "limits": [
+              {
+                "id": "five-hour",
+                "label": "5 hour",
+                "usedPercent": 100,
+                "resetsAt": 1765021200000,
+                "windowMinutes": 300
+              }
+            ],
+            "note": "The rate-limited window is exhausted."
+          }
+        },
+        {
+          "id": "codex:fixture-read-only",
+          "provider": "codex",
+          "label": "Inherited key (fixture)",
+          "linkIds": [],
+          "authType": "api_key",
+          "status": "api-key",
+          "statusDetail": "Externally managed API key.",
+          "bindingKind": "default",
+          "activeScope": "spawn",
+          "selected": false,
+          "activeKnown": false,
+          "nextUp": false,
+          "inUseBySessions": 0,
+          "checkedAt": 1765017000000,
+          "stale": true,
+          "readOnlyReason": "Managed by the host CLI; account actions are unavailable here.",
+          "actions": {
+            "add": false,
+            "use": false,
+            "remove": false,
+            "reAuth": false,
+            "deleteData": false,
+            "rename": false
+          }
+        }
+      ],
+      "notes": [
+        {
+          "code": "FIXTURE",
+          "message": "Local B.3 contract fixture."
+        }
+      ],
+      "errors": [],
+      "pending": []
+    },
+    {
+      "id": "grok",
+      "installed": false,
+      "status": "empty",
+      "checkedAt": null,
+      "stale": true,
+      "capabilities": {
+        "list": true,
+        "add": false,
+        "use": false,
+        "remove": false,
+        "reAuth": false,
+        "deleteData": false
+      },
+      "accounts": [],
+      "notes": [],
+      "errors": [],
+      "pending": []
+    },
+    {
+      "id": "opencode",
+      "installed": true,
+      "status": "ok",
+      "checkedAt": 1765017590000,
+      "stale": false,
+      "capabilities": {
+        "list": true,
+        "add": [
+          "oauth"
+        ],
+        "use": "activate",
+        "remove": true,
+        "reAuth": true,
+        "deleteData": false
+      },
+      "accounts": [
+        {
+          "id": "opencode:fixture-review",
+          "provider": "opencode",
+          "label": "Review credential (fixture)",
+          "linkIds": [],
+          "authType": "unknown",
+          "status": "unknown",
+          "statusDetail": "Credential status was not readable.",
+          "bindingKind": "opencodeCredential",
+          "activeScope": "profile-global",
+          "selected": false,
+          "activeKnown": false,
+          "nextUp": false,
+          "inUseBySessions": 0,
+          "checkedAt": 1765017590000,
+          "stale": false,
+          "actions": {
+            "add": false,
+            "use": false,
+            "remove": false,
+            "reAuth": false,
+            "deleteData": false,
+            "rename": false
+          }
+        }
+      ],
+      "notes": [
+        {
+          "code": "ACTIVE_UNKNOWN",
+          "message": "Active credential state is unconfirmed."
+        }
+      ],
+      "errors": [],
+      "pending": [
+        {
+          "id": "op_fixture-pending-opencode-add",
+          "provider": "opencode",
+          "action": "add",
+          "state": "pending",
+          "expiresAt": 1765021200000,
+          "instruction": {
+            "url": "https://github.com/login/device",
+            "code": "WXYZ-1234",
+            "note": "Approve the fixture sign-in to finish adding the account."
+          }
+        }
+      ]
+    },
+    {
+      "id": "omp",
+      "installed": true,
+      "status": "empty",
+      "checkedAt": 1765017580000,
+      "stale": false,
+      "capabilities": {
+        "list": true,
+        "add": false,
+        "use": false,
+        "remove": true,
+        "reAuth": true,
+        "deleteData": false
+      },
+      "accounts": [],
+      "notes": [
+        {
+          "code": "EMPTY",
+          "message": "No OMP credentials were listed."
+        }
+      ],
+      "errors": [],
+      "pending": []
+    },
+    {
+      "id": "hermes",
+      "installed": true,
+      "status": "ok",
+      "checkedAt": 1765017570000,
+      "stale": false,
+      "capabilities": {
+        "list": true,
+        "add": [
+          "pty"
+        ],
+        "use": "priority",
+        "remove": true,
+        "reAuth": true,
+        "deleteData": false
+      },
+      "accounts": [
+        {
+          "id": "hermes:fixture-next-up",
+          "provider": "hermes",
+          "label": "Pool entry (fixture)",
+          "linkIds": [],
+          "authType": "oauth",
+          "status": "signed-in",
+          "bindingKind": "hermesCredential",
+          "activeScope": "pool-next-up",
+          "selected": false,
+          "activeKnown": false,
+          "nextUp": true,
+          "inUseBySessions": 0,
+          "checkedAt": 1765017570000,
+          "stale": false,
+          "actions": {
+            "add": true,
+            "use": true,
+            "remove": true,
+            "reAuth": true,
+            "deleteData": false,
+            "rename": true
+          }
+        }
+      ],
+      "notes": [
+        {
+          "code": "NEXT_UP",
+          "message": "The pool strategy may still choose a different entry."
+        }
+      ],
+      "errors": [],
+      "pending": []
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "operation": {
+    "id": "op_fixture-pending-opencode-add",
+    "provider": "opencode",
+    "action": "add",
+    "state": "pending",
+    "expiresAt": 1765021200000,
+    "instruction": {
+      "url": "https://github.com/login/device",
+      "code": "WXYZ-1234",
+      "note": "Approve the fixture sign-in to finish adding the account."
+    }
+  }
+}

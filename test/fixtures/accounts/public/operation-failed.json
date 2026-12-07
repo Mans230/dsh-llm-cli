@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "operation": {
+    "id": "op_fixture-failed-codex-reauth",
+    "provider": "codex",
+    "accountId": "codex:fixture-work",
+    "action": "reauth",
+    "state": "failed",
+    "expiresAt": 1765021200000,
+    "error": {
+      "code": "TIMEOUT",
+      "message": "The fixture sign-in did not finish before the deadline."
+    }
+  }
+}

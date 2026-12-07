@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "revision": "rev-fixture-empty-1",
+  "generatedAt": 1765017600000,
+  "remote": false,
+  "canManage": true,
+  "canEnterSecrets": true,
+  "actionToken": "",
+  "registry": {
+    "degraded": false
+  },
+  "providers": []
+}
