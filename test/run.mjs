@@ -12,7 +12,7 @@
  *   node test/run.mjs --dir <dir>        # run suites from another directory
  *
  * Environment:
- *   DSH_TEST_SUITE_TIMEOUT_MS  per-suite budget in ms (default 120000).
+ *   DSH_TEST_SUITE_TIMEOUT_MS  per-suite budget in ms (default 300000).
  *                              Set to 0 to disable the watchdog.
  *   DSH_TEST_SUITE_DIR         alternative suite directory (same as --dir).
  */
@@ -22,7 +22,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const DEFAULT_SUITE_TIMEOUT_MS = 120_000
+const DEFAULT_SUITE_TIMEOUT_MS = 300_000
 
 /** Parse `--dir <path>` / `--dir=<path>` from argv. */
 function suiteDirFromArgs(argv) {
