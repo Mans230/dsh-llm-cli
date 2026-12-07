@@ -36,6 +36,7 @@ import {
   SOURCES,
   isProviderId,
 } from './types.js'
+import { createStoreLocks } from './locks.js'
 
 /** Files up to this size get a content digest in their change signature. */
 const SIGNATURE_DIGEST_LIMIT_BYTES = 1024n * 1024n
@@ -44,6 +45,16 @@ const SIGNATURE_DIGEST_LIMIT_BYTES = 1024n * 1024n
 export function defaultAccountRegistryFile() {
   const base = process.env.USERPROFILE ?? process.env.HOME ?? homedir()
   return join(base, '.dsh', 'llm-cli-accounts.json')
+}
+
+/**
+ * Private lock root used when the caller does not inject the process-wide
+ * `createStoreLocks` instance. It sits beside the registry so every process
+ * opening that file reaches the same lock domain without a second registry
+ * database or a fixed shared temp name.
+ */
+function defaultRegistryLockRoot(file) {
+  return join(dirname(file), '.llm-cli-locks')
 }
 
 /** Default profile root used for binding path validation. */
@@ -464,6 +475,9 @@ function cloneRow(row) {
  *   platform?: string,
  *   now?: () => number,
  *   logger?: {warn?: (message: string) => void},
+ *   locks?: {withRegistryWrite: Function},
+ *   lockRoot?: string,
+ *   __test?: {beforeRename?: (temp: string, target: string) => void, renameFile?: (temp: string, target: string) => void},
  * }} [options]
  */
 export function createAccountRegistry({
@@ -474,14 +488,44 @@ export function createAccountRegistry({
   platform = process.platform,
   now = Date.now,
   logger,
+  locks,
+  lockRoot,
+  __test,
 } = {}) {
   if (typeof file !== 'string' || file.trim() === '' || !isAbsolute(file)) {
     throw new AccountError(ERROR_CODES.INVALID_INPUT, 'registry file must be an absolute path')
+  }
+  if (locks !== undefined && (locks === null || typeof locks.withRegistryWrite !== 'function')) {
+    throw new AccountError(ERROR_CODES.INVALID_INPUT, 'locks must provide withRegistryWrite')
+  }
+  if (lockRoot !== undefined && (typeof lockRoot !== 'string' || lockRoot.trim() === '' || !isAbsolute(lockRoot))) {
+    throw new AccountError(ERROR_CODES.INVALID_INPUT, 'lockRoot must be an absolute path')
   }
   const target = file
   const roots = normalizeRoots(accountsRoots ?? accountsRoot)
   const context = { profileRoot, accountsRoots: roots, platform, nowValue: now(), logger }
   const lockKey = canonicalPath(resolve(target), platform) ?? resolve(target)
+  const beforeRename = typeof __test?.beforeRename === 'function' ? __test.beforeRename : undefined
+  const renameFile = typeof __test?.renameFile === 'function' ? __test.renameFile : renameSync
+
+  // One write lease per registry file, shared by every process through the
+  // lock root. Construct lazily so merely opening a missing registry for a read
+  // does not create directories. A caller (WP05 wiring) can inject the same
+  // createStoreLocks instance used for store leases; otherwise the file's own
+  // private lock root keeps sibling processes in one domain.
+  let writeLocks = locks
+  const transactionLocks = () => {
+    if (!writeLocks) {
+      writeLocks = createStoreLocks({
+        lockRoot: lockRoot ?? defaultRegistryLockRoot(target),
+        platform,
+        now,
+        logger,
+      })
+    }
+    return writeLocks
+  }
+  const withWriteLease = (fn) => transactionLocks().withRegistryWrite(target, fn)
 
   /** @type {import('./types.js').AccountRow[]} */
   let accounts = []
@@ -621,7 +665,9 @@ export function createAccountRegistry({
       } catch {
         // Best effort on platforms without POSIX modes.
       }
-      renameSync(temp, target)
+      // Test-only observation/fault point; production never supplies it.
+      if (beforeRename) beforeRename(temp, target)
+      renameFile(temp, target)
     } catch (error) {
       try {
         rmSync(temp, { force: true })
@@ -644,21 +690,45 @@ export function createAccountRegistry({
   }
 
   const mutate = (fn) =>
-    withRegistryLock(lockKey, () => {
-      load()
-      // A corrupt, future-version or unreadable file is read-only. Writing the
-      // normalized empty state over it would silently destroy every mapping;
-      // the caller must reset() (quarantine) first.
-      if (degraded) {
-        throw new AccountError(
-          ERROR_CODES.REGISTRY_DEGRADED,
-          'account registry is degraded; reset it before mutating',
-        )
-      }
-      const outcome = fn()
-      if (outcome.changed) save()
-      return outcome.value
-    })
+    withRegistryLock(lockKey, () =>
+      withWriteLease(() => {
+        // The lease spans the fresh reload, the caller's pure mutation and the
+        // unique-temp rename. A sibling process cannot load between our reload
+        // and our write, so concurrent upsert/remove/select cannot lose an
+        // update; the reload also catches bytes changed by a non-cooperating
+        // writer while we waited for admission.
+        load()
+        // A corrupt, future-version or unreadable file is read-only. Writing
+        // the normalized empty state over it would silently destroy every
+        // mapping; the caller must reset() (quarantine) first.
+        if (degraded) {
+          throw new AccountError(
+            ERROR_CODES.REGISTRY_DEGRADED,
+            'account registry is degraded; reset it before mutating',
+          )
+        }
+        let outcome
+        try {
+          outcome = fn()
+        } catch (error) {
+          // A rejected mutation must not leave a partly changed cache visible.
+          load()
+          throw error
+        }
+        if (outcome.changed) {
+          try {
+            save()
+          } catch (error) {
+            // The rename did not replace the target; resync the in-memory view
+            // with the bytes that are still on disk instead of serving an
+            // unpersisted row.
+            load()
+            throw error
+          }
+        }
+        return outcome.value
+      }),
+    )
 
   const validateId = (id) => {
     if (typeof id !== 'string') return undefined
@@ -669,8 +739,11 @@ export function createAccountRegistry({
 
   // Load eagerly, then migrate a version-absent file to the v1 envelope. The
   // migration is a mapping only: it never invents rows or touches CLI stores.
+  // The synchronous constructor cannot await the cross-process lease, so it
+  // only writes when the bytes it parsed are still the current bytes. Every
+  // later mutation re-reads and writes under the lease.
   load()
-  if (migrationNeeded && !degraded) save()
+  if (migrationNeeded && !degraded && currentSignature() === signature) save()
 
   return {
     /** Absolute registry path (host-only information; never send remotely). */
@@ -693,31 +766,33 @@ export function createAccountRegistry({
      * @returns {Promise<{ok: true, quarantined: boolean}>}
      */
     async reset() {
-      return withRegistryLock(lockKey, () => {
-        load()
-        let quarantined = false
-        if (existsSync(target)) {
-          const quarantine = `${target}.corrupt-${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
-          try {
-            renameSync(target, quarantine)
-            quarantined = true
-          } catch (error) {
-            throw new AccountError(
-              ERROR_CODES.REGISTRY_DEGRADED,
-              'could not quarantine the degraded registry',
-              { cause: error },
-            )
+      return withRegistryLock(lockKey, () =>
+        withWriteLease(() => {
+          load()
+          let quarantined = false
+          if (existsSync(target)) {
+            const quarantine = `${target}.corrupt-${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
+            try {
+              renameSync(target, quarantine)
+              quarantined = true
+            } catch (error) {
+              throw new AccountError(
+                ERROR_CODES.REGISTRY_DEGRADED,
+                'could not quarantine the degraded registry',
+                { cause: error },
+              )
+            }
           }
-        }
-        accounts = []
-        selection = {}
-        degraded = false
-        degradedReason = null
-        migrationNeeded = false
-        signature = 'missing'
-        save()
-        return { ok: true, quarantined }
-      })
+          accounts = []
+          selection = {}
+          degraded = false
+          degradedReason = null
+          migrationNeeded = false
+          signature = 'missing'
+          save()
+          return { ok: true, quarantined }
+        }),
+      )
     },
 
     /** Re-read from disk and return the full snapshot. */
