@@ -220,4 +220,49 @@ assertEqual(linked.status, 200, 'the setup link action is accepted')
 assertEqual(JSON.parse(linked.body).signedIn, true, 'an already signed-in link is reused')
 const unlinked = await call(action, { method: 'POST', token: view.actionToken, body: JSON.stringify({ provider: 'grok', action: 'unlink', link: 'grok-plan' }) })
 assertEqual(unlinked.status, 400, 'an unknown route cannot be unlinked')
+// 7. Route facts never copy link argv. An owner can put a flag/secret in a
+// route override; `/llm-cli/usage.json` readers must not see it.
+const routeSecret = 'route-override-secret-9d1f'
+const secretMount = mount({
+  dashboardToken: 's'.repeat(32),
+  providers: {
+    grok: false,
+    codex: false,
+    omp: false,
+    hermes: false,
+    opencode: {
+      bin: process.execPath,
+      statusArgs: ['-e', "console.log('OpenCode  Personal  stored')"],
+      readModels: () => [],
+      links: [{
+        id: 'secret-link',
+        label: 'Secret link',
+        provider: 'opencode',
+        kind: 'api-key',
+        default: true,
+        note: 'A test link with a secret argv.',
+        quota: 'opencode',
+        loginArgs: ['auth', 'login', 'opencode', '--token', routeSecret],
+        statusArgs: ['auth', 'list', '--token', routeSecret],
+      }],
+    },
+  },
+})
+const secretFacts = await secretMount.adapter.routeFacts()
+const secretRoute = secretFacts.find((route) => route.id === 'opencode')
+assertEqual(secretRoute.links?.[0]?.id, 'secret-link', 'route facts still expose the safe link fields')
+assert(!('loginArgs' in secretRoute.links[0]) && !('statusArgs' in secretRoute.links[0]), 'route facts omit link argv entirely')
+assert(!JSON.stringify(secretFacts).includes(routeSecret), 'route facts never echo a secret-bearing override')
+const usageJson = secretMount.webRoutes.find((route) => route.path === '/llm-cli/usage.json')
+assert(usageJson, 'the usage.json route is registered')
+const usageResponse = { status: 0, body: '', writeHead(code) { this.status = code }, end(value) { this.body = String(value) } }
+await usageJson.handler({
+  url: '/llm-cli/usage.json',
+  method: 'GET',
+  headers: {},
+  socket: { remoteAddress: '127.0.0.1' },
+}, usageResponse)
+assertEqual(usageResponse.status, 200, 'usage.json renders for a local reader')
+assert(!usageResponse.body.includes(routeSecret), 'usage.json never echoes a secret-bearing override')
+
 console.log('ok  provider-links.test')

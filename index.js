@@ -3626,6 +3626,7 @@ class CliAdapter {
     this.limitsCache = undefined
     this.routeFactsCache = undefined
     this.routeFactsPending = undefined
+    this.routeFactsEpoch = 0
     this.cliUsageCache = new Map()
     this.cliUsagePending = new Map()
     // A failed quota probe is cached for the same TTL as a successful one, so
@@ -4130,6 +4131,7 @@ class CliAdapter {
   }
 
   async readRouteFacts() {
+    const epoch = this.routeFactsEpoch
     const usage = new Map(this.ledger?.summary().providers.map((row) => [row.key, row]) ?? [])
     await this.loadOpencodeModelInfo()
     // Sign-in probes spawn a CLI each, and model listing may too. They are
@@ -4147,11 +4149,21 @@ class CliAdapter {
           // A test or host may provide only the single-link status surface.
           : await Promise.all(specs.map((spec) => this.signIn.status(id, spec.id).catch(() => ({ signedIn: null }))))
         : []
+      // The route-level answer is the CLI-level one, not "any curated link".
+      // That keeps main's behavior when Hermes is signed in through a provider
+      // that has no curated link.
+      const routeStatus = this.signIn && specs.length > 0
+        && typeof this.signIn.statuses === 'function'
+        && typeof this.signIn.status === 'function'
+        ? await this.signIn.status(id).catch(() => null)
+        : null
       const signedIn = route.signedInFromCatalog
         ? catalogSignedIn
-        : linkStatuses.length > 0
-          ? linkStatuses.some((status) => status.signedIn === true)
-          : null
+        : typeof routeStatus?.signedIn === 'boolean'
+          ? routeStatus.signedIn
+          : linkStatuses.length > 0
+            ? linkStatuses.some((status) => status.signedIn === true)
+            : null
       // No model filter is configured, so the route offers whatever the CLI
       // lists (listModels already falls back to the default model).
       const listedModels = configured.length > 0
@@ -4164,14 +4176,22 @@ class CliAdapter {
         signedIn,
         signInOptional: LOGIN[id]?.optional === true,
         links: specs.map((spec, index) => ({
-          ...spec,
+          id: spec.id,
+          label: spec.label,
+          provider: spec.provider,
+          kind: spec.kind,
+          optional: spec.optional,
+          default: spec.default,
+          note: spec.note,
+          quota: spec.quota,
+          readOnly: spec.readOnly,
+          manageNote: spec.manageNote,
           signedIn: typeof linkStatuses[index]?.signedIn === 'boolean'
             ? linkStatuses[index].signedIn
             : spec.default && route.signedInFromCatalog
               ? signedIn
               : null,
           error: linkStatuses[index]?.error ?? '',
-          quota: null,
         })),
         bin: Array.isArray(route.bin) ? route.bin[0] : route.bin,
         defaultModel: route.defaultModel,
@@ -4190,7 +4210,7 @@ class CliAdapter {
       }
     }))
     // Sign-in and model probes can take seconds; start the TTL after they finish.
-    this.routeFactsCache = { at: Date.now(), entries }
+    if (epoch === this.routeFactsEpoch) this.routeFactsCache = { at: Date.now(), entries }
     return entries
   }
 
@@ -4216,6 +4236,7 @@ class CliAdapter {
     this.quotaFailures.clear()
     this.routeFactsCache = undefined
     this.routeFactsPending = undefined
+    this.routeFactsEpoch += 1
     this.codexLimitsCache = undefined
     this.limitsCache = undefined
     this.listCache.clear()
@@ -5777,8 +5798,10 @@ const LOGIN = {
       {
         id: 'opencode-go',
         label: 'OpenCode Go / Go Plus',
-        // Go is be billed on the same OpenCode account; `opencode-go` is the
-        // key/env quota id, not a separate OAuth integration.
+        // Go is billed on the same OpenCode account; `opencode-go` is the
+        // key/env quota id, not a separate OAuth integration. There is no
+        // separate credential to unlink, so this link is read-only: removing it
+        // must never sign the Console account out.
         provider: 'opencode',
         kind: 'oauth',
         loginArgs: ['auth', 'login', 'opencode', '--method', 'device', '--standalone'],
@@ -5786,6 +5809,8 @@ const LOGIN = {
         statusArgs: ['auth', 'list'],
         signedInStdout: true,
         signedIn: opencodeProviderSignedIn('opencode'),
+        readOnly: true,
+        manageNote: 'Uses the OpenCode Console credential; manage it from OpenCode.',
         note: 'Go, Go Plus and Go Teams are plans on the same OpenCode account. Live Go quota needs a separate opencode-go API key; the device login alone cannot report it.',
         quota: 'opencode-go',
       },
@@ -6100,8 +6125,11 @@ function providerLinks(provider, route) {
     default: link.default === true,
     note: link.note,
     quota: link.quota,
+    readOnly: link.readOnly === true,
+    manageNote: link.manageNote,
     // The argv is public: it names a provider/method, never a secret. Tests and
-    // the setup view use it to prove which CLI flow a link runs.
+    // the setup view use it to prove which CLI flow a link runs. Route facts
+    // deliberately allowlist the fields above instead of spreading this spec.
     loginArgs: Array.isArray(link.loginArgs) ? [...link.loginArgs] : undefined,
     statusArgs: Array.isArray(link.statusArgs) ? [...link.statusArgs] : undefined,
   }))
@@ -6115,6 +6143,21 @@ function linkFor(provider, linkId, route) {
     return links.find((link) => link.default === true) ?? links[0]
   }
   return links.find((link) => link.id === linkId)
+}
+
+/** Two argv arrays describe the same CLI probe. */
+function sameArgv(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+  return left.every((value, index) => value === right[index])
+}
+
+/** Refuse to mutate a link whose credential belongs to another link. */
+function assertLinkWritable(provider, link) {
+  if (link?.readOnly !== true) return
+  throw new Error(
+    `llm-cli: "${provider}" link "${link.id}" is read-only. `
+    + (link.manageNote ?? 'Manage that credential from the CLI instead.'),
+  )
 }
 
 /**
@@ -6328,6 +6371,16 @@ class SignInManager {
     // One probe answers every link on a CLI; the snapshot is shared briefly.
     this.statusSnapshots = new Map()
     this.statusPending = new Map()
+    // The CLI-level (no-link) probe is separate when it differs from the
+    // per-link probe, as it does for Hermes (`status --full` vs `auth list`).
+    this.legacySnapshots = new Map()
+    this.legacyPending = new Map()
+    // A credential change bumps the epoch so a probe that started before the
+    // change cannot write its stale account back into the cache.
+    this.statusEpoch = 0
+    // Set by apply() to drop dashboard caches after a tool-driven credential
+    // change. The quota layer may replace this with a broader invalidation.
+    this.onCredentialsChanged = undefined
     this.ttlMs = Number.isFinite(config?.signInTtlMs) && config.signInTtlMs > 0 ? config.signInTtlMs : DEFAULT_SIGN_IN_TTL_MS
   }
 
@@ -6372,8 +6425,47 @@ class SignInManager {
 
   /** Drop a CLI's cached status snapshot after a sign-in or sign-out. */
   invalidateStatuses(provider) {
-    if (provider === undefined) this.statusSnapshots.clear()
-    else this.statusSnapshots.delete(provider)
+    // A probe already in flight belongs to the previous credential store. The
+    // epoch bump makes it discard its result instead of repopulating the cache.
+    this.statusEpoch += 1
+    if (provider === undefined) {
+      this.statusSnapshots.clear()
+      this.statusPending.clear()
+      this.legacySnapshots.clear()
+      this.legacyPending.clear()
+    } else {
+      this.statusSnapshots.delete(provider)
+      this.statusPending.delete(provider)
+      this.legacySnapshots.delete(provider)
+      this.legacyPending.delete(provider)
+    }
+  }
+
+  /** Tell the host that a credential changed (tool-driven sign-in or sign-out). */
+  notifyCredentialsChanged(provider) {
+    try {
+      this.onCredentialsChanged?.(provider)
+    } catch {
+      /* cache invalidation must never turn a completed credential change into an error */
+    }
+  }
+
+  /** The command the shared per-link snapshot runs. */
+  statusProbeArgs(provider) {
+    const route = this.config.providers[provider]
+    const login = LOGIN[provider]
+    const probe = PROVIDER_STATUS_PROBES[provider]
+    const links = routeLinks(provider, route)
+    return Array.isArray(route?.statusArgs)
+      ? route.statusArgs
+      : probe?.args ?? links[0]?.statusArgs ?? login?.statusArgs
+  }
+
+  /** The command and predicate main used for the CLI-level (no-link) answer. */
+  legacyProbeArgs(provider) {
+    const route = this.config.providers[provider]
+    const login = LOGIN[provider]
+    return Array.isArray(route?.statusArgs) ? route.statusArgs : login?.statusArgs
   }
 
   /** One status probe per CLI, coalesced and cached for a few seconds. */
@@ -6382,7 +6474,8 @@ class SignInManager {
     if (cached && Date.now() - cached.at < LINK_STATUS_TTL_MS) return cached
     const pending = this.statusPending.get(provider)
     if (pending) return pending
-    const run = this.readStatusSnapshot(provider)
+    const epoch = this.statusEpoch
+    const run = this.readStatusSnapshot(provider, epoch)
     this.statusPending.set(provider, run)
     try {
       return await run
@@ -6391,7 +6484,43 @@ class SignInManager {
     }
   }
 
-  async readStatusSnapshot(provider) {
+  /** The CLI-level snapshot when it needs a command the per-link probe does not run. */
+  async legacySnapshot(provider) {
+    const cached = this.legacySnapshots.get(provider)
+    if (cached && Date.now() - cached.at < LINK_STATUS_TTL_MS) return cached
+    const pending = this.legacyPending.get(provider)
+    if (pending) return pending
+    const epoch = this.statusEpoch
+    const run = this.readLegacySnapshot(provider, epoch)
+    this.legacyPending.set(provider, run)
+    try {
+      return await run
+    } finally {
+      if (this.legacyPending.get(provider) === run) this.legacyPending.delete(provider)
+    }
+  }
+
+  async readLegacySnapshot(provider, epoch) {
+    const route = this.config.providers[provider]
+    const login = LOGIN[provider]
+    const args = this.legacyProbeArgs(provider)
+    const { code, stdout, stderr } = await runCapture(route, args, {
+      cwd: this.config.cwd,
+      timeoutMs: 30000,
+      env: probeEnv(),
+    }).catch(() => ({ code: null, stdout: '', stderr: '' }))
+    const text = `${stdout}\n${stderr}`
+    const predicate = route?.signedIn ?? login?.signedIn
+    const stdoutOnly = (route?.signedInStdout ?? login?.signedInStdout) === true
+    const signedIn = code === 0
+      && typeof predicate === 'function'
+      && predicate(stdoutOnly ? stdout : text)
+    const snapshot = { at: Date.now(), code, stdout, text, signedIn: !!signedIn }
+    if (epoch === this.statusEpoch) this.legacySnapshots.set(provider, snapshot)
+    return snapshot
+  }
+
+  async readStatusSnapshot(provider, epoch) {
     const route = this.config.providers[provider]
     const login = LOGIN[provider]
     const links = routeLinks(provider, route)
@@ -6416,9 +6545,7 @@ class SignInManager {
     const routeOverride = Array.isArray(route?.statusArgs)
       || typeof route?.signedIn === 'function'
       || route?.signedInStdout !== undefined
-    const args = Array.isArray(route?.statusArgs)
-      ? route.statusArgs
-      : probe?.args ?? links[0]?.statusArgs ?? login?.statusArgs
+    const args = this.statusProbeArgs(provider)
     const { code, stdout, stderr } = await runCapture(route, args, {
       cwd: this.config.cwd,
       timeoutMs: 30000,
@@ -6431,7 +6558,7 @@ class SignInManager {
       const linkRoute = this.routeFor(provider, link.id)
       let signedIn = false
       if (direct) {
-        signedIn = direct.has(normalizeProviderTarget(link.provider))
+        signedIn = code === 0 && direct.has(normalizeProviderTarget(link.provider))
         // A link may accept an alias provider id (for example xai/xai-oauth).
         if (!signedIn && code === 0 && typeof linkRoute.signedIn === 'function') {
           signedIn = linkRoute.signedIn(linkRoute.signedInStdout ? stdout : text)
@@ -6455,7 +6582,8 @@ class SignInManager {
       || (typeof legacyPredicate === 'function' && legacyPredicate(legacyStdout ? stdout : text))
     )
     const snapshot = { at: Date.now(), code, stdout, text, legacySignedIn, statuses }
-    this.statusSnapshots.set(provider, snapshot)
+    // Only a probe that ran against the current credential store may cache.
+    if (epoch === this.statusEpoch) this.statusSnapshots.set(provider, snapshot)
     return snapshot
   }
 
@@ -6477,15 +6605,23 @@ class SignInManager {
     if (this.setup && !this.setup.status(provider).installed) {
       return { signedIn: false, text: 'CLI not installed', link: link?.id, error: '' }
     }
-    const snapshot = await this.statusSnapshot(provider)
     if (linkId === undefined) {
+      // Preserve main's CLI-level answer. Most CLIs can reuse the per-link
+      // snapshot, but Hermes' no-link answer is `status --full` with the
+      // display-name predicate, which also sees credentials for providers that
+      // have no curated link.
+      const shared = sameArgv(this.statusProbeArgs(provider), this.legacyProbeArgs(provider))
+      const snapshot = shared
+        ? await this.statusSnapshot(provider)
+        : await this.legacySnapshot(provider)
       return {
-        signedIn: snapshot.legacySignedIn,
+        signedIn: shared ? snapshot.legacySignedIn : snapshot.signedIn,
         text: snapshot.text.trim(),
         error: this.failures.get(signInKey(provider, linkId, route)) ?? '',
         link: link?.id,
       }
     }
+    const snapshot = await this.statusSnapshot(provider)
     const entry = snapshot.statuses.get(link?.id)
       ?? { signedIn: false, text: snapshot.text.trim(), error: '' }
     return { signedIn: entry.signedIn, text: entry.text, error: entry.error, link: link?.id }
@@ -6498,6 +6634,7 @@ class SignInManager {
    */
   async signOut(provider, linkId) {
     const { route, logout, logoutArgs, link } = this.routeFor(provider, linkId)
+    assertLinkWritable(provider, link)
     if (typeof logout !== 'function' && !logoutArgs) {
       throw new Error(`llm-cli: no sign-out is known for provider "${provider}"${linkId ? ` link "${linkId}"` : ''}`)
     }
@@ -6530,6 +6667,7 @@ class SignInManager {
     }
     this.failures.delete(signInKey(provider, linkId, route))
     this.invalidateStatuses(provider)
+    this.notifyCredentialsChanged(provider)
     const status = await this.status(provider, linkId)
     return { ...result, signedIn: status.signedIn, link: link?.id ?? linkId }
   }
@@ -6544,9 +6682,12 @@ class SignInManager {
       linkId = undefined
     }
     if (signal?.aborted) throw new Error('llm-cli: sign-in was aborted')
+    const { route, loginArgs, note, link } = this.routeFor(provider, linkId)
+    // A read-only link has no credential of its own. Refuse before ensure() so
+    // a local attempt cannot install a CLI just to fail on the shared account.
+    assertLinkWritable(provider, link)
     await this.setup?.ensure(provider)
     if (signal?.aborted) throw new Error('llm-cli: sign-in was aborted')
-    const { route, loginArgs, note, link } = this.routeFor(provider, linkId)
     const key = signInKey(provider, linkId, route)
     const existing = this.pending.get(key)
     if (existing) {
@@ -6657,6 +6798,7 @@ class SignInManager {
     clearTimeout(entry.timer)
     if (entry.child.exitCode === null) killProcessTree(entry.child)
     this.invalidateStatuses(provider)
+    this.notifyCredentialsChanged(provider)
     const status = await this.status(provider, linkId)
     return { pending: false, signedIn: status.signedIn, output: result.text.trim().slice(0, 600), code: result.code, link: entry.link }
   }
@@ -8463,6 +8605,9 @@ export function apply(ctx, config) {
     })
   }
   const adapter = new CliAdapter(ctx, normalized, manager, ledger)
+  // A tool-driven sign-out or settled sign-in changes the credential store
+  // outside the setup endpoint; drop the cached dashboard answers with it.
+  manager.onCredentialsChanged = () => adapter.invalidateCaches()
   const unregister = ctx.llm.registerAdapter(routeNames, adapter)
   if (typeof unregister === 'function') ctx.effect?.(() => unregister)
   ctx.inject(['sessions'], (child) => {
@@ -8612,6 +8757,14 @@ export function apply(ctx, config) {
             // Credential actions are safe for a remote owner holding the
             // dashboard token; installing a binary stays on the host.
             if (!local && !['signin', 'signout', 'link', 'unlink', 'status', 'cancel'].includes(body.action)) { reply(403, { error: 'Install actions run on the host only' }); return }
+            // `link`/`signin` call ensure(), which installs by default. A remote
+            // request must never turn that into a host-side install.
+            if (!local && (body.action === 'signin' || body.action === 'link')
+              && normalized.autoInstall !== false
+              && !setup.status(provider).installed) {
+              reply(409, { error: `Install the ${provider} CLI on the host first; remote link/sign-in cannot install it` })
+              return
+            }
             let result
             if (body.action === 'install') result = await setup.ensure(provider, { manual: true })
             else if (body.action === 'cancel') result = { cancelled: manager.cancel(provider, link) }

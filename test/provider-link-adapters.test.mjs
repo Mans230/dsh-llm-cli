@@ -3,11 +3,12 @@
  * link-specific status, and sign-out that removes only the named provider.
  * Stub CLIs own the fake credential store; no real CLI or account is used.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SignInManager, providerLinks } from '../index.js'
+import { mount } from './_harness.mjs'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -99,6 +100,9 @@ try {
   assertEqual(opencode['opencode-go'].kind, 'oauth', 'OpenCode Go uses the OpenCode device login')
   assertEqual(opencode['opencode-go'].loginArgs, ['auth', 'login', 'opencode', '--method', 'device', '--standalone'], 'OpenCode Go uses auth login opencode --method device')
   assertEqual(opencode['opencode-go'].quota, 'opencode-go', 'OpenCode Go keeps the opencode-go quota id')
+  assertEqual(opencode['opencode-go'].readOnly, true, 'OpenCode Go is read-only because it shares the Console credential')
+  assertMatch(opencode['opencode-go'].manageNote ?? '', /OpenCode Console credential.*manage it from OpenCode/, 'the read-only link explains where to manage the credential')
+  assertEqual(opencode['opencode-console'].readOnly, false, 'the Console link stays writable')
   assertEqual(opencode['codex-plan'].provider, 'openai', 'OpenCode Codex uses the openai provider')
   const codexMethod = opencode['codex-plan'].loginArgs[opencode['codex-plan'].loginArgs.indexOf('--method') + 1]
   assertEqual(codexMethod, 'chatgpt-headless', 'OpenCode Codex uses the headless ChatGPT method')
@@ -168,11 +172,14 @@ try {
     },
   }
   const opencodeManager = managerFor('opencode', opencodeState, opencodeStateFile, opencodeLog)
+  let credentialChanges = 0
+  opencodeManager.onCredentialsChanged = () => { credentialChanges += 1 }
   writeFileSync(opencodeLog, '')
   assertEqual((await opencodeManager.status('opencode', 'opencode-go')).signedIn, true, 'OpenCode Go starts signed in')
   assertEqual((await opencodeManager.status('opencode', 'codex-plan')).signedIn, true, 'OpenCode Codex starts signed in')
   const codexSignedOut = await opencodeManager.signOut('opencode', 'codex-plan')
   assertEqual(codexSignedOut.removed, 1, 'only the OpenCode Codex credential is removed')
+  assertEqual(credentialChanges, 1, 'a completed sign-out notifies the host of the credential change')
   const opencodeLogouts = calls(opencodeLog)
     .filter((entry) => entry.argv?.[0] === 'auth' && entry.argv?.[1] === 'logout')
     .map((entry) => entry.argv)
@@ -184,10 +191,22 @@ try {
   assertEqual((await opencodeManager.status('opencode', 'opencode-go')).signedIn, true, 'the Go plan stays signed in')
   assertEqual((await opencodeManager.status('opencode', 'claude-api')).signedIn, true, 'the Claude API-key link stays signed in')
 
-  // Go and Console share the OpenCode account, so signing out one removes it.
-  assertEqual((await opencodeManager.signOut('opencode', 'opencode-go')).removed, 1, 'the shared OpenCode account is removed once')
-  assertEqual((await opencodeManager.status('opencode', 'opencode-go')).signedIn, false, 'the Go link reports signed out')
-  assertEqual((await opencodeManager.status('opencode', 'opencode-console')).signedIn, false, 'the Console link shares that account')
+  // Go has no credential of its own: unlink must never remove the Console row.
+  const beforeGo = readJson(opencodeStateFile).opencode.rows.map((row) => row.target).sort()
+  let goUnlinkError
+  try { await opencodeManager.signOut('opencode', 'opencode-go') } catch (error) { goUnlinkError = error.message }
+  assertMatch(goUnlinkError ?? '', /read-only.*OpenCode Console credential/i, 'unlinking OpenCode Go is refused')
+  assertEqual(credentialChanges, 1, 'a refused unlink does not report a credential change')
+  assertEqual(readJson(opencodeStateFile).opencode.rows.map((row) => row.target).sort(), beforeGo, 'a refused Go unlink leaves every OpenCode row intact')
+  assert(!calls(opencodeLog).some((entry) => entry.argv?.[0] === 'auth' && entry.argv?.[1] === 'logout' && entry.argv.includes('OpenCode')), 'no Go unlink is ever sent to the Console credential')
+  assertEqual((await opencodeManager.status('opencode', 'opencode-go')).signedIn, true, 'the Go link still reflects the Console account')
+  assertEqual((await opencodeManager.status('opencode', 'opencode-console')).signedIn, true, 'the Console credential survives a Go unlink')
+
+  // Likewise, linking Go must not start the shared Console device login.
+  let goLinkError
+  try { await opencodeManager.start('opencode', 'opencode-go') } catch (error) { goLinkError = error.message }
+  assertMatch(goLinkError ?? '', /read-only/i, 'linking OpenCode Go is refused')
+  assert(!calls(opencodeLog).some((entry) => entry.argv?.[0] === 'auth' && entry.argv?.[1] === 'login'), 'a refused Go link starts no OpenCode login')
 
   // With no link named, the legacy route sign-out still clears the CLI store.
   const legacyOpenCode = managerFor('opencode', opencodeState, opencodeStateFile, opencodeLog)
@@ -279,6 +298,77 @@ try {
   assert(readJson(ompStateFile).omp.accounts['openai-codex'], 'the Codex credential survives')
   assertEqual((await ompManager.status('omp', 'claude-plan')).signedIn, false, 'the Claude link reports signed out')
   assertEqual((await ompManager.status('omp', 'codex-plan')).signedIn, true, 'the Codex link stays signed in')
+
+  // 5. Hermes no-link status keeps main's `status --full` answer, even when the
+  // signed-in provider has no curated link. Per-link status still uses auth list.
+  const legacyStateFile = join(dir, 'hermes-legacy-state.json')
+  const legacyLog = join(dir, 'hermes-legacy-calls.jsonl')
+  const legacyManager = managerFor('hermes', {
+    hermes: {
+      rows: [{ provider: 'qwen', id: 'qw99zz', label: 'me@example.com', type: 'oauth' }],
+      statuses: { qwen: 'logged in' },
+    },
+  }, legacyStateFile, legacyLog)
+  writeFileSync(legacyLog, '')
+  assertEqual((await legacyManager.status('hermes')).signedIn, true, 'a non-curated Hermes provider still reads signed in at the CLI level')
+  assert(calls(legacyLog).some((entry) => entry.argv?.[0] === 'status' && entry.argv?.includes('--full')), 'the no-link Hermes answer uses status --full')
+  const legacyLinks = await legacyManager.statuses('hermes')
+  assertEqual(legacyLinks.every((status) => status.signedIn === false), true, 'no curated link claims the Qwen credential')
+  assertEqual((await legacyManager.status('hermes')).signedIn, true, 'the CLI-level answer survives a per-link probe')
+
+  // Route facts carry the same CLI-level answer rather than "any curated link".
+  // A tiny wrapper keeps the stub's argv in its launch prefix, because the
+  // normalized route intentionally drops a configured `binArgs`.
+  const factStub = join(dir, 'hermes-facts-stub.mjs')
+  writeFileSync(factStub, `const args = process.argv.slice(2)
+if (args[0] === 'status') console.log('  Qwen OAuth  \\u2713 logged in')
+else if (args[0] === 'auth' && args[1] === 'list') console.log('qwen (1 credentials):\\n  #1  me@example.com  oauth  id=qw99zz  priority=0  manual')
+`)
+  const factWrapper = join(dir, process.platform === 'win32' ? 'hermes-facts.cmd' : 'hermes-facts.sh')
+  writeFileSync(
+    factWrapper,
+    process.platform === 'win32'
+      ? `@echo off\r\n"${process.execPath}" "${factStub}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${factStub}" "$@"\n`,
+    process.platform === 'win32' ? undefined : { mode: 0o755 },
+  )
+  const factMount = mount({ providers: { hermes: {
+    bin: factWrapper,
+    configPath: join(dir, 'hermes-facts-missing.yml'),
+    readModels: () => [],
+  } } })
+  const hermesFacts = (await factMount.adapter.routeFacts()).find((route) => route.id === 'hermes')
+  assertEqual(hermesFacts.signedIn, true, 'route facts report a non-curated Hermes account as signed in')
+  assertEqual(hermesFacts.links.every((link) => link.signedIn === false), true, 'route facts keep per-link status honest')
+
+  // 6. A credential change invalidates a status probe that is already in flight,
+  // so the next paint cannot read the previous account from the cache.
+  const slowStub = join(dir, 'slow-status.mjs')
+  const slowStateFile = join(dir, 'slow-status-state.json')
+  const slowStarted = join(dir, 'slow-status-started')
+  writeFileSync(slowStub, `import { readFileSync, writeFileSync } from 'node:fs'
+const [stateFile, startedFile] = process.argv.slice(2)
+const state = JSON.parse(readFileSync(stateFile, 'utf8'))
+writeFileSync(startedFile, '1')
+await new Promise((resolve) => setTimeout(resolve, 250))
+process.stdout.write(state.signedIn ? 'OpenCode  Personal  stored\\n' : 'No integrations\\n')
+`)
+  writeFileSync(slowStateFile, JSON.stringify({ signedIn: true }))
+  const slow = new SignInManager({ cwd: here, providers: {
+    opencode: { bin: process.execPath, binArgs: [slowStub, slowStateFile, slowStarted] },
+  } })
+  const inFlight = slow.statuses('opencode')
+  for (let attempt = 0; attempt < 100 && !existsSync(slowStarted); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert(existsSync(slowStarted), 'the slow status probe started')
+  writeFileSync(slowStateFile, JSON.stringify({ signedIn: false }))
+  slow.invalidateStatuses('opencode')
+  const stale = await inFlight
+  assertEqual(stale[0].signedIn, true, 'the probe in flight still answers the caller that started it')
+  assertEqual(slow.statusSnapshots.has('opencode'), false, 'a stale probe cannot repopulate the status cache')
+  const fresh = await slow.statuses('opencode')
+  assertEqual(fresh[0].signedIn, false, 'the next probe reads the new credential store')
 
   console.log('ok  provider-link-adapters.test')
 } finally {

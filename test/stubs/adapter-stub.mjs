@@ -72,6 +72,32 @@ function printHermesList(state, provider) {
   }
 }
 
+const HERMES_DISPLAY = {
+  'openai-codex': 'OpenAI Codex',
+  anthropic: 'Anthropic',
+  nous: 'Nous Portal',
+  openrouter: 'OpenRouter',
+  'opencode-go': 'OpenCode Go',
+  qwen: 'Qwen OAuth',
+  minimax: 'MiniMax OAuth',
+  deepseek: 'DeepSeek',
+  xai: 'xAI / Grok',
+}
+
+/** `hermes status --full`: one ✓/✗ row per provider, including uncurated ones. */
+function printHermesStatus(state) {
+  if (typeof state?.hermes?.fullStatus === 'string') {
+    process.stdout.write(state.hermes.fullStatus)
+    return
+  }
+  for (const row of hermesRows(state)) {
+    const label = HERMES_DISPLAY[row.provider] ?? row.provider
+    const text = state.hermes.statuses?.[row.provider] ?? 'logged in'
+    const mark = /expired|logged out|invalid|error|revoked/i.test(text) ? '✗' : '✓'
+    process.stdout.write(`  ${label}  ${mark} ${mark === '✓' ? text : `not ${text}`}\n`)
+  }
+}
+
 function ompModels(state) {
   const models = []
   for (const [provider, ids] of Object.entries(state?.ompModels ?? {})) {
@@ -112,6 +138,10 @@ if (cmd === '--mode' && args[1] === 'rpc') {
   })
 } else {
   record({ argv: args })
+  if (cmd === 'status' && (args[1] === '--full' || args.length === 1)) {
+    printHermesStatus(readState())
+    process.exit(0)
+  }
   if (cmd === 'auth' && args[1] === 'list') {
     const state = readState()
     if (state.hermes) printHermesList(state, args[2])
