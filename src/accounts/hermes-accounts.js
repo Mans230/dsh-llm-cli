@@ -30,6 +30,15 @@ const MAX_OUTPUT_BYTES = 512 * 1024
 const MAX_PROFILE_LENGTH = 200
 const MAX_SOURCE_LENGTH = 200
 
+/**
+ * The DSH registry's `AccountSource` is not the Hermes pool source. Every row
+ * this adapter reads from `auth list` is discovered by DSH, even when Hermes
+ * itself seeded it from `.env` or the user added it manually inside Hermes.
+ * Keep the raw Hermes value in `poolSource` and persist this value in
+ * `AccountRow.source` if a caller promotes a display row into the registry.
+ */
+const REGISTRY_SOURCE = 'discovered'
+
 /** Internal status forms documented by Hermes research §2.1. */
 const FORM = Object.freeze({
   ready: 'ready',
@@ -89,6 +98,29 @@ function normalizeProfile(value) {
   return { profile: text }
 }
 
+/**
+ * Read one environment variable case-insensitively on Windows, matching the
+ * way the child environment is scrubbed.
+ */
+function envValueFor(env, name, platform) {
+  const wanted = platform === 'win32' ? name.toUpperCase() : name
+  for (const key of Object.keys(env)) {
+    const candidate = platform === 'win32' ? key.toUpperCase() : key
+    if (candidate === wanted) return env[key]
+  }
+  return undefined
+}
+
+/**
+ * A valid ambient `HERMES_PROFILE` is the last-resort profile fallback when
+ * neither the route nor the factory names one. An invalid ambient value is
+ * ignored (and still removed from the child environment) rather than becoming
+ * an argv flag.
+ */
+function ambientProfileFrom(env, platform) {
+  return normalizeProfile(envValueFor(env, PROFILE_ENV_NAME, platform))
+}
+
 /** The route profile wins over the factory default, exactly once. */
 function profileFrom(route, fallback) {
   if (isPlainObject(route) && typeof route.profile === 'string' && route.profile.trim() !== '') {
@@ -99,8 +131,9 @@ function profileFrom(route, fallback) {
 
 /**
  * A clean probe environment: the injected base env is copied, an ambient
- * `HERMES_PROFILE` is removed so the explicit `-p` is authoritative, and
- * Python's stdio encoding is forced to UTF-8 because Hermes prints `\u2190`.
+ * `HERMES_PROFILE` is removed so the explicit `-p` is authoritative (the
+ * factory captures a valid ambient value as its last fallback), and Python's
+ * stdio encoding is forced to UTF-8 because Hermes prints `\u2190`.
  * `HERMES_HOME` is deliberately preserved: it is the install's credential
  * root, not a profile selector.
  */
@@ -130,11 +163,39 @@ function stdoutOf(result) {
   throw parseChanged()
 }
 
-/** A process result with an explicit `code` must have a real exit status. */
+/** stderr is diagnostic only; it is never used as a row source. */
+function stderrOf(result) {
+  if (!isPlainObject(result)) return ''
+  const stderr = result.stderr
+  if (typeof stderr === 'string') return stderr
+  if (Buffer.isBuffer(stderr)) return stderr.toString('utf8')
+  if (stderr instanceof Uint8Array) return Buffer.from(stderr).toString('utf8')
+  return ''
+}
+
+/** A bounded, redacted stderr/repair line for a failed CLI exit. */
+function repairLineOf(result) {
+  return redactAccountText(stderrOf(result), { maxLength: 300 })
+}
+
+/** The user-facing failure copy for a non-zero (or malformed) exit. */
+function exitFailureOf(result) {
+  const repair = repairLineOf(result)
+  return repair === '' ? 'Hermes auth list failed' : `Hermes auth list failed: ${repair}`
+}
+
+/**
+ * A process result with an explicit `code` must have a real exit status.
+ * `null` is the runner's "killed" signal (normally its own timeout); a
+ * non-null, non-integer code is a malformed capture.
+ *
+ * @returns {number|null|undefined}
+ */
 function exitCodeOf(result) {
   if (!isPlainObject(result)) return 0
   if (!Object.hasOwn(result, 'code')) return 0
-  return Number.isInteger(result.code) ? result.code : null
+  if (Number.isInteger(result.code)) return result.code
+  return result.code === null ? null : undefined
 }
 
 /** Map the CLI's auth_type token onto the S0 `AUTH_TYPES` vocabulary. */
@@ -148,13 +209,16 @@ function authTypeOf(token) {
   return 'unknown'
 }
 
-/** A stable, display-safe source class. The raw source is still kept. */
+/** A stable, display-safe source class. The raw source is kept in poolSource. */
 function sourceKindOf(source) {
   if (/^env:/i.test(source)) return 'env'
   if (/^config:/i.test(source)) return 'config'
-  if (/^manual(?::|$)/i.test(source)) return 'manual'
+  // `manual:hermes_pkce` is a Hermes-owned OAuth PKCE source. Check it before
+  // the generic `manual:` prefix so the PKCE origin is not flattened to manual.
+  if (/^(?:manual:)?(?:hermes_)?pkce\b/i.test(source)) return 'pkce'
   if (/^(?:claude_code|borrowed|external)/i.test(source)) return 'external'
-  if (/^(?:device_code|hermes_pkce|pkce|oauth)/i.test(source)) return 'oauth'
+  if (/^(?:device_code|oauth)/i.test(source)) return 'oauth'
+  if (/^manual(?::|$)/i.test(source)) return 'manual'
   return 'unknown'
 }
 
@@ -183,10 +247,9 @@ function accountStatusOf(form, authType) {
     case FORM.ready:
       return authType === 'api_key' || authType === 'env' ? 'api-key' : 'signed-in'
     case FORM.rateLimited:
+      return 'limited'
     case FORM.authFailed:
-      // S0 has no `limited` state. Both forms mean the credential cannot be
-      // used until the window resets / it is re-authenticated; keep the exact
-      // form in `state` and a fixed, non-secret detail.
+      // The credential is no longer usable until it is re-authenticated.
       return 'expired'
     case FORM.signedOut:
       return 'signed-out'
@@ -249,15 +312,15 @@ function parseRow(line, providerId) {
 
   const labelAndType = /^(.*?)\s+([^\s]+)\s*$/s.exec(prefix)
   if (!labelAndType) throw parseChanged()
-  const label = cleanLabel(labelAndType[1])
+  const label = cleanLabel(redactAccountText(labelAndType[1], { maxLength: 200 }))
   if (!label) throw parseChanged()
   const authType = authTypeOf(labelAndType[2])
 
   const sourceAndStatus = /^(\S+)(?:\s+(.*))?$/s.exec(suffix)
   if (!sourceAndStatus) throw parseChanged()
   const sourceRaw = sourceAndStatus[1]
-  const source = redactAccountText(sourceRaw, { maxLength: MAX_SOURCE_LENGTH })
-  if (source === '') throw parseChanged()
+  const poolSource = redactAccountText(sourceRaw, { maxLength: MAX_SOURCE_LENGTH })
+  if (poolSource === '') throw parseChanged()
   const form = statusFormOf(sourceAndStatus[2] ?? '')
 
   return {
@@ -267,7 +330,7 @@ function parseRow(line, providerId) {
     label,
     authType,
     priority,
-    source,
+    poolSource,
     sourceKind: sourceKindOf(sourceRaw),
     state: form,
     status: accountStatusOf(form, authType),
@@ -400,8 +463,9 @@ function rowView(row, profile, selected) {
     providerId: row.providerId,
     entryId: row.entryId,
     priority: row.priority,
-    source: row.source,
+    poolSource: row.poolSource,
     sourceKind: row.sourceKind,
+    registrySource: REGISTRY_SOURCE,
     state: row.state,
     nextUp: row.nextUp === true,
     binding,
@@ -568,6 +632,12 @@ export function createHermesAccounts({
   const platform = process.platform
   const factoryProfile = normalizeProfile(profile)
   if (factoryProfile.invalid) throw new TypeError('Hermes profile must be a non-empty, non-flag string')
+  // Precedence: route profile > factory profile > valid ambient HERMES_PROFILE
+  // > the CLI's root profile. An invalid ambient value is ignored; it is still
+  // removed from the child env and never becomes an argv flag.
+  const ambientProfile = ambientProfileFrom(baseEnv, platform)
+  const fallbackProfile = factoryProfile.profile
+    ?? (ambientProfile.invalid ? undefined : ambientProfile.profile)
   const probeEnv = probeEnvFor(baseEnv, platform)
   const clock = typeof now === 'function' ? now : Date.now
 
@@ -638,8 +708,17 @@ export function createHermesAccounts({
       if (result === TIMEOUT || timedOut) return { kind: 'timeout' }
       return { kind: 'ok', result }
     } catch (error) {
-      if (cancelled || signal?.aborted || error?.name === 'AbortError') return { kind: 'cancelled' }
-      if (timedOut) return { kind: 'timeout' }
+      // Caller cancellation always wins. A runner-owned abort (its own
+      // deadline killed the child) is a timeout, not a caller cancellation.
+      if (cancelled || signal?.aborted) return { kind: 'cancelled' }
+      if (
+        timedOut ||
+        error?.name === 'AbortError' ||
+        error?.name === 'TimeoutError' ||
+        error?.code === ERROR_CODES.TIMEOUT
+      ) {
+        return { kind: 'timeout' }
+      }
       const code = typeof error?.code === 'string' && Object.hasOwn(ERROR_CODES, error.code)
         ? error.code
         : error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
@@ -662,7 +741,7 @@ export function createHermesAccounts({
     const args = listInput(input, extra)
     const checkedAt = clock()
     const route = args.route
-    const profileResult = profileFrom(route, factoryProfile.profile)
+    const profileResult = profileFrom(route, fallbackProfile)
     if (profileResult.invalid) {
       return errorResult(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
     }
@@ -682,8 +761,14 @@ export function createHermesAccounts({
     }
 
     const exitCode = exitCodeOf(captured.result)
-    if (exitCode === null || exitCode !== 0) {
-      return errorResult(ERROR_CODES.SPAWN_FAILED, 'Hermes auth list failed', checkedAt)
+    if (exitCode === null) {
+      if (args.signal?.aborted) {
+        return errorResult(ERROR_CODES.CANCELLED, 'Hermes account listing was cancelled', checkedAt)
+      }
+      return errorResult(ERROR_CODES.TIMEOUT, 'Hermes auth list timed out', checkedAt)
+    }
+    if (exitCode !== 0) {
+      return errorResult(ERROR_CODES.SPAWN_FAILED, exitFailureOf(captured.result), checkedAt)
     }
 
     let parsed
@@ -747,7 +832,7 @@ export function createHermesAccounts({
       )
     }
 
-    const profileResult = profileFrom(args.route, factoryProfile.profile)
+    const profileResult = profileFrom(args.route, fallbackProfile)
     if (profileResult.invalid) {
       return statusFailure(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
     }
@@ -786,8 +871,14 @@ export function createHermesAccounts({
     }
 
     const exitCode = exitCodeOf(captured.result)
-    if (exitCode === null || exitCode !== 0) {
-      return statusFailure(ERROR_CODES.SPAWN_FAILED, 'Hermes auth list failed', checkedAt)
+    if (exitCode === null) {
+      if (args.signal?.aborted) {
+        return statusFailure(ERROR_CODES.CANCELLED, 'Hermes account status was cancelled', checkedAt)
+      }
+      return statusFailure(ERROR_CODES.TIMEOUT, 'Hermes account status timed out', checkedAt)
+    }
+    if (exitCode !== 0) {
+      return statusFailure(ERROR_CODES.SPAWN_FAILED, exitFailureOf(captured.result), checkedAt)
     }
 
     let parsed
@@ -853,6 +944,10 @@ export function createHermesAccounts({
     }
   }
 
+  // Authority note: PROVIDERS.hermes.capabilities describes the eventual
+  // provider surface (add: 'pty', use: 'priority', remove/reAuth: true). This
+  // read-only build is authoritative for the current adapter and deliberately
+  // narrows add/use/remove/reAuth/deleteData to false until that slice lands.
   const capabilities = Object.freeze({
     list: true,
     status: true,

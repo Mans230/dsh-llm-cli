@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, assertEqual, assertMatch } from './_assert.mjs'
+import { projectAccountView } from '../src/accounts/adapter.js'
 import { ACCOUNT_STATUS } from '../src/accounts/types.js'
 import { createHermesAccounts } from '../src/accounts/hermes-accounts.js'
 
@@ -155,8 +156,10 @@ function adapterFor(source, options = {}) {
   assertEqual(work.status, 'api-key', 'a healthy API key maps to api-key')
   assertEqual(work.state, 'ready', 'the internal state keeps the parsed form')
   assertEqual(work.priority, 0, 'priority is parsed as a number')
-  assertEqual(work.source, 'manual', 'the manual source is parsed')
+  assertEqual(work.poolSource, 'manual', 'the Hermes pool source is parsed')
   assertEqual(work.sourceKind, 'manual', 'the source class is manual')
+  assertEqual(work.registrySource, 'discovered', 'a CLI row is discovered by the DSH registry')
+  assert(!Object.hasOwn(work, 'source'), 'the Hermes pool source is not confused with AccountSource')
   assertEqual(work.index, 1, 'the 1-based index is display-only metadata')
   assertEqual(work.nextUp, true, 'the arrow marks the transient next-up row')
   assertEqual(work.selected, false, 'next-up is not a registry selection')
@@ -171,7 +174,7 @@ function adapterFor(source, options = {}) {
 
   const env = byId(result, 'hermes:anthropic:4bb9c1')
   assertEqual(env.label, 'ANTHROPIC_API_KEY', 'the env row label is the variable name')
-  assertEqual(env.source, 'env:ANTHROPIC_API_KEY', 'the env source names the variable, never its value')
+  assertEqual(env.poolSource, 'env:ANTHROPIC_API_KEY', 'the env pool source names the variable, never its value')
   assertEqual(env.sourceKind, 'env', 'the source class is env')
   assertEqual(env.authType, 'api_key', 'an env-seeded key is an API-key credential')
   assertEqual(env.status, 'api-key', 'an env-seeded key is api-key')
@@ -181,10 +184,10 @@ function adapterFor(source, options = {}) {
   const limited = byId(result, 'hermes:anthropic:7a2b1c')
   assertEqual(limited.label, 'Claude Max', 'multi-word labels are not split on whitespace')
   assertEqual(limited.authType, 'oauth', 'oauth maps to the S0 auth type')
-  assertEqual(limited.status, 'expired', 'a rate-limited row maps out of the healthy set')
+  assertEqual(limited.status, 'limited', 'a rate-limited row maps to the S0 limited status')
   assertEqual(limited.state, 'rate-limited', 'the exact rate-limited form is preserved')
   assertEqual(limited.statusDetail, 'Rate limited; 42m 3s left', 'only the documented duration is exposed')
-  assertEqual(limited.source, 'device_code', 'the device-code source is parsed')
+  assertEqual(limited.poolSource, 'device_code', 'the device-code pool source is parsed')
   assertEqual(limited.sourceKind, 'oauth', 'a device-code source is an OAuth source')
 
   const failed = byId(result, 'hermes:anthropic:9c4d2e')
@@ -217,6 +220,22 @@ function adapterFor(source, options = {}) {
   assertNoSecrets(result, 'the fixture list')
   assert(!JSON.stringify(result).includes('sk-ant-api03'), 'the note secret is not echoed')
   assert(!JSON.stringify(result).includes('refresh_token'), 'the note refresh token is not echoed')
+}
+
+// `limited` is a first-class S0 status and survives the shared projection.
+{
+  const view = projectAccountView(
+    {
+      id: 'hermes:anthropic:abcdef',
+      provider: 'hermes',
+      label: 'limited',
+      authType: 'oauth',
+      binding: { kind: 'hermesCredential', providerId: 'anthropic', entryId: 'abcdef', profile: null },
+    },
+    { status: 'limited', statusDetail: 'Rate limited; 42m left' },
+  )
+  assertEqual(view.status, 'limited', 'projectAccountView accepts the limited status')
+  assert(ACCOUNT_STATUS.includes('limited'), 'limited is in the shared S0 enum')
 }
 
 // UTF-8 bytes are decoded explicitly, so the arrow survives a buffer capture.
@@ -271,6 +290,20 @@ function adapterFor(source, options = {}) {
   const result = await limitedAdapter.listAccounts({ route: ROUTE })
   assertEqual(result.accounts[0].statusDetail, 'Rate limited; 42m left', 'only the duration is extracted')
   assert(!JSON.stringify(result).includes('sk-ant-api03'), 'a provider body in the status text is not echoed')
+}
+
+// Pool sources keep their exact Hermes origin. PKCE wins over the generic
+// manual prefix, and labels are redacted before crossing the adapter boundary.
+{
+  const text = 'anthropic (1 credentials):\n'
+    + '  #1  sk-ant-api03-label-secret  oauth id=abcdef priority=0 manual:hermes_pkce\n'
+  const { adapter } = adapterFor(text)
+  const result = await adapter.listAccounts({ route: ROUTE })
+  const row = result.accounts[0]
+  assertEqual(row.poolSource, 'manual:hermes_pkce', 'the raw Hermes pool source is preserved')
+  assertEqual(row.sourceKind, 'pkce', 'manual:hermes_pkce is classified as pkce, not manual')
+  assertMatch(row.label, /redacted/, 'a secret-shaped label is redacted')
+  assert(!JSON.stringify(result).includes('sk-ant-api03'), 'the label secret never crosses')
 }
 
 // Parse changes fail closed; unknown status text is never guessed.
@@ -397,6 +430,46 @@ function adapterFor(source, options = {}) {
   assert(Date.now() - abortedAt < 400, 'the call does not wait for the 1000 ms timeout')
 }
 
+// A runner-owned abort/timeout is TIMEOUT unless the caller aborted.
+{
+  const { adapter: runnerAbort } = adapterFor(
+    Object.assign(new Error('runner deadline'), { name: 'AbortError' }),
+  )
+  const listed = await runnerAbort.listAccounts({ route: ROUTE })
+  assertEqual(listed.code, 'TIMEOUT', 'a runner-owned AbortError maps to TIMEOUT')
+  const status = await runnerAbort.statusAccount({ accountId: 'hermes:anthropic:8f03ee' })
+  assertEqual(status.code, 'TIMEOUT', 'a runner-owned AbortError maps to TIMEOUT for status')
+
+  const { adapter: timeoutCode } = adapterFor(
+    Object.assign(new Error('runner timeout'), { code: 'TIMEOUT' }),
+  )
+  assertEqual(
+    (await timeoutCode.listAccounts({ route: ROUTE })).code,
+    'TIMEOUT',
+    'a runner TIMEOUT code maps to TIMEOUT',
+  )
+
+  const { adapter: killed } = adapterFor({ code: null, stdout: '', stderr: 'killed by runner deadline' })
+  assertEqual((await killed.listAccounts({ route: ROUTE })).code, 'TIMEOUT', 'a null exit code maps to TIMEOUT')
+  assertEqual(
+    (await killed.statusAccount({ accountId: 'hermes:anthropic:8f03ee' })).code,
+    'TIMEOUT',
+    'a null exit code maps to TIMEOUT for status',
+  )
+
+  // Caller cancellation still wins over a runner-owned AbortError.
+  const rejectAbort = () => new Promise((_, reject) => {
+    setTimeout(() => reject(Object.assign(new Error('runner abort'), { name: 'AbortError' })), 50)
+  })
+  const { adapter: callerWins } = adapterFor(rejectAbort)
+  const controller = new AbortController()
+  const pending = callerWins.listAccounts({ route: ROUTE, signal: controller.signal })
+  await delay(5)
+  controller.abort()
+  const cancelled = await pending
+  assertEqual(cancelled.code, 'CANCELLED', 'a caller abort wins over a runner-owned AbortError')
+}
+
 // Profile scoping: factory default, route override, a clean env and `-p`.
 {
   const { adapter, calls } = adapterFor(FIXTURE, {
@@ -455,6 +528,30 @@ function adapterFor(source, options = {}) {
   assertEqual(rootlessCalls[0].args, ['-p', 'work', 'auth', 'list', 'anthropic'], 'the binding profile becomes -p')
 }
 
+// A valid ambient HERMES_PROFILE is the last profile fallback; an invalid one
+// is ignored and still removed from the child environment.
+{
+  const { adapter, calls } = adapterFor(FIXTURE, { env: { HERMES_PROFILE: 'ambient' } })
+  const result = await adapter.listAccounts({ route: ROUTE })
+  assertEqual(result.accounts.length, 7, 'an ambient profile still lists its rows')
+  assertEqual(calls[0].args, ['-p', 'ambient', 'auth', 'list'], 'a valid ambient HERMES_PROFILE becomes -p')
+  assertEqual(calls[0].env.HERMES_PROFILE, undefined, 'the ambient selector is cleared from the child env')
+
+  await adapter.statusAccount({ accountId: 'hermes:anthropic:8f03ee' })
+  assertEqual(
+    calls[1].args,
+    ['-p', 'ambient', 'auth', 'list', 'anthropic'],
+    'status uses the ambient fallback too',
+  )
+
+  const { adapter: invalid, calls: invalidCalls } = adapterFor(FIXTURE, {
+    env: { HERMES_PROFILE: '--flag' },
+  })
+  await invalid.listAccounts({ route: ROUTE })
+  assertEqual(invalidCalls[0].args, ['auth', 'list'], 'an invalid ambient profile is ignored')
+  assertEqual(invalidCalls[0].env.HERMES_PROFILE, undefined, 'the invalid ambient selector is still cleared')
+}
+
 // A named profile never mixes a root list into its rows.
 {
   const { adapter, calls } = adapterFor('', { profile: 'work' })
@@ -509,7 +606,7 @@ function adapterFor(source, options = {}) {
   const { adapter, calls } = adapterFor(FIXTURE)
   const cases = [
     ['hermes:anthropic:8f03ee', 'api-key', 'ready', 'anthropic'],
-    ['hermes:anthropic:7a2b1c', 'expired', 'rate-limited', 'anthropic'],
+    ['hermes:anthropic:7a2b1c', 'limited', 'rate-limited', 'anthropic'],
     ['hermes:anthropic:9c4d2e', 'expired', 'auth-failed', 'anthropic'],
     ['hermes:openai-codex:d4e5f6', 'signed-out', 'signed-out', 'openai-codex'],
   ]
@@ -603,6 +700,25 @@ function adapterFor(source, options = {}) {
   assertEqual(nonZeroResult.code, 'SPAWN_FAILED', 'a non-zero exit is never trusted as a list')
   assertEqual(nonZeroResult.accounts.length, 0, 'a non-zero exit returns no parsed rows')
   assertNoSecrets(nonZeroResult, 'a non-zero exit')
+
+  const { adapter: repair } = adapterFor({
+    code: 1,
+    stdout: '',
+    stderr: 'Run hermes auth add anthropic --type oauth to repair',
+  })
+  const repairList = await repair.listAccounts({ route: ROUTE })
+  assertEqual(repairList.code, 'SPAWN_FAILED', 'a repair-bearing non-zero exit is still SPAWN_FAILED')
+  assertMatch(repairList.warnings[0], /Run hermes auth add anthropic/, 'the list warning carries the repair line')
+  assertMatch(repairList.error.message, /repair/, 'the list error carries the repair line')
+  const repairStatus = await repair.statusAccount({ accountId: 'hermes:anthropic:8f03ee' })
+  assertEqual(repairStatus.code, 'SPAWN_FAILED', 'status reports the same non-zero exit')
+  assertMatch(repairStatus.detail, /Run hermes auth add anthropic/, 'the status detail carries the repair line')
+  assertNoSecrets(repairList, 'a repair-bearing list')
+  assertNoSecrets(repairStatus, 'a repair-bearing status')
+
+  const { adapter: longRepair } = adapterFor({ code: 1, stderr: `repair ${'x'.repeat(1000)}` })
+  const longResult = await longRepair.listAccounts({ route: ROUTE })
+  assert(longResult.warnings[0].length <= 400, 'the repair line is bounded')
 }
 
 // A caller-supplied row can carry secrets, but statusAccount only reads its id
