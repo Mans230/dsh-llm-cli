@@ -343,6 +343,58 @@ function byCredentialId(result, credentialId) {
   assert(!Object.hasOwn(byCredentialId(missing, 'cred_openai_3'), 'active'), 'a missing active stays unknown')
 }
 
+// A server that sends headers and then stalls the body must stay bounded.
+{
+  const { run } = fakeRunner(authListJson)
+  const stalled = isAbortable => async (url, options = {}) => ({
+    ok: true,
+    status: 200,
+    json: async () => {
+      if (isAbortable) {
+        return await new Promise((_, reject) => {
+          const abort = () => reject(Object.assign(new Error('body aborted'), { name: 'AbortError' }))
+          if (options.signal?.aborted) abort()
+          else options.signal?.addEventListener('abort', abort, { once: true })
+        })
+      }
+      return await new Promise(() => {})
+    },
+  })
+
+  const timeoutAdapter = createOpencodeAccounts({
+    runCapture: run,
+    fetch: stalled(false),
+    route: ROUTE,
+    env: {},
+    timeoutMs: 25,
+    server: { baseUrl: 'http://127.0.0.1:4559', password: 'pw' },
+  })
+  const startedAt = Date.now()
+  const timedOut = await timeoutAdapter.listAccounts({ route: ROUTE })
+  const elapsed = Date.now() - startedAt
+  assertEqual(timedOut.status, 'ok', 'a stalled body keeps the safe CLI rows')
+  assertEqual(timedOut.warnings.length, 1, 'a stalled body is reported as a warning')
+  assertMatch(timedOut.warnings[0], /TIMEOUT/, 'a stalled body times out')
+  assert(elapsed < 1_000, 'a stalled body does not hang listAccounts')
+
+  const controller = new AbortController()
+  const abortAdapter = createOpencodeAccounts({
+    runCapture: fakeRunner(authListJson).run,
+    fetch: stalled(true),
+    route: ROUTE,
+    env: {},
+    timeoutMs: 500,
+    server: { baseUrl: 'http://127.0.0.1:4560', password: 'pw' },
+  })
+  const pending = abortAdapter.listAccounts({ route: ROUTE, signal: controller.signal })
+  await delay(5)
+  controller.abort()
+  const abortStartedAt = Date.now()
+  const abortedBody = await pending
+  assertEqual(abortedBody.code, 'CANCELLED', 'an abort during a stalled body reports CANCELLED')
+  assert(Date.now() - abortStartedAt < 400, 'an abort does not wait for the 500 ms timeout')
+}
+
 // A failed optional server read leaves the safe CLI list intact.
 {
   const { run } = fakeRunner(authListJson)

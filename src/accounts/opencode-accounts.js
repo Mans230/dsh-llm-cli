@@ -514,21 +514,25 @@ export function createOpencodeAccounts({
     if (signal?.aborted) return { code: ERROR_CODES.CANCELLED }
     if (activeCache && now() - activeCache.at < ACTIVE_TTL_MS) return { active: activeCache.map }
     const controller = new AbortController()
+    const TIMEOUT = Symbol('timeout')
+    const CANCELLED = Symbol('cancelled')
     let timedOut = false
     let cancelled = false
+    let interruptResolve
+    const interrupt = new Promise((resolve) => {
+      interruptResolve = resolve
+    })
     const onAbort = () => {
       cancelled = true
       controller.abort()
+      interruptResolve(CANCELLED)
     }
     signal?.addEventListener('abort', onAbort, { once: true })
-    let timer
-    const timeoutPromise = new Promise((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true
-        controller.abort()
-        resolve({ timeout: true })
-      }, waitMs)
-    })
+    let timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+      interruptResolve(TIMEOUT)
+    }, waitMs)
     const url = serverBaseUrl ? new URL(CREDENTIAL_ROUTE, serverBaseUrl).toString() : CREDENTIAL_ROUTE
     const work = Promise.resolve().then(() => {
       if (controller.signal.aborted) {
@@ -544,18 +548,25 @@ export function createOpencodeAccounts({
     })
     work.catch(() => {})
     try {
-      const response = await Promise.race([work, timeoutPromise])
+      const response = await Promise.race([work, interrupt])
       // Cancellation wins even when a timeout and an abort land together.
-      if (cancelled || signal?.aborted) return { code: ERROR_CODES.CANCELLED }
-      if (response && response.timeout) return { code: ERROR_CODES.TIMEOUT }
+      if (cancelled || signal?.aborted || response === CANCELLED) return { code: ERROR_CODES.CANCELLED }
+      if (response === TIMEOUT) return { code: ERROR_CODES.TIMEOUT }
       const status = typeof response?.status === 'number' ? response.status : undefined
       if (response?.ok === false || (status !== undefined && status >= 400)) {
         return { code: status === 401 || status === 403 ? ERROR_CODES.AUTH_FAILED : ERROR_CODES.SPAWN_FAILED }
       }
-      let payload
-      if (typeof response?.json === 'function') payload = await response.json()
-      else if (typeof response?.text === 'function') payload = JSON.parse(await response.text())
-      else payload = response
+      // The body read is part of the bounded read. A server can send headers
+      // and then stall the body forever, so it must race the same interrupt.
+      const bodyWork = Promise.resolve().then(async () => {
+        if (typeof response?.json === 'function') return await response.json()
+        if (typeof response?.text === 'function') return JSON.parse(await response.text())
+        return response
+      })
+      bodyWork.catch(() => {})
+      const payload = await Promise.race([bodyWork, interrupt])
+      if (cancelled || signal?.aborted || payload === CANCELLED) return { code: ERROR_CODES.CANCELLED }
+      if (payload === TIMEOUT) return { code: ERROR_CODES.TIMEOUT }
       const map = activeById(payload)
       activeCache = { at: now(), map }
       return { active: map }
@@ -564,7 +575,8 @@ export function createOpencodeAccounts({
       if (timedOut) return { code: ERROR_CODES.TIMEOUT }
       return { code: error?.code === ERROR_CODES.PARSE_CHANGED ? ERROR_CODES.PARSE_CHANGED : ERROR_CODES.SPAWN_FAILED }
     } finally {
-      if (timer) clearTimeout(timer)
+      clearTimeout(timer)
+      timer = undefined
       signal?.removeEventListener('abort', onAbort)
     }
   }
