@@ -63,6 +63,23 @@ assertEqual(ownerBody.remote,true,'owner setup is labelled as remote')
 assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:ownerBody.actionToken,owner:true,body:JSON.stringify({provider:'opencode',action:'status'})})).status,200,'a signed-in Harness owner can check sign-in status remotely')
 assertEqual((await call(remoteAction,{address:'192.0.2.2',method:'POST',token:ownerBody.actionToken,owner:true,body:JSON.stringify({provider:'opencode',action:'install'})})).status,403,'owner installation still stays on the host')
 
+// A remote link/sign-in for a missing CLI must fail before ensure() can install
+// it, even when autoInstall is on. Local install behavior is unchanged.
+const remoteInstallMarker=join(m.root,'remote-install-marker')
+const remoteInstaller=join(m.root,'remote-installer.mjs')
+writeFileSync(remoteInstaller,`import{writeFileSync}from'node:fs';writeFileSync(${JSON.stringify(remoteInstallMarker)},'1')`)
+const installMount=mount({dashboardToken:'r'.repeat(32),providers:{grok:false,codex:false,opencode:{bin:'missing-test-cli',installCommand:{bin:process.execPath,args:[remoteInstaller],binPath:process.execPath}}}})
+const installSetup=installMount.webRoutes.find(r=>r.path==='/llm-cli/setup.json'),installAction=installMount.webRoutes.find(r=>r.path==='/llm-cli/setup')
+const installView=await call(installSetup,{address:'192.0.2.2',dashboard:'r'.repeat(32)})
+assertEqual(installView.status,200,'a remote owner can read setup before a remote link')
+const installBody=JSON.parse(installView.body)
+for(const action of ['link','signin']){
+  const refused=await call(installAction,{address:'192.0.2.2',method:'POST',token:installBody.actionToken,dashboard:'r'.repeat(32),body:JSON.stringify({provider:'opencode',action,link:'opencode-console'})})
+  assertEqual(refused.status,409,`a remote ${action} cannot install a missing CLI`)
+  assertMatch(JSON.parse(refused.body).error??'',/install.*host|host.*install/i,`the remote ${action} error tells the owner to install on the host`)
+}
+assertEqual(existsSync(remoteInstallMarker),false,'a remote link/sign-in never runs the installer')
+
 const broken=mount({providers:{grok:false,codex:false,opencode:{bin:'missing-test-cli',installCommand:{bin:process.execPath,args:['-e','process.exit(9)'],binPath:process.execPath}}}})
 let error
 try{await broken.adapter.setup.ensure('opencode')}catch(e){error=e.message}
