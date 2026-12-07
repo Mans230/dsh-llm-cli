@@ -336,7 +336,7 @@ test('a resumed id that OMP changes is retried once as a new session', async () 
     message('user', 'MISMATCH-SECOND-MARKER'),
   ]))
   assertEqual(result.error, null, 'the mismatch is retried instead of failing the turn')
-  const all = await waitForProbes(dir, 3)
+  const all = await waitForProbes(dir, 3, 5_000)
   assert(all.length >= 3, 'seed, mismatched resume and retry all reached the stub')
   const retried = all[all.length - 1]
   assert(!retried.argv.includes('--resume'), 'the retry does not pass --resume')

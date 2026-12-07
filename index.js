@@ -55,6 +55,17 @@ import {
 } from './src/command-bridge/providers/codex.js'
 import { createSessionMap, defaultSessionMapFile } from './src/command-bridge/session-map.js'
 import { createCommandBridge, setCommandBridge } from './src/command-bridge/bridge.js'
+import {
+  extractOpencodeKey,
+  normalizeCodexLimits,
+  normalizeGrokBudget,
+  normalizeHermesUsage,
+  normalizeOmpUsage,
+  probeOpencodeGoUsage,
+  sanitizeQuotaText,
+  unavailableQuota,
+  QUOTA_TTL_MS as LINK_QUOTA_TTL_MS,
+} from './src/provider-quota.js'
 
 export const name = 'llm-cli'
 export const inject = ['llm']
@@ -141,6 +152,9 @@ const PROBE_ENV_KEYS = [
   'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE',
   'LOCALAPPDATA', 'APPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
   'HERMES_HOME', 'HERMES_CONFIG', 'HERMES_CONFIG_DIR', 'HERMES_PROFILE',
+  // A non-secret config root: the quota probe must read the same home the
+  // linked Codex credential was written to.
+  'CODEX_HOME',
 ]
 
 function probeEnv(source = process.env) {
@@ -3078,9 +3092,10 @@ function parseCodexServerPacket(packet) {
 }
 
 /** A bounded, quota-only RPC: never starts an inference turn or reads credentials. */
-async function readLiveCodexLimits(route, cwd) {
+async function readLiveCodexLimits(route, cwd, options = {}) {
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env
   const child = spawnCommand(route, route.appServerArgs ?? ['app-server', '--listen', 'stdio://'],
-    { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
   child.stdin.on('error', () => {})
   child.stderr.resume()
   const reader = createInterface({ input: child.stdout, crlfDelay: Infinity })
@@ -3101,14 +3116,25 @@ async function readLiveCodexLimits(route, cwd) {
     reader.on('line', line => {
       let packet
       try { packet = JSON.parse(line) } catch { return }
-      if (packet.error) return finish(new Error(packet.error.message ?? 'Codex quota request failed'))
+      if (packet.error) {
+        const message = packet.error.message ?? 'Codex quota request failed'
+        // A signed-out or API-key home answers the quota RPC with -32600.
+        // Callers that can show a note get that instead of a failed probe.
+        if (options.signedOutNote && (packet.error.code === -32600 || /not logged in|sign in|authenticat|api key/i.test(message))) {
+          return finish(null, { signedOut: true, note: options.signedOutNote })
+        }
+        return finish(new Error(message))
+      }
       if (packet.id === 1) {
         send({ method: 'initialized' })
         send({ id: 2, method: 'account/rateLimits/read' })
       }
       if (packet.id === 2) {
         const limits = packet.result?.rateLimitsByLimitId?.codex ?? packet.result?.rateLimits
-        if (!limits || (!limits.primary && !limits.secondary)) return finish(new Error('Codex returned no account quota windows'))
+        if (!limits || (!limits.primary && !limits.secondary)) {
+          if (options.signedOutNote) return finish(null, { signedOut: true, note: options.signedOutNote })
+          return finish(new Error('Codex returned no account quota windows'))
+        }
         finish(null, limits)
       }
     })
@@ -3632,6 +3658,16 @@ class CliAdapter {
     // A failed quota probe is cached for the same TTL as a successful one, so
     // every dashboard window does not spawn the CLI again just to fail.
     this.quotaFailures = new Map()
+    // Per-link live quota (contract above) is held briefly. The raw CLI report
+    // behind several links is held separately so one `omp usage` answers four
+    // links instead of spawning four times.
+    this.linkQuotaCache = new Map()
+    this.linkQuotaPending = new Map()
+    this.linkQuotaSources = new Map()
+    this.linkQuotaSourcePending = new Map()
+    // A credential change bumps the quota epoch. A probe that started before
+    // the change must discard its result instead of caching the old account.
+    this.linkQuotaEpoch = 0
   }
 
   /**
@@ -4113,15 +4149,15 @@ class CliAdapter {
    * dashboard. Sign-in probes spawn the CLI, so the whole answer is held for a
    * short TTL.
    */
-  async routeFacts() {
+  async routeFacts({ plansReady } = {}) {
     const now = Date.now()
     if (this.routeFactsCache && now - this.routeFactsCache.at < ROUTE_FACTS_TTL_MS) {
-      return this.routeFactsCache.entries
+      return this.refreshCachedQuotas(this.routeFactsCache.entries)
     }
     // Two dashboard requests can miss the same TTL. Share one probe instead of
     // spawning every sign-in and model probe twice.
     if (this.routeFactsPending) return this.routeFactsPending
-    const pending = this.readRouteFacts()
+    const pending = this.readRouteFacts({ plansReady })
     this.routeFactsPending = pending
     try {
       return await pending
@@ -4130,8 +4166,43 @@ class CliAdapter {
     }
   }
 
-  async readRouteFacts() {
+  /**
+   * The route-facts cache is longer than the quota TTL (sign-in and model
+   * probes are expensive; quota is cheap and should not look 5 minutes old).
+   * On a warm route-facts hit, refresh only the link quotas whose own 60 s TTL
+   * has expired and keep the longer cache for everything else.
+   */
+  async refreshCachedQuotas(entries) {
+    const now = Date.now()
+    const stale = []
+    for (const entry of entries) {
+      for (const link of entry.links ?? []) {
+        const checkedAt = link.quota?.checkedAt
+        if (typeof checkedAt !== 'number' || now - checkedAt >= LINK_QUOTA_TTL_MS) {
+          stale.push({ provider: entry.id, link })
+        }
+      }
+    }
+    if (stale.length === 0) return entries
+    const refreshed = await Promise.all(stale.map(async ({ provider, link }) => {
+      const spec = linkFor(provider, link.id, this.config.providers[provider]) ?? link
+      return [`${provider}:${link.id}`, await this.linkQuota(provider, spec)]
+    }))
+    const byKey = new Map(refreshed)
+    const next = entries.map((entry) => ({
+      ...entry,
+      links: (entry.links ?? []).map((link) => {
+        const key = `${entry.id}:${link.id}`
+        return byKey.has(key) ? { ...link, quota: byKey.get(key) } : link
+      }),
+    }))
+    if (this.routeFactsCache?.entries === entries) this.routeFactsCache = { at: this.routeFactsCache.at, entries: next }
+    return next
+  }
+
+  async readRouteFacts({ plansReady } = {}) {
     const epoch = this.routeFactsEpoch
+    if (plansReady) this.plansReadyForQuota = plansReady
     const usage = new Map(this.ledger?.summary().providers.map((row) => [row.key, row]) ?? [])
     await this.loadOpencodeModelInfo()
     // Sign-in probes spawn a CLI each, and model listing may too. They are
@@ -4140,35 +4211,55 @@ class CliAdapter {
     const entries = await Promise.all(Object.entries(this.config.providers).map(async ([id, route]) => {
       const configured = modelEntries(route.models)
       const specs = providerLinks(id, route)
+      // The sign-in probe, the route-level probe, the model list and every
+      // link's live quota are independent, so they share one first-paint wait
+      // instead of running in sequence. A quota failure already returns a
+      // note, never a rejection.
       const catalogSignedIn = route.signedInFromCatalog
-        ? await this.loadOmpModelInfo().then(() => Object.keys(this.ompModelInfo?.byModel ?? {}).length > 0)
-        : undefined
+        ? this.loadOmpModelInfo().then(() => Object.keys(this.ompModelInfo?.byModel ?? {}).length > 0)
+        : Promise.resolve(undefined)
       const linkStatuses = this.signIn && specs.length > 0
         ? typeof this.signIn.statuses === 'function'
-          ? await this.signIn.statuses(id).catch(() => [])
+          ? this.signIn.statuses(id).catch(() => [])
           // A test or host may provide only the single-link status surface.
-          : await Promise.all(specs.map((spec) => this.signIn.status(id, spec.id).catch(() => ({ signedIn: null }))))
-        : []
+          : Promise.all(specs.map((spec) => this.signIn.status(id, spec.id).catch(() => ({ signedIn: null }))))
+        : Promise.resolve([])
       // The route-level answer is the CLI-level one, not "any curated link".
       // That keeps main's behavior when Hermes is signed in through a provider
       // that has no curated link.
       const routeStatus = this.signIn && specs.length > 0
         && typeof this.signIn.statuses === 'function'
         && typeof this.signIn.status === 'function'
-        ? await this.signIn.status(id).catch(() => null)
-        : null
-      const signedIn = route.signedInFromCatalog
-        ? catalogSignedIn
-        : typeof routeStatus?.signedIn === 'boolean'
-          ? routeStatus.signedIn
-          : linkStatuses.length > 0
-            ? linkStatuses.some((status) => status.signedIn === true)
-            : null
+        ? this.signIn.status(id).catch(() => null)
+        : Promise.resolve(null)
+      const linksQuota = Promise.all(specs.map(async (spec) => {
+        // The Grok budget can be derived from `cliUsage` (lastPlans). Wait for
+        // that probe before deciding the budget is "not configured", so a cold
+        // first paint does not cache a missing weekly limit for five minutes.
+        if (id === 'grok' && spec.quota === 'grok' && plansReady) {
+          await plansReady.catch(() => null)
+        }
+        return this.linkQuota(id, spec)
+      }))
       // No model filter is configured, so the route offers whatever the CLI
       // lists (listModels already falls back to the default model).
       const listedModels = configured.length > 0
-        ? configured.map((entry) => entry.id)
-        : (await this.listModels(id)).map((model) => model.id)
+        ? Promise.resolve(configured.map((entry) => entry.id))
+        : this.listModels(id).then((models) => models.map((model) => model.id))
+      const [catalogSignedInValue, linkStatusesValue, routeStatusValue, listedModelIds, linkQuotaValues] = await Promise.all([
+        catalogSignedIn,
+        linkStatuses,
+        routeStatus,
+        listedModels,
+        linksQuota,
+      ])
+      const signedIn = route.signedInFromCatalog
+        ? catalogSignedInValue
+        : typeof routeStatusValue?.signedIn === 'boolean'
+          ? routeStatusValue.signedIn
+          : linkStatusesValue.length > 0
+            ? linkStatusesValue.some((status) => status.signedIn === true)
+            : null
       const row = usage.get(id)
       return {
         id,
@@ -4176,6 +4267,8 @@ class CliAdapter {
         signedIn,
         signInOptional: LOGIN[id]?.optional === true,
         links: specs.map((spec, index) => ({
+          // Allowlist the public fields; never spread the spec, because that
+          // would export argv (`loginArgs`/`statusArgs`) or a future secret.
           id: spec.id,
           label: spec.label,
           provider: spec.provider,
@@ -4183,19 +4276,19 @@ class CliAdapter {
           optional: spec.optional,
           default: spec.default,
           note: spec.note,
-          quota: spec.quota,
+          quota: linkQuotaValues[index],
           readOnly: spec.readOnly,
           manageNote: spec.manageNote,
-          signedIn: typeof linkStatuses[index]?.signedIn === 'boolean'
-            ? linkStatuses[index].signedIn
+          signedIn: typeof linkStatusesValue[index]?.signedIn === 'boolean'
+            ? linkStatusesValue[index].signedIn
             : spec.default && route.signedInFromCatalog
               ? signedIn
               : null,
-          error: linkStatuses[index]?.error ?? '',
+          error: linkStatusesValue[index]?.error ?? '',
         })),
         bin: Array.isArray(route.bin) ? route.bin[0] : route.bin,
         defaultModel: route.defaultModel,
-        models: listedModels.map((model) => ({ id: model, ...this.limitsFor(id, model) })),
+        models: listedModelIds.map((model) => ({ id: model, ...this.limitsFor(id, model) })),
         usage: {
           turns: row?.turns ?? 0,
           errors: row?.errors ?? 0,
@@ -4212,6 +4305,252 @@ class CliAdapter {
     // Sign-in and model probes can take seconds; start the TTL after they finish.
     if (epoch === this.routeFactsEpoch) this.routeFactsCache = { at: Date.now(), entries }
     return entries
+  }
+
+  /**
+   * Drop every live quota answer after a credential changes. The dashboard's
+   * route facts are also cleared so the next paint probes the new account
+   * instead of showing the previous link's windows for five minutes.
+   */
+  invalidateLinkQuotas() {
+    // Bump first: every in-flight probe reads the epoch when it starts and
+    // refuses to cache when it no longer matches.
+    this.linkQuotaEpoch += 1
+    this.linkQuotaCache.clear()
+    this.linkQuotaSources.clear()
+    // Cancel in-flight work too, so a late result cannot repopulate a cache
+    // for the previous account even if its own `.then` races this clear.
+    this.linkQuotaPending.clear()
+    this.linkQuotaSourcePending.clear()
+    this.routeFactsCache = undefined
+    this.routeFactsPending = undefined
+    this.routeFactsEpoch += 1
+  }
+
+  /** The child environment used by quota probes: no ambient API keys. */
+  quotaEnv() {
+    return this.config.quotaEnv && typeof this.config.quotaEnv === 'object'
+      ? this.config.quotaEnv
+      : process.env
+  }
+
+  /**
+   * One link's live quota, cached for a minute with in-flight coalescing. A
+   * failed probe reuses the last good snapshot and adds `error`; a link is
+   * never nulled because one provider API had a bad minute.
+   */
+  async linkQuota(provider, spec) {
+    const route = this.config.providers[provider]
+    const link = linkFor(provider, spec?.id, route) ?? spec
+    const source = link?.quota ?? spec?.quota ?? provider
+    const key = `${provider}:${link?.id ?? spec?.id ?? source}`
+    const now = Date.now()
+    const cached = this.linkQuotaCache.get(key)
+    if (cached && now - cached.at < LINK_QUOTA_TTL_MS) return cached.value
+    const pending = this.linkQuotaPending.get(key)
+    if (pending) return pending
+    const epoch = this.linkQuotaEpoch
+    const run = this.readLinkQuota(provider, link, source)
+      .then((value) => {
+        // A credential change may land while this probe is running. Its answer
+        // belongs to the old account, so return it to the caller but never
+        // cache it for the next dashboard paint.
+        if (epoch === this.linkQuotaEpoch) this.linkQuotaCache.set(key, { at: Date.now(), value })
+        return value
+      })
+      .catch((error) => {
+        const message = sanitizeQuotaText(error?.message ?? error, 300) ?? 'quota probe failed'
+        // Keep the last good timestamp and values; the error is new, not the
+        // time the quota was observed. A first failure has no last-good time.
+        const value = cached?.value
+          ? { ...cached.value, error: message }
+          : unavailableQuota(source, undefined, { error: message })
+        if (epoch === this.linkQuotaEpoch) this.linkQuotaCache.set(key, { at: Date.now(), value })
+        return value
+      })
+    this.linkQuotaPending.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (this.linkQuotaPending.get(key) === run) this.linkQuotaPending.delete(key)
+    }
+  }
+
+  /** Raw `omp usage --json`, shared by every link on the OMP route. */
+  async ompUsagePayload(route) {
+    const key = 'omp'
+    const cached = this.linkQuotaSources.get(key)
+    if (cached && Date.now() - cached.at < LINK_QUOTA_TTL_MS) return cached.value
+    const pending = this.linkQuotaSourcePending.get(key)
+    if (pending) return pending
+    const epoch = this.linkQuotaEpoch
+    const run = (async () => {
+      const { code, stdout } = await runCapture(route, route?.quotaArgs ?? ['usage', '--json'], {
+        cwd: this.config.cwd,
+        timeoutMs: 15000,
+        env: probeEnv(this.quotaEnv()),
+      })
+      if (code !== 0) throw new Error(`omp usage --json failed (exit ${code ?? 'null'})`)
+      let payload
+      try { payload = JSON.parse(stdout) } catch { throw new Error('omp returned an unreadable usage report') }
+      if (epoch === this.linkQuotaEpoch) this.linkQuotaSources.set(key, { at: Date.now(), value: payload })
+      return payload
+    })()
+    this.linkQuotaSourcePending.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (this.linkQuotaSourcePending.get(key) === run) this.linkQuotaSourcePending.delete(key)
+    }
+  }
+
+  /** Raw `hermes usage --json --provider <p>` for one provider link. */
+  async hermesUsagePayload(route, provider) {
+    const key = `hermes:${provider}`
+    const cached = this.linkQuotaSources.get(key)
+    if (cached && Date.now() - cached.at < LINK_QUOTA_TTL_MS) return cached.value
+    const pending = this.linkQuotaSourcePending.get(key)
+    if (pending) return pending
+    const epoch = this.linkQuotaEpoch
+    const run = (async () => {
+      const args = Array.isArray(route?.quotaArgs) ? [...route.quotaArgs] : ['usage', '--json']
+      if (!args.includes('--provider')) args.push('--provider', provider)
+      const { code, stdout } = await runCapture(route, args, {
+        cwd: this.config.cwd,
+        timeoutMs: 15000,
+        env: probeEnv(this.quotaEnv()),
+      })
+      if (code !== 0) throw new Error(`hermes usage --json failed (exit ${code ?? 'null'})`)
+      let payload
+      try { payload = JSON.parse(stdout) } catch { throw new Error('hermes returned an unreadable usage report') }
+      if (epoch === this.linkQuotaEpoch) this.linkQuotaSources.set(key, { at: Date.now(), value: payload })
+      return payload
+    })()
+    this.linkQuotaSourcePending.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (this.linkQuotaSourcePending.get(key) === run) this.linkQuotaSourcePending.delete(key)
+    }
+  }
+
+  /**
+   * Resolve the OpenCode Go key once per minute. Only the key string is kept;
+   * the export rows are reduced in memory by `extractOpencodeKey`.
+   */
+  async opencodeQuotaKey(route, source) {
+    // Console and Go are separate links with independent credentials. A shared
+    // `opencode-key` cache would let the first link's key answer the other's
+    // quota, so the cache key includes the link's quota source.
+    const key = `opencode-key:${source}`
+    const cached = this.linkQuotaSources.get(key)
+    if (cached && Date.now() - cached.at < LINK_QUOTA_TTL_MS) return cached.value
+    const pending = this.linkQuotaSourcePending.get(key)
+    if (pending) return pending
+    const epoch = this.linkQuotaEpoch
+    const run = extractOpencodeKey({
+      env: this.quotaEnv(),
+      source,
+      run: (args) => runCapture(route, args, {
+        cwd: this.config.cwd,
+        timeoutMs: 15000,
+        env: probeEnv(this.quotaEnv()),
+      }),
+    }).catch(() => ({ note: 'Quota needs an OpenCode API key' }))
+      .then((result) => {
+        if (epoch === this.linkQuotaEpoch) this.linkQuotaSources.set(key, { at: Date.now(), value: result })
+        return result
+      })
+    this.linkQuotaSourcePending.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (this.linkQuotaSourcePending.get(key) === run) this.linkQuotaSourcePending.delete(key)
+    }
+  }
+
+  /** The configured Grok weekly budget, or one already derived by plans. */
+  async grokQuota() {
+    const configured = this.config.plan?.grok?.weeklyPremium
+    if (configured !== undefined) return normalizeGrokBudget(configured)
+    // `computePlans` runs inside `cliUsage`. Wait for that probe so a cold
+    // first paint cannot cache "not configured" before lastPlans exists.
+    if (this.plansReadyForQuota) await this.plansReadyForQuota.catch(() => null)
+    const derived = this.lastPlans?.grokWeekly
+    if (derived && derived.enabled === true) return normalizeGrokBudget(derived)
+    return normalizeGrokBudget(undefined)
+  }
+
+  /** Choose the source that can actually answer this route/link pair. */
+  async readLinkQuota(provider, link, source) {
+    const route = this.config.providers[provider]
+    if (!route) return unavailableQuota(source, `Quota is unavailable because the ${provider} route is disabled`)
+    if (this.setup && !this.setup.status(provider).installed) {
+      return unavailableQuota(source, `Quota needs the ${provider} CLI installed`)
+    }
+    const linkProvider = typeof link?.provider === 'string' && link.provider.length > 0 ? link.provider : provider
+
+    if (source === 'codex') {
+      if (provider === 'codex') {
+        const env = probeEnv(this.quotaEnv())
+        const codexHome = link?.codexHome ?? route?.codexHome ?? env.CODEX_HOME
+        if (typeof codexHome === 'string' && codexHome.length > 0) env.CODEX_HOME = codexHome
+        const limits = await readLiveCodexLimits(route, this.config.cwd, {
+          env,
+          signedOutNote: 'ChatGPT sign-in required for Codex quota',
+        })
+        return normalizeCodexLimits(limits)
+      }
+      if (provider === 'omp') return normalizeOmpUsage(await this.ompUsagePayload(route), linkProvider)
+      if (provider === 'hermes') return normalizeHermesUsage(await this.hermesUsagePayload(route, linkProvider), linkProvider)
+      return unavailableQuota(source, 'Quota unavailable for the OpenCode ChatGPT link')
+    }
+
+    if (source === 'anthropic') {
+      if (provider === 'omp') return normalizeOmpUsage(await this.ompUsagePayload(route), linkProvider)
+      if (provider === 'hermes') return normalizeHermesUsage(await this.hermesUsagePayload(route, linkProvider), linkProvider)
+      return unavailableQuota(source, 'Quota unavailable for an Anthropic API key')
+    }
+
+    if (source === 'nous') {
+      return unavailableQuota(source, 'Quota unavailable for Nous Portal')
+    }
+
+    if (source === 'openrouter') {
+      if (provider === 'hermes') return normalizeHermesUsage(await this.hermesUsagePayload(route, linkProvider), linkProvider)
+      return unavailableQuota(source, 'Quota unavailable for OpenRouter on this route')
+    }
+
+    if (source === 'grok') {
+      if (provider === 'omp') return normalizeOmpUsage(await this.ompUsagePayload(route), linkProvider)
+      if (provider === 'grok') return this.grokQuota()
+      return unavailableQuota(source, 'Quota unavailable for the Grok link on this route')
+    }
+
+    if (source === 'opencode-go' || source === 'opencode') {
+      if (provider === 'omp') return normalizeOmpUsage(await this.ompUsagePayload(route), linkProvider)
+      if (provider === 'hermes') return normalizeHermesUsage(await this.hermesUsagePayload(route, linkProvider), linkProvider)
+      if (provider === 'opencode') {
+        // The Go link is read-only and must use only a Go key. It may never
+        // borrow the Console credential, so a missing Go key is an explained
+        // unavailable quota instead of the Console account's meters.
+        const resolved = await this.opencodeQuotaKey(route, source)
+        if (!resolved?.key) {
+          const note = source === 'opencode-go'
+            ? (link?.manageNote ?? 'OpenCode Go needs its own API key; manage it from OpenCode.')
+            : (resolved?.note ?? 'Quota needs an OpenCode API key')
+          return unavailableQuota(source, note)
+        }
+        return probeOpencodeGoUsage({
+          key: resolved.key,
+          fetchImpl: this.config.quotaFetch ?? globalThis.fetch,
+          source,
+        })
+      }
+      return unavailableQuota(source, 'Quota unavailable for the OpenCode Go link on this route')
+    }
+
+    return unavailableQuota(source, `Quota is unavailable for ${link?.label ?? source}`)
   }
 
   /**
@@ -4234,9 +4573,7 @@ class CliAdapter {
     this.cliUsageCache.clear()
     this.cliUsagePending.clear()
     this.quotaFailures.clear()
-    this.routeFactsCache = undefined
-    this.routeFactsPending = undefined
-    this.routeFactsEpoch += 1
+    this.invalidateLinkQuotas()
     this.codexLimitsCache = undefined
     this.limitsCache = undefined
     this.listCache.clear()
@@ -4425,6 +4762,9 @@ class CliAdapter {
     } catch {
       value.plans = {}
     }
+    // The route-facts quota probe can reuse a derived Grok weekly budget even
+    // when the profile did not spell it out under plan.grok.
+    this.lastPlans = value.plans
     const since = windowDays > 0 ? now - windowDays * 86400000 : 0
     value.grok = fullGrok ? windowGrokUsage(fullGrok, since, windowDays) : null
     value.codex = fullCodex ? windowCliUsage(fullCodex, since, 'codex', windowDays) : null
@@ -7538,9 +7878,12 @@ async function describeRoutes(adapter, ledger, days = 0, { force = false } = {})
   // Route facts (sign-in/models) and CLI usage (quota/stats) are independent.
   // Running them together keeps first paint behind the slower group, not the
   // sum of both. A CLI-usage failure still leaves the ledger view renderable.
+  const usagePromise = adapter.cliUsage(days).catch(() => null)
   const [routes, probedUsage] = await Promise.all([
-    adapter.routeFacts(),
-    adapter.cliUsage(days).catch(() => null),
+    // The Grok link's derived weekly budget comes from `cliUsage`; pass the
+    // in-flight probe so route facts can wait for it before caching "unknown".
+    adapter.routeFacts({ plansReady: usagePromise }),
+    usagePromise,
   ])
   const cliUsage = probedUsage ?? { grok: null, opencode: null, codex: null, omp: null, hermes: null, plans: {}, windowDays: 0 }
   return {
@@ -8606,7 +8949,8 @@ export function apply(ctx, config) {
   }
   const adapter = new CliAdapter(ctx, normalized, manager, ledger)
   // A tool-driven sign-out or settled sign-in changes the credential store
-  // outside the setup endpoint; drop the cached dashboard answers with it.
+  // outside the setup endpoint. Drop the cached dashboard answers, including
+  // any in-flight quota probe, so the next paint reports the new credential.
   manager.onCredentialsChanged = () => adapter.invalidateCaches()
   const unregister = ctx.llm.registerAdapter(routeNames, adapter)
   if (typeof unregister === 'function') ctx.effect?.(() => unregister)
@@ -8736,7 +9080,18 @@ export function apply(ctx, config) {
             return
           }
           response.end(JSON.stringify({ actionToken: updates.actionToken, autoInstall: normalized.autoInstall, remote: !local,
-            providers: Object.keys(normalized.providers).map(id => ({ id, ...setup.status(id), links: providerLinks(id, normalized.providers[id]) })) }))
+            providers: Object.keys(normalized.providers).map(id => ({
+              id,
+              ...setup.status(id),
+              // The setup view has no live quota. Hand the UI a null quota (and
+              // the source string separately) so its fallback path does not
+              // render "Quota unavailable" for every link.
+              links: providerLinks(id, normalized.providers[id]).map((link) => ({
+                ...link,
+                quotaSource: link.quota,
+                quota: null,
+              })),
+            })) }))
         },
       }),
       child.webServer.register({
@@ -9168,6 +9523,7 @@ function usageCacheStats() {
 
 export {
   buildTools,
+  CliAdapter,
   codexBinCandidates,
   compareVersions,
   computePlans,
@@ -9186,6 +9542,7 @@ export {
   readGrokCliUsage,
   readGrokModelLimits,
   readCodexCliUsage,
+  readLiveCodexLimits,
   readOmpCliUsage,
   readHermesCliUsage,
   readHermesQuotas,
