@@ -462,6 +462,78 @@ test('the launch resolver only sees the DSH session identity', async () => {
     'the caller environment is not forwarded as a launch input')
 })
 
+test('a managed Codex PTY command is refused before any spawn', async () => {
+  const sessions = memorySessions()
+  const ptyCalls = []
+  const pty = {
+    tui: true,
+    async run(agent, spec) {
+      ptyCalls.push({ agent, spec })
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  const ensureThread = fakeEnsureThread({ threadId: 'must-not-be-created' })
+  const bridge = createCodexBridge({
+    terminalType: 'xterm-256color',
+    catalog: catalogState(),
+    sessions,
+    ensureThread,
+    pty,
+    // The shipping contract ignores `spec.env`; the ambient home must never be
+    // used to resume a managed thread.
+    env: { ...process.env, CODEX_HOME: 'C:\\ambient\\wrong' },
+    resolveLaunch: launchFor(),
+  })
+
+  const error = await rejects(bridge.runCommand({
+    provider: CODEX_PROVIDER,
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: AGENT,
+  }))
+
+  assertEqual(error.code, 'NOT_SUPPORTED', 'a managed PTY fails closed with NOT_SUPPORTED')
+  assertMatch(error.message, /TUI-aware PTY runner/, 'the refusal names the missing capability')
+  assertEqual(ptyCalls.length, 0, 'no PTY session was spawned under the ambient home')
+  assertEqual(ensureThread.calls.length, 0, 'no managed thread was created for the refused command')
+  assertEqual(sessions.writes.length, 0, 'no session ref was written or rebound')
+})
+
+test('a proven managed PTY runner receives the bound environment', async () => {
+  const sessions = memorySessions()
+  const ptyCalls = []
+  const pty = {
+    tui: true,
+    accountScoped: true,
+    async run(agent, spec) {
+      ptyCalls.push({ agent, spec })
+      return { text: 'Context compacted', needsInput: false, status: 'completed' }
+    },
+  }
+  const ensureThread = fakeEnsureThread({ threadId: 'thread-pty', cwd: 'C:\\work\\codex' })
+  const bridge = createCodexBridge({
+    terminalType: 'xterm-256color',
+    catalog: catalogState(),
+    sessions,
+    ensureThread,
+    pty,
+    managedPty: true,
+    resolveLaunch: launchFor(),
+  })
+
+  const result = await bridge.runCommand({
+    provider: CODEX_PROVIDER,
+    command: { name: 'compact' },
+    rawInput: '',
+    agent: AGENT,
+  })
+
+  assertEqual(result.status, 'completed', 'the proven runner executes the command')
+  assertEqual(ptyCalls.length, 1, 'one PTY session was spawned')
+  assertEqual(ptyCalls[0].spec.env.CODEX_HOME, HOME_A, 'the bound home reaches the PTY')
+  assertEqual(ptyCalls[0].spec.env.ACCOUNT_SENTINEL, 'codex:alpha', 'the account env reaches the PTY')
+})
+
 after(() => {
   rmSync(realRoot, { recursive: true, force: true })
 })

@@ -283,3 +283,103 @@ test('a mapped Hermes session refuses another profile before spawning', async ()
   )
   assert.equal(headless.calls.length, 0, 'a mismatched profile never spawns Hermes')
 })
+
+test('a managed launch refuses a profile-less legacy ref instead of rebranding it', async () => {
+  const sessions = memorySessions({
+    dshSessionId: 'dsh-hermes',
+    provider: HERMES_PROVIDER,
+    cliSessionId: 'legacy-local',
+    cwd: ROOT,
+    replayThroughSeq: -1,
+    updatedAt: 1,
+  })
+  const headless = fakeHeadless()
+  const bridge = createHermesBridge({
+    sessions,
+    headless,
+    env: {},
+    resolveLaunch: () => hermesContext(),
+  })
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: HERMES_PROVIDER,
+      command: { name: 'version' },
+      rawInput: '',
+      agent: AGENT,
+    }),
+    /has no profile|start a new conversation/,
+  )
+  assert.equal(headless.calls.length, 0, 'no managed process resumed the legacy session')
+  const kept = sessions.get('dsh-hermes', HERMES_PROVIDER)
+  assert.equal(kept.cliSessionId, 'legacy-local', 'the legacy session id is preserved')
+  assert.equal(kept.profile, undefined, 'the legacy ref is never rebound to the managed profile')
+})
+
+test('a legacy launch still resumes a profile-less ref', async () => {
+  const sessions = memorySessions({
+    dshSessionId: 'dsh-hermes',
+    provider: HERMES_PROVIDER,
+    cliSessionId: 'legacy-local',
+    cwd: ROOT,
+    replayThroughSeq: -1,
+    updatedAt: 1,
+  })
+  const headless = fakeHeadless()
+  const bridge = createHermesBridge({
+    sessions,
+    headless,
+    env: {},
+    resolveLaunch: () => resolveLaunchContext({
+      provider: HERMES_PROVIDER,
+      route: {},
+      baseEnv: {},
+    }),
+  })
+
+  await bridge.runCommand({
+    provider: HERMES_PROVIDER,
+    command: { name: 'version' },
+    rawInput: '',
+    agent: AGENT,
+  })
+
+  assert.equal(headless.calls.length, 1, 'the legacy path resumes the ref')
+  assert.equal(countArg(headless.calls[0].args, '-p'), 0, 'no managed profile flag is added')
+})
+
+test('a managed Hermes PTY command is refused before any spawn', async () => {
+  const sessions = memorySessions()
+  const ptyCalls = []
+  const pty = {
+    tui: true,
+    async run(agent, spec) {
+      ptyCalls.push({ agent, spec })
+      return { text: 'must not run', needsInput: false, status: 'completed' }
+    },
+  }
+  const headless = fakeHeadless()
+  const bridge = createHermesBridge({
+    sessions,
+    headless,
+    pty,
+    terminalType: 'bash',
+    env: { HERMES_HOME: 'C:\\ambient\\hermes' },
+    resolveLaunch: () => hermesContext(),
+  })
+
+  await assert.rejects(
+    () => bridge.runCommand({
+      provider: HERMES_PROVIDER,
+      command: { name: 'history' },
+      rawInput: '',
+      agent: AGENT,
+    }),
+    (error) => error.code === 'NOT_SUPPORTED'
+      && /TUI-aware PTY runner/.test(error.message),
+  )
+  assert.equal(ptyCalls.length, 0, 'no managed PTY session was spawned')
+  assert.equal(headless.calls.length, 0, 'no headless bootstrap ran')
+  assert.equal(sessions.get('dsh-hermes', HERMES_PROVIDER), undefined,
+    'no session ref was created for the refused command')
+})

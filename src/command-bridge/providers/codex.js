@@ -1422,6 +1422,9 @@ function createCodexProtocolClient({
  *   uses that binding and environment; a managed result must include `env`.
  * @param {object} [options.pty] TUI-aware PTY runner (`run(agent, spec)`, `tui: true`).
  * @param {object} [options.ptyRunner] Alias for `pty`.
+ * @param {boolean} [options.managedPty] Host opt-in: the runner proved it applies
+ *   an account env/argv delta (`accountScoped`/`runWithContext`). Without it a
+ *   managed PTY command fails closed with `NOT_SUPPORTED`.
  * @param {Function|object} [options.protocol] Protocol client/function.
  * @param {Function} [options.spawn] app-server spawner for the default client.
  * @param {Function} [options.killTree] Process-tree killer.
@@ -1840,6 +1843,25 @@ export function createCodexBridge(options = {}) {
     }
   }
 
+  /**
+   * A managed account is a per-process env delta, not a global activation.
+   * The shipping terminal contract forwards only `{type,cwd}`, so a managed
+   * Codex PTY must fail closed unless the injected runner proves it applies the
+   * bound environment (or the full launch context). Mirrors the Grok guard.
+   */
+  function assertPtySupportsLaunch(launch, commandName, runner) {
+    if (launch === undefined || launch === null || launch.managed !== true) return
+    const capable = options.managedPty === true &&
+      (runner?.accountScoped === true || typeof runner?.runWithContext === 'function')
+    if (capable) return
+    const error = new Error(
+      `Codex command "/${commandName}" needs a TUI-aware PTY runner with a verified `
+      + 'managed-account env/argv contract; managed PTY is not supported',
+    )
+    error.code = 'NOT_SUPPORTED'
+    throw error
+  }
+
   async function runPtyCommand({
     runner = pty,
     entry,
@@ -1849,8 +1871,10 @@ export function createCodexBridge(options = {}) {
     ref,
     terminalType: activeTerminalType,
     env: accountEnv,
+    launch: accountLaunch,
   }) {
     assertPtyRunner(entry, runner, activeTerminalType)
+    assertPtySupportsLaunch(accountLaunch, entry.name, runner)
 
     const launch = buildCodexLaunchCommand(ref, bin)
     const outcome = await runner.run(agent, {
@@ -1996,6 +2020,12 @@ export function createCodexBridge(options = {}) {
       const accountBinding = launch?.binding
       const accountEnv = launch?.env
 
+      // A managed PTY has no verified transport in the shipping terminal
+      // contract. Refuse before a thread is created or a process is spawned.
+      if (entry.execution === 'pty') {
+        assertPtySupportsLaunch(launch, entry.name, activePty)
+      }
+
       // `/usage` is account-scoped and read-only; it must not require, create,
       // or persist a durable thread. It still uses the session's bound home.
       if (entry.execution === 'protocol' && entry.name === 'usage') {
@@ -2039,6 +2069,7 @@ export function createCodexBridge(options = {}) {
           ref,
           terminalType: activeTerminalType,
           env: accountEnv,
+          launch,
         })
       }
 

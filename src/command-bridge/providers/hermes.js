@@ -1516,6 +1516,9 @@ function normalizeHeadlessTransport(value) {
  * @param {Function} [options.runHeadless] Alias for `headless`.
  * @param {object} [options.pty] TUI-aware PTY runner (`run(agent, spec)`, `tui: true`).
  * @param {object} [options.ptyRunner] Alias for `pty`.
+ * @param {boolean} [options.managedPty] Host opt-in: the runner proved it applies
+ *   an account env/argv delta (`accountScoped`/`runWithContext`). Without it a
+ *   managed PTY command fails closed with `NOT_SUPPORTED`.
  * @param {Function} [options.spawn] child_process.spawn-compatible spawner for the default headless runner.
  * @param {Function} [options.killTree] Process-tree killer for the default headless runner.
  * @param {string[]} [options.binArgs] Interpreter/shim arguments for the Hermes binary.
@@ -1749,9 +1752,19 @@ export function createHermesBridge(options = {}) {
     await assertProviderConfigured(profile, cwd)
 
     if (existing && typeof existing.cliSessionId === 'string' && existing.cliSessionId !== '') {
-      if (typeof existing.profile === 'string' && existing.profile !== '' && existing.profile !== profile) {
+      const existingProfile = profileValue(existing.profile)
+      if (existingProfile !== undefined && existingProfile !== profile) {
         throw new Error(
-          `Hermes session ${existing.cliSessionId} belongs to profile "${existing.profile}", not "${profile}"`,
+          `Hermes session ${existing.cliSessionId} belongs to profile "${existingProfile}", not "${profile}"; start a new conversation`,
+        )
+      }
+      // A pre-accounts ref carries no profile. A managed launch may never
+      // consume and rebrand it (contract D.4); only the legacy path may resume
+      // it under the route/default profile it was created with.
+      if (existingProfile === undefined && launch?.mode === 'managed') {
+        throw new Error(
+          `Hermes session ${existing.cliSessionId} has no profile and cannot be resumed `
+          + `under managed profile "${profile}"; start a new conversation`,
         )
       }
       const refreshed = {
@@ -1926,8 +1939,27 @@ export function createHermesBridge(options = {}) {
     }
   }
 
-  async function runPtyCommand({ entry, rawInput, agent, signal, ref }) {
+  /**
+   * A managed launch owns a profile/root pair that the shipping terminal
+   * contract cannot apply. Refuse it unless the injected runner proves an
+   * account env/argv transport; this mirrors the Codex/Grok PTY boundary.
+   */
+  function assertPtySupportsLaunch(launch, entry) {
+    if (launch?.mode !== 'managed') return
+    const capable = options.managedPty === true &&
+      (pty?.accountScoped === true || typeof pty?.runWithContext === 'function')
+    if (capable) return
+    const error = new Error(
+      `Hermes command "/${entry.name}" needs a TUI-aware PTY runner with a verified `
+      + 'managed-account env/argv contract; managed PTY is not supported',
+    )
+    error.code = 'NOT_SUPPORTED'
+    throw error
+  }
+
+  async function runPtyCommand({ entry, rawInput, agent, signal, ref, launch }) {
     assertPtyRunner(entry)
+    assertPtySupportsLaunch(launch, entry)
     const text = buildQuery(entry.name, rawInput)
     const outcome = await pty.run(agent, {
       type: terminalType,
@@ -1937,6 +1969,11 @@ export function createHermesBridge(options = {}) {
       submit: true,
       signal,
       timeoutMs: ptyTimeoutMs,
+      // Only a runner that proved it applies an account env receives one; a
+      // managed launch without that proof was refused above.
+      ...(launch?.mode === 'managed'
+        ? { env: envForLaunch(launch, env, homeOption) }
+        : {}),
     })
 
     const screen = cleanTerminalText(outcome?.text)
@@ -1980,6 +2017,8 @@ export function createHermesBridge(options = {}) {
       agent: input.agent,
       signal: input.signal,
     })
+    // Refuse a managed PTY before the headless session bootstrap or any spawn.
+    if (entry.driver === 'pty') assertPtySupportsLaunch(launch, entry)
     return serialize(dshSessionId, async () => {
       const ref = await ensureSessionInternal({
         provider: input.provider ?? provider,
@@ -2000,6 +2039,7 @@ export function createHermesBridge(options = {}) {
           agent: input.agent,
           signal: input.signal,
           ref,
+          launch,
         })
       }
       return runHeadlessCommand({
