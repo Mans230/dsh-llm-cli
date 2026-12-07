@@ -76,6 +76,8 @@ import {
   QUOTA_TTL_MS as LINK_QUOTA_TTL_MS,
 } from './src/provider-quota.js'
 import { wireAccounts } from './src/accounts/wiring.js'
+import { applyAccountLaunch } from './src/accounts/launch.js'
+import { runCapture as accountsTransportCapture } from './src/accounts/transport.js'
 import { createAccountsApi } from './src/accounts/api.js'
 import { createAccountsRead } from './src/accounts/api-read.js'
 import { createAccountsManager } from './src/accounts/manager.js'
@@ -1749,8 +1751,8 @@ function readOmpCliUsage(dir) {
  * deliberately not copied into the dashboard payload; the credential id (or
  * the report index) is enough to tell two accounts apart.
  */
-async function readOmpQuotas(route, cwd, timeoutMs = 15000) {
-  const { code, stdout } = await runCapture(route, route?.quotaArgs ?? ['usage', '--json'], { cwd, timeoutMs })
+async function readOmpQuotas(route, cwd, timeoutMs = 15000, env = process.env) {
+  const { code, stdout } = await runCapture(route, route?.quotaArgs ?? ['usage', '--json'], { cwd, timeoutMs, env })
   if (code !== 0) throw new Error(`omp usage --json failed (exit ${code ?? 'null'})`)
   const payload = JSON.parse(stdout)
   const quotas = []
@@ -1951,7 +1953,7 @@ function parseHermesInsights(stdout, days) {
  * day. The report's own `Period:` line (parsed into `from`/`to`) names the
  * real bounds, and `scopeDays`/`scopeLabel` carry that honest scope.
  */
-async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
+async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000, env = probeEnv()) {
   const dayCount = days > 0 ? Math.max(1, Math.ceil(days)) : 36500
   const empty = {
     ...blankCliUsage('hermes insights', {
@@ -1973,7 +1975,7 @@ async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
     ? configuredArgs(dayCount)
     : Array.isArray(configuredArgs) ? configuredArgs : ['insights', '--days', String(dayCount)]
   try {
-    const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env: probeEnv() })
+    const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env })
     if (code !== 0) {
       return {
         ...empty,
@@ -1991,9 +1993,9 @@ async function readHermesCliUsage(route, cwd, days = 0, timeoutMs = 30000) {
  * `hermes usage --json`. The document names the upstream provider and plan;
  * the dashboard renders that report instead of inventing a Hermes quota.
  */
-async function readHermesQuotas(route, cwd, timeoutMs = 15000) {
+async function readHermesQuotas(route, cwd, timeoutMs = 15000, env = probeEnv()) {
   const args = Array.isArray(route?.quotaArgs) ? route.quotaArgs : ['usage', '--json']
-  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env: probeEnv() })
+  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env })
   if (code !== 0) {
     throw new Error(`hermes usage --json failed (exit ${code ?? 'null'})${stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : ''}`)
   }
@@ -2143,13 +2145,13 @@ function statsArgsForDays(base, days) {
   return out
 }
 
-async function readOpencodeCliUsage(route, cwd, timeoutMs, argsOverride, scopeDays) {
+async function readOpencodeCliUsage(route, cwd, timeoutMs, argsOverride, scopeDays, env = process.env) {
   const args = Array.isArray(argsOverride) && argsOverride.length > 0
     ? argsOverride
     : Array.isArray(route.statsArgs) && route.statsArgs.length > 0
       ? route.statsArgs
       : ['stats', '--json', '--all', '--models', '--cost']
-  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs })
+  const { code, stdout, stderr } = await runCapture(route, args, { cwd, timeoutMs, env })
   const text = stdout.trim()
   if (code !== 0) {
     throw new Error((stderr || text).trim().slice(0, 300) || `opencode stats exited ${code}`)
@@ -2274,14 +2276,22 @@ async function computePlans(planConfig, cliUsage, adapter, now) {
       const route = adapter?.config?.providers?.opencode
       if (route) {
         try {
+          const statsArgs = statsArgsForDays(route.statsArgs, days)
+          const applied = typeof adapter.applyAccountRead === 'function'
+            ? await adapter.applyAccountRead('opencode', route, statsArgs, {
+                cwd: adapter.config.cwd,
+                env: process.env,
+              })
+            : { route, args: statsArgs, options: { cwd: adapter.config.cwd, env: process.env } }
           const period = await readOpencodeCliUsage(
-            route,
+            applied.route,
             adapter.config.cwd,
             30000,
             // Preserve a profile's own `opencodeStats.args` (provider filter,
             // extra columns) while replacing only the period flag.
-            statsArgsForDays(route.statsArgs, days),
+            applied.args,
             days,
+            applied.options.env,
           )
           usedTokens = period.totalTokens
           usedUsd = period.costUsd
@@ -3682,6 +3692,88 @@ class CliAdapter {
     // A credential change bumps the quota epoch. A probe that started before
     // the change must discard its result instead of caching the old account.
     this.linkQuotaEpoch = 0
+    // WP31 host seam: set by apply() after the lazy accounts composition is
+    // wired. Every audited spawn site below resolves its launch through this
+    // object; until then the adapter behaves exactly as before.
+    this.accounts = undefined
+  }
+
+  /**
+   * The C3 map that owns this provider's durable refs (including the additive
+   * `accountBinding`). Codex/OMP keep their own wrappers over the same file.
+   */
+  sessionMapFor(provider) {
+    if (provider === 'codex') return this.codexSessions.map
+    if (provider === 'omp') return this.ompSessions.map
+    return this.cliSessions
+  }
+
+  /**
+   * Resolve and apply one managed launch to an arbitrary spawn. A missing
+   * account seam (older host/test) returns the original references.
+   */
+  async applyAccountSpawn(provider, route, args, options, context = {}) {
+    if (!this.accounts || typeof this.accounts.getLaunch !== 'function') {
+      return { route, args, options }
+    }
+    const launch = await this.accounts.getLaunch()
+    const baseEnv = options?.env && typeof options.env === 'object' ? options.env : process.env
+    const prepared = typeof context.dshSessionId === 'string' && context.dshSessionId !== ''
+      ? launch.resolve({
+        provider,
+        dshSessionId: context.dshSessionId,
+        route,
+        baseEnv,
+        signal: context.signal,
+      })
+      : launch.resolveSelection({ provider, route, baseEnv })
+    return applyAccountLaunch(route, args, options, prepared.context)
+  }
+
+  /** Fresh-selection (quota/read) context; quota reads are not session-bound. */
+  async accountReadLaunch(provider, route, baseEnv = process.env) {
+    if (!this.accounts || typeof this.accounts.getLaunch !== 'function') return undefined
+    const launch = await this.accounts.getLaunch()
+    return launch.resolveSelection({ provider, route, baseEnv }).context
+  }
+
+  /**
+   * Apply the fresh-selection context to a read probe. This is the audited
+   * quota/usage path: `launch.route/args/options` are what a bounded capture
+   * receives, so a managed home/profile can never be silently ignored.
+   */
+  async applyAccountRead(provider, route, args, options) {
+    const context = await this.accountReadLaunch(
+      provider,
+      route,
+      options?.env && typeof options.env === 'object' ? options.env : process.env,
+    )
+    if (!context) return { route, args, options }
+    return applyAccountLaunch(route, args, options, context)
+  }
+
+  /**
+   * Turn preparation: resolve the sticky binding, persist a fresh managed
+   * selection at the plan point, and hold the store-use lease until the
+   * streamed turn ends. The release is always idempotent.
+   */
+  async prepareAccountTurn(provider, route, options) {
+    if (!this.accounts || typeof this.accounts.getLaunch !== 'function') {
+      return { context: undefined, release: async () => {} }
+    }
+    const launch = await this.accounts.getLaunch()
+    if (typeof options?.sessionId !== 'string' || options.sessionId === '') {
+      const prepared = launch.resolveSelection({ provider, route, baseEnv: process.env })
+      return { context: prepared.context, release: async () => {} }
+    }
+    const prepared = await launch.prepare({
+      provider,
+      dshSessionId: options.sessionId,
+      route,
+      baseEnv: process.env,
+      signal: options.signal,
+    })
+    return { context: prepared.context, release: prepared.release }
   }
 
   /**
@@ -3714,18 +3806,37 @@ class CliAdapter {
   defaultCodexStartThread() {
     const route = this.config.providers?.codex
     if (!route) return undefined
-    const spawn = (_bin, args, options) => spawnCommand(
-      route,
-      route.appServerArgs ?? args,
-      options,
-    )
-    return async ({ model, cwd, signal } = {}) => {
+    return async ({ model, cwd, signal, dshSessionId } = {}) => {
       const directory = typeof cwd === 'string' && cwd.length > 0 ? cwd : this.config.cwd
+      // A command can create the durable thread before any turn. The same
+      // selected account (or a supplied session identity, once WP32 passes it)
+      // must supply CODEX_HOME here; legacy keeps the original env/argv.
+      let spawnContext
+      let spawnEnv = process.env
+      if (this.accounts && typeof this.accounts.getLaunch === 'function') {
+        const launch = this.accounts.getLaunch()
+        const baseEnv = process.env
+        const prepared = typeof dshSessionId === 'string' && dshSessionId !== ''
+          ? launch.resolve({ provider: 'codex', dshSessionId, route, baseEnv, signal })
+          : launch.resolveSelection({ provider: 'codex', route, baseEnv })
+        spawnContext = prepared.context
+        spawnEnv = applyAccountLaunch(route, [], { env: baseEnv }, spawnContext).options.env
+      }
+      const spawn = (_bin, args, options) => {
+        // Keep the legacy `route.appServerArgs ?? args` choice byte-identical;
+        // a managed context only folds its env/argv prefix on top.
+        const baseArgs = route.appServerArgs ?? args ?? ['app-server', '--listen', 'stdio://']
+        const baseOptions = { ...options, env: options?.env ?? spawnEnv }
+        const applied = spawnContext
+          ? applyAccountLaunch(route, baseArgs, baseOptions, spawnContext)
+          : { route, args: baseArgs, options: baseOptions }
+        return spawnCommand(applied.route, applied.args, applied.options)
+      }
       const protocol = createCodexProtocolClient({
         bin: route.bin,
         spawn,
         cwd: directory,
-        env: process.env,
+        env: spawnEnv,
       })
       const result = await protocol.request({
         method: 'thread/start',
@@ -4399,10 +4510,17 @@ class CliAdapter {
     if (pending) return pending
     const epoch = this.linkQuotaEpoch
     const run = (async () => {
-      const { code, stdout } = await runCapture(route, route?.quotaArgs ?? ['usage', '--json'], {
+      const baseEnv = probeEnv(this.quotaEnv())
+      const applied = await this.applyAccountRead(
+        'omp',
+        route,
+        route?.quotaArgs ?? ['usage', '--json'],
+        { cwd: this.config.cwd, env: baseEnv },
+      )
+      const { code, stdout } = await runCapture(applied.route, applied.args, {
         cwd: this.config.cwd,
         timeoutMs: 15000,
-        env: probeEnv(this.quotaEnv()),
+        env: applied.options.env,
       })
       if (code !== 0) throw new Error(`omp usage --json failed (exit ${code ?? 'null'})`)
       let payload
@@ -4427,12 +4545,19 @@ class CliAdapter {
     if (pending) return pending
     const epoch = this.linkQuotaEpoch
     const run = (async () => {
-      const args = Array.isArray(route?.quotaArgs) ? [...route.quotaArgs] : ['usage', '--json']
+      const baseEnv = probeEnv(this.quotaEnv())
+      const applied = await this.applyAccountRead(
+        'hermes',
+        route,
+        Array.isArray(route?.quotaArgs) ? route.quotaArgs : ['usage', '--json'],
+        { cwd: this.config.cwd, env: baseEnv },
+      )
+      const args = [...applied.args]
       if (!args.includes('--provider')) args.push('--provider', provider)
-      const { code, stdout } = await runCapture(route, args, {
+      const { code, stdout } = await runCapture(applied.route, args, {
         cwd: this.config.cwd,
         timeoutMs: 15000,
-        env: probeEnv(this.quotaEnv()),
+        env: applied.options.env,
       })
       if (code !== 0) throw new Error(`hermes usage --json failed (exit ${code ?? 'null'})`)
       let payload
@@ -4465,11 +4590,15 @@ class CliAdapter {
     const run = extractOpencodeKey({
       env: this.quotaEnv(),
       source,
-      run: (args) => runCapture(route, args, {
-        cwd: this.config.cwd,
-        timeoutMs: 15000,
-        env: probeEnv(this.quotaEnv()),
-      }),
+      run: async (args) => {
+        const applied = await this.applyAccountRead(
+          'opencode',
+          route,
+          args,
+          { cwd: this.config.cwd, timeoutMs: 15000, env: probeEnv(this.quotaEnv()) },
+        )
+        return runCapture(applied.route, applied.args, applied.options)
+      },
     }).catch(() => ({ note: 'Quota needs an OpenCode API key' }))
       .then((result) => {
         if (epoch === this.linkQuotaEpoch) this.linkQuotaSources.set(key, { at: Date.now(), value: result })
@@ -4509,8 +4638,14 @@ class CliAdapter {
         const env = probeEnv(this.quotaEnv())
         const codexHome = link?.codexHome ?? route?.codexHome ?? env.CODEX_HOME
         if (typeof codexHome === 'string' && codexHome.length > 0) env.CODEX_HOME = codexHome
-        const limits = await readLiveCodexLimits(route, this.config.cwd, {
-          env,
+        const applied = await this.applyAccountRead(
+          'codex',
+          route,
+          route.appServerArgs ?? ['app-server', '--listen', 'stdio://'],
+          { cwd: this.config.cwd, env },
+        )
+        const limits = await readLiveCodexLimits(applied.route, this.config.cwd, {
+          env: applied.options.env,
           signedOutNote: 'ChatGPT sign-in required for Codex quota',
         })
         return normalizeCodexLimits(limits)
@@ -4672,7 +4807,14 @@ class CliAdapter {
     // Each probe owns its own failure, so they can run together: a slow or
     // broken quota command only blanks that route's section.
     const codexLiveProbe = fullCodex && codexRoute?.liveQuota
-      ? readLiveCodexLimits(codexRoute, this.config.cwd).then((live) => {
+      ? (async () => {
+          const applied = await this.applyAccountRead(
+            'codex',
+            codexRoute,
+            codexRoute.appServerArgs ?? ['app-server', '--listen', 'stdio://'],
+            { cwd: this.config.cwd, env: probeEnv(this.quotaEnv()) },
+          )
+          const live = await readLiveCodexLimits(applied.route, this.config.cwd, { env: applied.options.env })
           const observedAt = Date.now()
           fullCodex.limits = {}
           fullCodex.limitsObservedAt = {}
@@ -4688,26 +4830,52 @@ class CliAdapter {
             fullCodex.limitsStale[key] = false
           }
           fullCodex.limitsSource = 'live'
-        }).catch((error) => {
+        })().catch((error) => {
           fullCodex.limitsSource = 'recorded'
           fullCodex.liveQuotaError = String(error.message).slice(0, 300)
         })
       : Promise.resolve()
 
     const ompQuotaProbe = this.config.providers.omp
-      ? readOmpQuotas(this.config.providers.omp, this.config.cwd).then((quotas) => {
+      ? (async () => {
+          const baseEnv = probeEnv(this.quotaEnv())
+          const applied = await this.applyAccountRead(
+            'omp',
+            this.config.providers.omp,
+            this.config.providers.omp.quotaArgs ?? ['usage', '--json'],
+            { cwd: this.config.cwd, env: baseEnv },
+          )
+          const quotas = await readOmpQuotas(
+            applied.route,
+            this.config.cwd,
+            15000,
+            applied.options.env,
+          )
           fullOmp.quotas = quotas
           fullOmp.quotasCheckedAt = Date.now()
-        }).catch((error) => {
+        })().catch((error) => {
           fullOmp.quotas = []
           fullOmp.quotaError = String(error?.message ?? error).slice(0, 300)
         })
       : Promise.resolve()
 
     const hermesUsageProbe = this.config.providers.hermes
-      ? readHermesCliUsage(this.config.providers.hermes, this.config.cwd, windowDays).then((result) => {
+      ? (async () => {
+          const applied = await this.applyAccountRead(
+            'hermes',
+            this.config.providers.hermes,
+            this.config.providers.hermes.insightsArgs ?? ['insights'],
+            { cwd: this.config.cwd, env: probeEnv(this.quotaEnv()) },
+          )
+          const result = await readHermesCliUsage(
+            applied.route,
+            this.config.cwd,
+            windowDays,
+            30000,
+            applied.options.env,
+          )
           fullHermes = result
-        }).catch((error) => {
+        })().catch((error) => {
           fullHermes = {
             ...blankCliUsage('hermes insights', { cost: false, cache: false, cacheReason: 'Hermes insights reports no cache-read counter', rateLimits: true, perStep: false }),
             quotas: [],
@@ -4729,7 +4897,18 @@ class CliAdapter {
             return
           }
           try {
-            hermesQuotas = await readHermesQuotas(this.config.providers.hermes, this.config.cwd)
+            const applied = await this.applyAccountRead(
+              'hermes',
+              this.config.providers.hermes,
+              this.config.providers.hermes.quotaArgs ?? ['usage', '--json'],
+              { cwd: this.config.cwd, env: probeEnv(this.quotaEnv()) },
+            )
+            hermesQuotas = await readHermesQuotas(
+              applied.route,
+              this.config.cwd,
+              15000,
+              applied.options.env,
+            )
             hermesQuotasCheckedAt = Date.now()
             this.quotaFailures.delete('hermes')
           } catch (error) {
@@ -4740,15 +4919,23 @@ class CliAdapter {
       : Promise.resolve()
 
     const opencodeProbe = this.config.providers.opencode
-      ? readOpencodeCliUsage(
-          this.config.providers.opencode,
-          this.config.cwd,
-          30000,
-          daysArg,
-          statsDays,
-        ).then((usage) => {
+      ? (async () => {
+          const applied = await this.applyAccountRead(
+            'opencode',
+            this.config.providers.opencode,
+            Array.isArray(daysArg) ? daysArg : [],
+            { cwd: this.config.cwd, env: process.env },
+          )
+          const usage = await readOpencodeCliUsage(
+            applied.route,
+            this.config.cwd,
+            30000,
+            daysArg,
+            statsDays,
+            applied.options.env,
+          )
           value.opencode = usage
-        }).catch((error) => {
+        })().catch((error) => {
           value.opencode = {
             ...blankCliUsage('opencode stats', { cost: true, rateLimits: false, perStep: true }),
             note: String(error?.message ?? error),
@@ -4953,6 +5140,25 @@ class CliAdapter {
       throw new Error(launchError)
     }
 
+    // Resolve the account launch once, before CLI-session planning: a bound
+    // home/profile must be chosen before a durable thread/session resumes, and
+    // a fresh managed selection persists its binding here. A conflict fails
+    // closed instead of silently using another store.
+    let accountTurn
+    try {
+      accountTurn = await this.prepareAccountTurn(provider, route, options)
+    } catch (error) {
+      this.recordFailure(provider, options.model, turnStartedAt, error.message)
+      throw error
+    }
+    const releaseAccount = async () => {
+      const release = accountTurn?.release
+      accountTurn = undefined
+      if (typeof release === 'function') {
+        try { await release() } catch { /* the turn result is already decided */ }
+      }
+    }
+
     const offeredTools = this.config.toolBridge === 'json' && Array.isArray(options.tools) ? options.tools : []
     const bridgeEnabled = offeredTools.length > 0
     let promptFile
@@ -5093,16 +5299,24 @@ class CliAdapter {
       if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
         throw new Error('llm-cli: the route produced an invalid CLI argument list')
       }
-      child = spawnCommand(route, args, {
+      const spawnOptions = {
         cwd, windowsHide: true, env: process.env,
         stdio: [acpPrompt || codexInput || promptStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-      })
+      }
+      const launched = accountTurn?.context
+        ? applyAccountLaunch(route, args, spawnOptions, accountTurn.context)
+        : { route, args, options: spawnOptions }
+      child = spawnCommand(launched.route, launched.args, launched.options)
       child.stdin?.on('error', () => {})
       // omp reads a piped prompt until EOF; closing stdin starts the turn.
       if (promptStdin && !acpPrompt && !codexInput) child.stdin?.end(prompt)
     } catch (error) {
       removePromptDir()
       removeEphemeralSession()
+      // The streaming `finally` below is not reached when planning/prompt/
+      // spawn preparation throws. Release the store-use lease here before
+      // rethrowing so a failed pre-spawn never leaves an active use behind.
+      await releaseAccount()
       this.recordFailure(provider, options.model, turnStartedAt, error.message)
       throw error
     }
@@ -5438,6 +5652,7 @@ class CliAdapter {
         // new session/thread. The mapping was reset above, so plan() will
         // replay the full DSH transcript into a fresh CLI session or thread.
         finishCleanup()
+        await releaseAccount()
         yield* this.streamUnlocked({
           ...options,
           ...(provider === 'codex' ? { _codexRetry: true } : { _ompRetry: true }),
@@ -5618,6 +5833,7 @@ class CliAdapter {
         }
       }
       finishCleanup()
+      await releaseAccount()
     }
   }
 }
@@ -6735,7 +6951,28 @@ class SignInManager {
     // Set by apply() to drop dashboard caches after a tool-driven credential
     // change. The quota layer may replace this with a broader invalidation.
     this.onCredentialsChanged = undefined
+    // WP31 optional trusted account context. Legacy overloads never redirect
+    // to the selected managed account; only an explicit account id (or a turn
+    // launch) may change the store a probe reads.
+    this.accounts = undefined
     this.ttlMs = Number.isFinite(config?.signInTtlMs) && config.signInTtlMs > 0 ? config.signInTtlMs : DEFAULT_SIGN_IN_TTL_MS
+  }
+
+  /**
+   * Apply a trusted sign-in/status launch. With no explicit account this is a
+   * byte-identical legacy context (never the selected managed row), matching
+   * the freeze's "old overloads unchanged" rule.
+   */
+  applyAccountProbe(provider, route, args, options, accountId) {
+    if (!this.accounts || typeof this.accounts.getLaunch !== 'function') {
+      return { route, args, options }
+    }
+    const launch = this.accounts.getLaunch()
+    const baseEnv = options?.env && typeof options.env === 'object' ? options.env : process.env
+    const prepared = typeof accountId === 'string' && accountId !== ''
+      ? launch.resolveAccount({ provider, accountId, route, baseEnv })
+      : launch.resolveLegacy({ provider, route, baseEnv })
+    return applyAccountLaunch(route, args, options, prepared.context)
   }
 
   routeFor(provider, linkId) {
@@ -6858,11 +7095,15 @@ class SignInManager {
     const route = this.config.providers[provider]
     const login = LOGIN[provider]
     const args = this.legacyProbeArgs(provider)
-    const { code, stdout, stderr } = await runCapture(route, args, {
-      cwd: this.config.cwd,
-      timeoutMs: 30000,
-      env: probeEnv(),
-    }).catch(() => ({ code: null, stdout: '', stderr: '' }))
+    const applied = this.applyAccountProbe(
+      provider,
+      route,
+      args,
+      { cwd: this.config.cwd, timeoutMs: 30000, env: probeEnv() },
+      route?.accountId,
+    )
+    const { code, stdout, stderr } = await runCapture(applied.route, applied.args, applied.options)
+      .catch(() => ({ code: null, stdout: '', stderr: '' }))
     const text = `${stdout}\n${stderr}`
     const predicate = route?.signedIn ?? login?.signedIn
     const stdoutOnly = (route?.signedInStdout ?? login?.signedInStdout) === true
@@ -6900,11 +7141,15 @@ class SignInManager {
       || typeof route?.signedIn === 'function'
       || route?.signedInStdout !== undefined
     const args = this.statusProbeArgs(provider)
-    const { code, stdout, stderr } = await runCapture(route, args, {
-      cwd: this.config.cwd,
-      timeoutMs: 30000,
-      env: probeEnv(),
-    }).catch(() => ({ code: null, stdout: '', stderr: '' }))
+    const applied = this.applyAccountProbe(
+      provider,
+      route,
+      args,
+      { cwd: this.config.cwd, timeoutMs: 30000, env: probeEnv() },
+      route?.accountId,
+    )
+    const { code, stdout, stderr } = await runCapture(applied.route, applied.args, applied.options)
+      .catch(() => ({ code: null, stdout: '', stderr: '' }))
     const text = `${stdout}\n${stderr}`
     const direct = !routeOverride && probe ? probe.signedProviders(stdout) : undefined
     const statuses = new Map()
@@ -7001,18 +7246,37 @@ class SignInManager {
         ...options,
       }),
     }
+    // Sign-out is a legacy overload: it must target the CLI's own store, not
+    // an implicitly selected managed account. An explicit account id may be
+    // supplied later through `link.accountId`.
+    const appliedIo = this.applyAccountProbe(
+      provider,
+      route,
+      [],
+      { cwd: this.config.cwd, timeoutMs: 30000, env: process.env },
+      link?.accountId,
+    )
+    const accountIo = {
+      cwd: appliedIo.options?.cwd ?? io.cwd,
+      runCapture: (args, options = {}) => runCapture(appliedIo.route, args, {
+        cwd: appliedIo.options?.cwd ?? this.config.cwd,
+        timeoutMs: 30000,
+        env: appliedIo.options?.env ?? process.env,
+        ...options,
+      }),
+    }
     let result
     if (typeof logout === 'function') {
       // No link name means the legacy route sign-out: let the adapter clear the
       // CLI's whole credential set. A named link (even the default one) limits
       // the removal to that link's provider.
-      result = await logout(route, io, linkId === undefined ? undefined : link)
+      result = await logout(route, accountIo, linkId === undefined ? undefined : link)
     } else {
       const args = typeof logoutArgs === 'function' ? logoutArgs(route, link) : logoutArgs
       if (!Array.isArray(args) || args.length === 0 || args.some((arg) => typeof arg !== 'string')) {
         throw new Error(`llm-cli: "${provider}" sign-out has no valid command`)
       }
-      const completed = await io.runCapture(args)
+      const completed = await accountIo.runCapture(args)
       if (completed.code !== 0) {
         const detail = stripAnsi(`${completed.stdout}\n${completed.stderr}`).trim().slice(-500)
         throw new Error(`llm-cli: "${provider}" sign-out failed (exit ${completed.code ?? 'unknown'})${detail ? `: ${detail}` : ''}`)
@@ -7050,12 +7314,14 @@ class SignInManager {
       return { ...instructions, resumed: true }
     }
     this.failures.delete(key)
-    const child = spawnCommand(route, loginArgs, {
-      cwd: this.config.cwd,
-      windowsHide: true,
-      env: process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const applied = this.applyAccountProbe(
+      provider,
+      route,
+      loginArgs,
+      { cwd: this.config.cwd, windowsHide: true, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+      link?.accountId,
+    )
+    const child = spawnCommand(applied.route, applied.args, applied.options)
     let text = ''
     let entry
     const collect = (chunk) => {
@@ -9310,11 +9576,32 @@ export function apply(ctx, config) {
     return accountsPending
   }
   ctx.effect?.(() => () => accountsPending?.dispose())
+  // One session-map facade over the provider's real C3 store. Codex/OMP keep
+  // their own wrapper over the same file; the others share cliSessions. The
+  // facade is lazy, so composing accounts still reads no session file.
+  const accountsSessionMap = {
+    get: (dshSessionId, provider) => adapter.sessionMapFor(provider).get(dshSessionId, provider),
+    set: (ref) => adapter.sessionMapFor(ref.provider).set(ref),
+    commit: (ref, options) => {
+      const map = adapter.sessionMapFor(ref.provider)
+      return typeof map.commit === 'function' ? map.commit(ref, options) : map.set(ref)
+    },
+    remove: (dshSessionId, provider) => adapter.sessionMapFor(provider).remove(dshSessionId, provider),
+    removeForSession: (dshSessionId) => {
+      for (const provider of routeNames) {
+        try { adapter.sessionMapFor(provider).removeForSession(dshSessionId) } catch { /* best effort */ }
+      }
+    },
+  }
   const accountsWiring = wireAccounts({
     normalized,
     setup,
     signIn: manager,
     adapter,
+    sessionMap: accountsSessionMap,
+    transport: { runCapture: accountsTransportCapture },
+    spawn: spawnCommand,
+    killTree: killProcessTree,
     logger: ctx.logger,
     factories: {
       manager: (input) => createAccountsManager({ ...input, pending: pendingForAccounts() }),
@@ -9328,6 +9615,10 @@ export function apply(ctx, config) {
     },
   })
   ctx.effect?.(() => () => accountsWiring.dispose())
+  // The turn adapter and the sign-in manager resolve their audited spawn sites
+  // through this seam. Assignment is in-memory and starts no probe.
+  adapter.accounts = accountsWiring
+  manager.accounts = accountsWiring
   // A tool-driven sign-out or settled sign-in changes the credential store
   // outside the setup endpoint. Drop the cached dashboard answers, including
   // any in-flight quota probe, so the next paint reports the new credential.

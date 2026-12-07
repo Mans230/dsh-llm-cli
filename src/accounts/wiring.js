@@ -25,11 +25,31 @@
  * Nothing here logs account data: there is no account data at apply time.
  */
 import { dirname, join } from 'node:path'
+import { spawn as nodeSpawn } from 'node:child_process'
 import { createStoreLocks } from './locks.js'
 import { createAccountRegistry, defaultAccountRegistryFile } from './registry.js'
 import { AccountError, ERROR_CODES } from './types.js'
+import {
+  applyAccountLaunch,
+  bindingKeyOf,
+  resolveLaunchContext,
+} from './launch.js'
+import { createSessionBindings } from './session-bindings.js'
+import { runCapture as boundedRunCapture } from './transport.js'
+import { createCodexAccounts } from './codex-accounts.js'
+import { createGrokAccounts } from './grok-accounts.js'
+import { createOpencodeAccounts } from './opencode-accounts.js'
+import { createOmpAccounts } from './omp-accounts.js'
+import { createHermesAccounts } from './hermes-accounts.js'
 
 const COMPONENTS = Object.freeze(['registry', 'manager', 'actions', 'api'])
+const OMP_RPC_METHODS = Object.freeze([
+  'get_login_providers',
+  'get_logout_accounts',
+  'get_session_stats',
+])
+const OMP_RPC_TIMEOUT_MS = 60_000
+const OMP_RPC_MAX_TIMEOUT_MS = 600_000
 
 function unavailable(component) {
   return new AccountError(
@@ -76,6 +96,177 @@ function factoryFromModule(component, module) {
     default:
       return undefined
   }
+}
+
+function ompFailure(message, code = ERROR_CODES.UNAVAILABLE) {
+  return new AccountError(code, message)
+}
+
+function defaultSpawn(route, args, options) {
+  const bin = typeof route === 'string' ? route : route?.bin
+  const prefix = typeof route === 'string' ? [] : route?.binArgs ?? []
+  if (typeof bin !== 'string' || bin === '') throw ompFailure('the OMP CLI is not configured')
+  return nodeSpawn(bin, [...prefix, ...args], options)
+}
+
+function defaultKill(child) {
+  try {
+    if (child && child.exitCode === null) child.kill('SIGKILL')
+  } catch {
+    // The process is already gone.
+  }
+}
+
+/**
+ * OMP-native JSON-lines RPC (`{type,id}` framing), not the WP13 JSON-RPC
+ * client. WIRING-FREEZE requires ready gating, string-id correlation and the
+ * `data` mapping for OMP. The allowlist includes the session proof
+ * (`get_session_stats`) and each physical session is serialized so two callers
+ * never share one transcript.
+ *
+ * Every call owns one bounded child. Options may name a profile, session
+ * directory and resume id; the profile prefix is emitted exactly once before
+ * the `--mode rpc` verb. Errors are value-free.
+ */
+export function createOmpNativeRpc(options = {}) {
+  const spawnProcess = typeof options.spawn === 'function' ? options.spawn : defaultSpawn
+  const killTree = typeof options.killTree === 'function' ? options.killTree : defaultKill
+  const route = options.route
+  const cwd = typeof options.cwd === 'string' && options.cwd !== '' ? options.cwd : process.cwd()
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env
+  const queues = new Map()
+  let nextId = 0
+
+  function timeoutFor(value) {
+    if (!Number.isFinite(value) || value <= 0) return OMP_RPC_TIMEOUT_MS
+    return Math.min(Math.floor(value), OMP_RPC_MAX_TIMEOUT_MS)
+  }
+
+  function invoke(method, params, callOptions) {
+    const signal = callOptions?.signal
+    if (signal?.aborted) {
+      return Promise.reject(new AccountError(ERROR_CODES.CANCELLED, 'OMP RPC was cancelled'))
+    }
+    const profile = typeof callOptions?.profile === 'string' && callOptions.profile !== ''
+      ? callOptions.profile
+      : undefined
+    const sessionDir = typeof callOptions?.sessionDir === 'string' && callOptions.sessionDir !== ''
+      ? callOptions.sessionDir
+      : undefined
+    const resume = typeof callOptions?.resume === 'string' && callOptions.resume !== ''
+      ? callOptions.resume
+      : undefined
+    const args = []
+    if (profile) args.push('--profile', profile)
+    args.push('--mode', 'rpc')
+    if (sessionDir && resume) args.push('--session-dir', sessionDir, '--resume', resume)
+    else args.push('--no-session')
+    const baseRoute = route && typeof route === 'object'
+      ? { bin: route.bin, binArgs: route.binArgs ?? [] }
+      : route
+
+    return new Promise((resolve, reject) => {
+      let child
+      let settled = false
+      let timer
+      let buffer = ''
+      let ready = false
+      const id = `req_${++nextId}`
+      const finish = (error, value) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        signal?.removeEventListener?.('abort', onAbort)
+        try { killTree(child) } catch { /* already gone */ }
+        if (error) reject(error)
+        else resolve(value)
+      }
+      const onAbort = () => finish(new AccountError(ERROR_CODES.CANCELLED, 'OMP RPC was cancelled'))
+      try {
+        child = spawnProcess(baseRoute, args, {
+          cwd,
+          env,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+      } catch {
+        reject(ompFailure('OMP RPC could not start'))
+        return
+      }
+      if (!child || typeof child.on !== 'function' || !child.stdout || !child.stdin) {
+        finish(ompFailure('OMP RPC could not start'))
+        return
+      }
+      const send = () => {
+        try {
+          child.stdin.write(`${JSON.stringify({ ...params, type: method, id })}\n`)
+        } catch {
+          finish(ompFailure('OMP RPC could not send the request'))
+        }
+      }
+      child.on('error', () => finish(ompFailure('OMP RPC could not start')))
+      child.on('close', () => {
+        if (!settled) finish(ompFailure('OMP RPC exited before answering'))
+      })
+      child.stdin.on?.('error', () => finish(ompFailure('OMP RPC stdin failed')))
+      child.stderr?.on?.('error', () => {})
+      child.stderr?.resume?.()
+      child.stdout.setEncoding?.('utf8')
+      child.stdout.on('data', (chunk) => {
+        buffer += String(chunk)
+        let index
+        while ((index = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, index).trim()
+          buffer = buffer.slice(index + 1)
+          if (!line) continue
+          let frame
+          try { frame = JSON.parse(line) } catch { continue }
+          if (frame?.type === 'ready') {
+            if (!ready) {
+              ready = true
+              send()
+            }
+            continue
+          }
+          if (frame?.type !== 'response' || frame.id !== id) continue
+          if (frame.success === false) {
+            const message = typeof frame?.error?.message === 'string' && frame.error.message !== ''
+              ? frame.error.message.slice(0, 300)
+              : 'OMP RPC failed'
+            finish(ompFailure(message, ERROR_CODES.SPAWN_FAILED))
+            return
+          }
+          finish(null, frame.data)
+        }
+      })
+      timer = setTimeout(() => finish(ompFailure('OMP RPC timed out', ERROR_CODES.TIMEOUT)), timeoutFor(callOptions?.timeoutMs))
+      signal?.addEventListener?.('abort', onAbort, { once: true })
+    })
+  }
+
+  function rpc(method, params = {}, callOptions = {}) {
+    if (!OMP_RPC_METHODS.includes(method)) {
+      return Promise.reject(new AccountError(ERROR_CODES.INVALID_INPUT, 'unsupported OMP RPC method'))
+    }
+    const key = [
+      callOptions?.profile ?? '',
+      callOptions?.sessionDir ?? '',
+      callOptions?.resume ?? '',
+    ].join('\u0000')
+    const previous = queues.get(key) ?? Promise.resolve()
+    const current = previous.then(
+      () => invoke(method, params, callOptions),
+      () => invoke(method, params, callOptions),
+    )
+    queues.set(key, current)
+    const cleanup = () => {
+      if (queues.get(key) === current) queues.delete(key)
+    }
+    current.then(cleanup, cleanup)
+    return current
+  }
+
+  return { rpc }
 }
 
 /**
@@ -130,6 +321,10 @@ export function wireAccounts(input = {}) {
     disposed: false,
     disposePromise: undefined,
     registry: undefined,
+    bindings: undefined,
+    adapters: undefined,
+    ompRpc: undefined,
+    launch: undefined,
   }
   let locksInstance
   function getLocks() {
@@ -183,6 +378,357 @@ export function wireAccounts(input = {}) {
     return state.registry
   }
 
+  function ompRpcForAdapters() {
+    if (state.ompRpc !== undefined) return state.ompRpc
+    const ompRoute = normalized.providers?.omp
+    if (!ompRoute) return undefined
+    state.ompRpc = createOmpNativeRpc({
+      spawn: input.spawn,
+      killTree: input.killTree,
+      route: ompRoute,
+      cwd: normalized.cwd,
+      env: process.env,
+    })
+    return state.ompRpc
+  }
+
+  /**
+   * The five read adapters, built once on first manager construction. They
+   * never spawn at build time; each probe resolves its own account scope. The
+   * host injects one bounded transport (WP13) for capture paths, while OMP
+   * gets its native `{type,id}` RPC client because JSON-RPC framing is wrong
+   * for that CLI.
+   */
+  function getAdapters() {
+    if (state.disposed) throw unavailable('adapters')
+    if (state.adapters !== undefined) return state.adapters
+    const routes = normalized.providers && typeof normalized.providers === 'object'
+      ? normalized.providers
+      : {}
+    const capture = typeof input.transport?.runCapture === 'function'
+      ? input.transport.runCapture
+      : boundedRunCapture
+    const adapters = new Map()
+    const define = (provider, build) => {
+      if (!routes[provider]) return
+      try {
+        const value = build()
+        if (value !== undefined && value !== null) adapters.set(provider, value)
+      } catch (error) {
+        input.logger?.warn?.(
+          `llm-cli: accounts ${provider} adapter is unavailable: ${String(error?.message ?? error).slice(0, 200)}`,
+        )
+      }
+    }
+    define('codex', () => createCodexAccounts({
+      runCapture: capture,
+      env: process.env,
+      platform,
+      config: normalized,
+      appServerArgs: routes.codex.appServerArgs,
+      timeoutMs: 30_000,
+    }))
+    define('grok', () => createGrokAccounts({
+      runCapture: capture,
+      env: process.env,
+      platform,
+      config: normalized,
+      timeoutMs: 30_000,
+    }))
+    define('opencode', () => createOpencodeAccounts({
+      runCapture: capture,
+      env: process.env,
+      platform,
+      route: routes.opencode,
+      config: normalized,
+      timeoutMs: 30_000,
+    }))
+    define('hermes', () => createHermesAccounts({
+      runCapture: capture,
+      env: process.env,
+      platform,
+      profile: routes.hermes.profile,
+      timeoutMs: 30_000,
+    }))
+    define('omp', () => {
+      const ompRpc = ompRpcForAdapters()
+      if (!ompRpc) return undefined
+      return createOmpAccounts({
+        rpc: ompRpc.rpc,
+        platform,
+        sessionDir: normalized.sessionDir,
+        profile: routes.omp.profile,
+      })
+    })
+    state.adapters = adapters
+    return adapters
+  }
+
+  /** Sticky session bindings; constructed on first launch resolution. */
+  function getBindings() {
+    if (state.disposed) throw unavailable('session bindings')
+    if (state.bindings !== undefined) return state.bindings
+    if (!input.sessionMap || typeof input.sessionMap.get !== 'function') {
+      throw unavailable('session bindings')
+    }
+    state.bindings = createSessionBindings({
+      sessionMap: input.sessionMap,
+      registry: getRegistry(),
+      launch: { bindingKeyOf },
+      // The shared WP05 lock proxy: store-use leases and registry writes share
+      // one physical lock domain.
+      stores: locks,
+      generationOf: typeof input.generationOf === 'function' ? input.generationOf : () => 0,
+      now,
+      logger: input.logger,
+      env: process.env,
+      platform,
+      config: normalized,
+      paths: input.paths,
+      homeDir: input.homeDir,
+    })
+    return state.bindings
+  }
+
+  function launchContextFor(provider, resolved, route, baseEnv, requestPlatform) {
+    const targetPlatform = requestPlatform ?? platform
+    if (resolved.kind === 'conflict') {
+      const code = resolved.error?.code
+      throw new AccountError(
+        code === ERROR_CODES.CONFLICT || code === ERROR_CODES.REGISTRY_DEGRADED ||
+          code === ERROR_CODES.INVALID_INPUT
+          ? code
+          : ERROR_CODES.CONFLICT,
+        typeof resolved.error?.message === 'string'
+          ? resolved.error.message
+          : 'the account binding could not be resolved',
+      )
+    }
+    if (resolved.kind === 'legacy') {
+      return resolveLaunchContext({
+        provider,
+        route,
+        account: null,
+        mode: 'legacy',
+        baseEnv,
+        platform: targetPlatform,
+      })
+    }
+    let row
+    try {
+      row = getRegistry().get(resolved.accountId)
+    } catch {
+      throw new AccountError(ERROR_CODES.REGISTRY_DEGRADED, 'the account registry is unreadable')
+    }
+    if (!row || row.provider !== provider) {
+      throw new AccountError(ERROR_CODES.CONFLICT, 'the bound account is no longer available')
+    }
+    return resolveLaunchContext({
+      provider,
+      route,
+      account: row,
+      mode: 'managed',
+      baseEnv,
+      platform: targetPlatform,
+    })
+  }
+
+  /** Fresh-session resolution: the current registry selection, else legacy. */
+  function resolveSelection(input) {
+    const provider = input.provider
+    const baseEnv = input.baseEnv ?? input.env ?? process.env
+    const targetPlatform = input.platform ?? platform
+    const legacy = () => ({
+      resolved: {
+        kind: 'legacy',
+        source: 'legacy',
+        accountId: null,
+        bindingKey: `legacy:${provider}`,
+        scopeKey: '',
+        generation: 0,
+        proof: 'legacy',
+      },
+      context: resolveLaunchContext({
+        provider,
+        route: input.route,
+        account: null,
+        mode: 'legacy',
+        baseEnv,
+        platform: targetPlatform,
+      }),
+      account: null,
+    })
+    const registry = getRegistry()
+    if (registry.degraded === true) return legacy()
+    let selection
+    try {
+      selection = registry.selection(provider)
+    } catch {
+      return legacy()
+    }
+    if (selection === undefined || selection === null || selection === '' ||
+      selection === `${provider}:default`) {
+      return legacy()
+    }
+    let row
+    try {
+      row = registry.get(selection)
+    } catch {
+      return legacy()
+    }
+    if (!row || row.provider !== provider) return legacy()
+    return {
+      resolved: {
+        kind: 'selection',
+        source: 'selection',
+        accountId: row.id,
+        bindingKey: bindingKeyOf(row, { provider, platform: targetPlatform }),
+        scopeKey: '',
+        generation: 0,
+        proof: row.binding?.kind === 'default' ? 'legacy' : undefined,
+      },
+      context: resolveLaunchContext({
+        provider,
+        route: input.route,
+        account: row,
+        mode: 'managed',
+        baseEnv,
+        platform: targetPlatform,
+      }),
+      account: row,
+    }
+  }
+
+  function resolveLaunch(input = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new AccountError(ERROR_CODES.INVALID_INPUT, 'launch input must be an object')
+    }
+    if (!input.dshSessionId) return resolveSelection(input)
+    const bindings = getBindings()
+    const resolved = bindings.resolve({
+      dshSessionId: input.dshSessionId,
+      provider: input.provider,
+      route: input.route,
+      baseEnv: input.baseEnv ?? input.env ?? process.env,
+      platform: input.platform ?? platform,
+      paths: input.paths,
+      config: normalized,
+      homeDir: input.homeDir,
+    })
+    return {
+      resolved,
+      context: launchContextFor(
+        input.provider,
+        resolved,
+        input.route,
+        input.baseEnv ?? input.env ?? process.env,
+        input.platform ?? platform,
+      ),
+      account: resolved.kind === 'legacy' ? null : getRegistry().get(resolved.accountId),
+    }
+  }
+
+  /** Unchanged legacy execution for an audited probe/sign-in overload. */
+  function resolveLegacy(input = {}) {
+    const provider = input.provider
+    return {
+      resolved: {
+        kind: 'legacy',
+        source: 'legacy',
+        accountId: null,
+        bindingKey: `legacy:${provider}`,
+        scopeKey: '',
+        generation: 0,
+        proof: 'legacy',
+      },
+      context: resolveLaunchContext({
+        provider,
+        route: input.route,
+        account: null,
+        mode: 'legacy',
+        baseEnv: input.baseEnv ?? input.env ?? process.env,
+        platform: input.platform ?? platform,
+      }),
+      account: null,
+    }
+  }
+
+  /** One explicit trusted account, used only when the caller names it. */
+  function resolveAccount(input = {}) {
+    const provider = input.provider
+    if (typeof input.accountId !== 'string' || input.accountId === '') {
+      throw new AccountError(ERROR_CODES.INVALID_INPUT, 'an account id is required')
+    }
+    let row
+    try {
+      row = getRegistry().get(input.accountId)
+    } catch {
+      throw new AccountError(ERROR_CODES.REGISTRY_DEGRADED, 'the account registry is unreadable')
+    }
+    if (!row || row.provider !== provider) {
+      throw new AccountError(ERROR_CODES.CONFLICT, 'the selected account is no longer available')
+    }
+    return {
+      resolved: {
+        kind: 'selection',
+        source: 'selection',
+        accountId: row.id,
+        bindingKey: bindingKeyOf(row, { provider, platform: input.platform ?? platform }),
+        scopeKey: '',
+        generation: 0,
+        proof: undefined,
+      },
+      context: resolveLaunchContext({
+        provider,
+        route: input.route,
+        account: row,
+        mode: 'managed',
+        baseEnv: input.baseEnv ?? input.env ?? process.env,
+        platform: input.platform ?? platform,
+      }),
+      account: row,
+    }
+  }
+
+  async function prepareLaunch(input = {}) {
+    if (state.disposed) throw unavailable('session bindings')
+    const prepared = resolveLaunch(input)
+    let release = async () => {}
+    // Legacy execution stays byte-identical and does not touch a lock. A
+    // managed turn persists its binding at the same plan point as the CLI
+    // session id and holds the store-use lease through the spawn.
+    if (prepared.resolved.kind !== 'legacy' && input.dshSessionId) {
+      const bindings = getBindings()
+      await bindings.commit({
+        dshSessionId: input.dshSessionId,
+        provider: input.provider,
+        resolved: prepared.resolved,
+      })
+      const lease = await bindings.acquire({
+        dshSessionId: input.dshSessionId,
+        provider: input.provider,
+        resolved: prepared.resolved,
+        metadata: { signal: input.signal },
+      })
+      release = () => lease.release()
+    }
+    return { ...prepared, release }
+  }
+
+  function getLaunch() {
+    if (state.disposed) throw unavailable('launch')
+    state.launch ??= Object.freeze({
+      resolve: resolveLaunch,
+      resolveSelection,
+      resolveLegacy,
+      resolveAccount,
+      prepare: prepareLaunch,
+      apply: applyAccountLaunch,
+      bindingKeyOf,
+    })
+    return state.launch
+  }
+
   function componentInput(component) {
     const base = {
       config: normalized,
@@ -203,7 +749,9 @@ export function wireAccounts(input = {}) {
       getActions,
       getApi,
     }
-    if (component === 'manager') return { ...base, registry: getRegistry() }
+    if (component === 'manager') {
+      return { ...base, registry: getRegistry(), adapters: getAdapters() }
+    }
     if (component === 'actions') return { ...base, manager: built.manager, registry: getRegistry() }
     return {
       ...base,
@@ -272,6 +820,9 @@ export function wireAccounts(input = {}) {
       for (let index = values.length - 1; index >= 0; index -= 1) {
         await disposeValue(values[index]).catch(() => {})
       }
+      if (state.bindings !== undefined) {
+        await disposeValue(state.bindings).catch(() => {})
+      }
       if (locksInstance !== undefined) {
         await disposeValue(locksInstance).catch(() => {})
       }
@@ -279,6 +830,10 @@ export function wireAccounts(input = {}) {
       built.actions = undefined
       built.manager = undefined
       state.registry = undefined
+      state.bindings = undefined
+      state.adapters = undefined
+      state.ompRpc = undefined
+      state.launch = undefined
       locksInstance = undefined
     })()
     return state.disposePromise
@@ -291,8 +846,14 @@ export function wireAccounts(input = {}) {
     get api() { return built.api },
     get locks() { return locksInstance },
     get lockRoot() { return lockRoot },
+    get bindings() { return state.bindings },
+    get adapters() { return state.adapters },
+    get launch() { return state.launch },
     getRegistry,
     getLocks,
+    getAdapters,
+    getBindings,
+    getLaunch,
     getManager,
     getActions,
     getApi,
