@@ -4135,10 +4135,21 @@ class CliAdapter {
     // second-long child processes behind the dashboard's first paint.
     const entries = await Promise.all(Object.entries(this.config.providers).map(async ([id, route]) => {
       const configured = modelEntries(route.models)
-      const signedIn = route.signedInFromCatalog
+      const specs = providerLinks(id, route)
+      const catalogSignedIn = route.signedInFromCatalog
         ? await this.loadOmpModelInfo().then(() => Object.keys(this.ompModelInfo?.byModel ?? {}).length > 0)
-        : this.signIn
-          ? await this.signIn.status(id).then((status) => status.signedIn).catch(() => null)
+        : undefined
+      const linkStatuses = this.signIn && specs.length > 0
+        ? typeof this.signIn.statuses === 'function'
+          ? await this.signIn.statuses(id).catch(() => [])
+          : await Promise.all(specs.map((spec) =>
+              this.signIn.status(id, spec.id).catch(() => ({ signedIn: null, error: '' })),
+            ))
+        : []
+      const signedIn = route.signedInFromCatalog
+        ? catalogSignedIn
+        : linkStatuses.length > 0
+          ? linkStatuses.some((status) => status.signedIn === true)
           : null
       // No model filter is configured, so the route offers whatever the CLI
       // lists (listModels already falls back to the default model).
@@ -4151,6 +4162,16 @@ class CliAdapter {
         displayName: route.displayName ?? id,
         signedIn,
         signInOptional: LOGIN[id]?.optional === true,
+        links: specs.map((spec, index) => ({
+          ...spec,
+          signedIn: typeof linkStatuses[index]?.signedIn === 'boolean'
+            ? linkStatuses[index].signedIn
+            : spec.default && route.signedInFromCatalog
+              ? signedIn
+              : null,
+          error: linkStatuses[index]?.error ?? '',
+          quota: null,
+        })),
         bin: Array.isArray(route.bin) ? route.bin[0] : route.bin,
         defaultModel: route.defaultModel,
         models: listedModels.map((model) => ({ id: model, ...this.limitsFor(id, model) })),
@@ -5639,6 +5660,9 @@ const LOGIN = {
         return false
       }
     },
+    // OMP can run from its configured/free model set without a linked provider
+    // account, so a missing credential must not read as a broken route.
+    optional: true,
     note: 'Opens browser sign-in for omp’s openai-codex provider. Set providers.omp.loginArgs to choose another provider.',
   },
   hermes: {
@@ -5661,7 +5685,84 @@ const LOGIN = {
       return new RegExp(`(?:${providers})[^\\n]*✓\\s+(?!(?:not|no|missing|off|disabled|expired|invalid|failed|error|revoked)\\b)(?!\\()\\S`, 'i').test(text)
     },
     note: 'Starts Hermes device sign-in for its openai-codex provider. Set providers.hermes.loginArgs to choose another provider.',
+    // Hermes is usable from a configured/free provider without a linked
+    // account; a missing credential must not read as a broken route.
+    optional: true,
   },
+}
+
+/**
+ * The native account surface each CLI ships with. A route with no explicit
+ * `links` list gets this one default link so the dashboard and tools have the
+ * same shape for every CLI. Later bases add curated provider links on top.
+ */
+const NATIVE_LINKS = {
+  codex: { id: 'codex-plan', label: 'Codex plan', provider: 'openai' },
+  grok: { id: 'grok-plan', label: 'Grok plan', provider: 'xai' },
+  opencode: { id: 'opencode-console', label: 'OpenCode account', provider: 'opencode' },
+  omp: { id: 'omp-default', label: 'OMP account', provider: 'openai-codex' },
+  hermes: { id: 'hermes-default', label: 'Hermes account', provider: 'openai-codex' },
+}
+
+for (const [id, login] of Object.entries(LOGIN)) {
+  if (Array.isArray(login.links) && login.links.length > 0) continue
+  const native = NATIVE_LINKS[id] ?? { id: `${id}-default`, label: `${id} account`, provider: id }
+  login.links = [{
+    id: native.id,
+    label: native.label,
+    provider: native.provider,
+    kind: 'oauth',
+    loginArgs: login.loginArgs,
+    logout: login.logout,
+    logoutArgs: login.logoutArgs,
+    statusArgs: login.statusArgs,
+    signedIn: login.signedIn,
+    signedInStdout: login.signedInStdout,
+    note: login.note,
+    quota: id,
+    default: true,
+  }]
+}
+
+/** The link list a route exposes: a route override wins over the built-in list. */
+function routeLinks(provider, route) {
+  if (Array.isArray(route?.links) && route.links.length > 0) return route.links
+  const login = LOGIN[provider]
+  return Array.isArray(login?.links) ? login.links : []
+}
+
+/** The public, non-secret link specs for one CLI. */
+function providerLinks(provider, route) {
+  const login = LOGIN[provider]
+  if (!login) return []
+  return routeLinks(provider, route).map((link) => ({
+    id: link.id,
+    label: link.label,
+    provider: link.provider,
+    kind: link.kind ?? 'oauth',
+    optional: login.optional === true,
+    default: link.default === true,
+    note: link.note,
+  }))
+}
+
+/** Resolve a link id (or the CLI's default link when none is named). */
+function linkFor(provider, linkId, route) {
+  const links = routeLinks(provider, route)
+  if (links.length === 0) return undefined
+  if (linkId === undefined || linkId === null || linkId === '') {
+    return links.find((link) => link.default === true) ?? links[0]
+  }
+  return links.find((link) => link.id === linkId)
+}
+
+/**
+ * Pending sign-ins are keyed by the default link's provider id for backward
+ * compatibility, and by `provider:link` for any additional link.
+ */
+function signInKey(provider, linkId, route) {
+  const link = linkFor(provider, linkId, route)
+  return !linkId || link?.default ? provider : `${provider}:${link?.id ?? linkId}`
 }
 
 /** Pull the page and short code out of a CLI device-code prompt. */
@@ -5866,29 +5967,48 @@ class SignInManager {
     this.ttlMs = Number.isFinite(config?.signInTtlMs) && config.signInTtlMs > 0 ? config.signInTtlMs : DEFAULT_SIGN_IN_TTL_MS
   }
 
-  routeFor(provider) {
+  routeFor(provider, linkId) {
     const route = this.config.providers[provider]
     const login = LOGIN[provider]
     if (!route || !login) throw new Error(`llm-cli: no sign-in is known for provider "${provider}"`)
-    // A route may override the sign-in commands (used by tests and by a CLI
-    // whose login verb differs from the built-in one).
+    const link = linkFor(provider, linkId, route)
+    if (linkId && !link) throw new Error(`llm-cli: "${provider}" has no provider link "${linkId}"`)
+    // A route may override the default link's commands (used by tests and by a
+    // CLI whose login verb differs from the built-in one). A named non-default
+    // link always uses its own command.
+    const useRouteOverride = !linkId || link?.default === true
+    const pick = (routeValue, linkValue, loginValue) =>
+      (useRouteOverride ? routeValue : undefined) ?? linkValue ?? loginValue
     return {
       route,
       login,
-      loginArgs: route.loginArgs ?? login.loginArgs,
-      logout: route.logout ?? login.logout,
-      logoutArgs: route.logoutArgs ?? login.logoutArgs,
-      statusArgs: route.statusArgs ?? login.statusArgs,
-      signedIn: route.signedIn ?? login.signedIn,
-      signedInStdout: route.signedInStdout ?? login.signedInStdout === true,
-      note: route.signInNote ?? login.note,
+      link,
+      loginArgs: pick(route.loginArgs, link?.loginArgs, login.loginArgs),
+      logout: useRouteOverride ? (route.logout ?? link?.logout ?? login.logout) : link?.logout,
+      logoutArgs: useRouteOverride ? (route.logoutArgs ?? link?.logoutArgs ?? login.logoutArgs) : link?.logoutArgs,
+      statusArgs: pick(route.statusArgs, link?.statusArgs, login.statusArgs),
+      signedIn: pick(route.signedIn, link?.signedIn, login.signedIn),
+      signedInStdout: pick(route.signedInStdout, link?.signedInStdout, login.signedInStdout) === true,
+      note: (useRouteOverride ? route.signInNote : undefined) ?? link?.note ?? login.note,
     }
   }
 
+  /** The key a pending sign-in uses for one provider link. */
+  keyFor(provider, linkId) {
+    return signInKey(provider, linkId, this.config.providers[provider])
+  }
+
+  /** Probe every provider link on a CLI in parallel. */
+  async statuses(provider) {
+    const route = this.config.providers[provider]
+    const links = routeLinks(provider, route)
+    return Promise.all(links.map((link) => this.status(provider, link.id)))
+  }
+
   /** Ask the CLI itself whether it is already signed in. */
-  async status(provider) {
-    const { route, signedIn, statusArgs, signedInStdout } = this.routeFor(provider)
-    if (this.setup && !this.setup.status(provider).installed) return { signedIn: false, text: 'CLI not installed' }
+  async status(provider, linkId) {
+    const { route, signedIn, statusArgs, signedInStdout, link } = this.routeFor(provider, linkId)
+    if (this.setup && !this.setup.status(provider).installed) return { signedIn: false, text: 'CLI not installed', link: link?.id }
     const { code, stdout, stderr } = await runCapture(route, statusArgs, {
       cwd: this.config.cwd,
       timeoutMs: 30000,
@@ -5897,7 +6017,12 @@ class SignInManager {
     const text = `${stdout}\n${stderr}`
     // A status probe must both succeed and identify an authenticated account.
     // OpenCode's negative-text predicate alone also accepts empty/error output.
-    return { signedIn: code === 0 && signedIn(signedInStdout ? stdout : text), text: text.trim(), error: this.failures.get(provider) ?? '' }
+    return {
+      signedIn: code === 0 && signedIn(signedInStdout ? stdout : text),
+      text: text.trim(),
+      error: this.failures.get(signInKey(provider, linkId, route)) ?? '',
+      link: link?.id,
+    }
   }
 
   /**
@@ -5905,10 +6030,10 @@ class SignInManager {
    * user-facing counterpart to start(): the CLI still owns the credential, and
    * the caller only sees the device instruction or the result.
    */
-  async signOut(provider) {
-    const { route, logout, logoutArgs } = this.routeFor(provider)
+  async signOut(provider, linkId) {
+    const { route, logout, logoutArgs, link } = this.routeFor(provider, linkId)
     if (typeof logout !== 'function' && !logoutArgs) {
-      throw new Error(`llm-cli: no sign-out is known for provider "${provider}"`)
+      throw new Error(`llm-cli: no sign-out is known for provider "${provider}"${linkId ? ` link "${linkId}"` : ''}`)
     }
     const io = {
       cwd: this.config.cwd,
@@ -5921,9 +6046,9 @@ class SignInManager {
     }
     let result
     if (typeof logout === 'function') {
-      result = await logout(route, io)
+      result = await logout(route, io, link)
     } else {
-      const args = typeof logoutArgs === 'function' ? logoutArgs(route) : logoutArgs
+      const args = typeof logoutArgs === 'function' ? logoutArgs(route, link) : logoutArgs
       if (!Array.isArray(args) || args.length === 0 || args.some((arg) => typeof arg !== 'string')) {
         throw new Error(`llm-cli: "${provider}" sign-out has no valid command`)
       }
@@ -5934,27 +6059,32 @@ class SignInManager {
       }
       result = { removed: 1, output: stripAnsi(`${completed.stdout}\n${completed.stderr}`).trim().slice(-600) }
     }
-    this.failures.delete(provider)
-    const status = await this.status(provider)
-    return { ...result, signedIn: status.signedIn }
+    this.failures.delete(signInKey(provider, linkId, route))
+    const status = await this.status(provider, linkId)
+    return { ...result, signedIn: status.signedIn, link: link?.id ?? linkId }
   }
 
   /**
    * Start a sign-in and return the device instruction as soon as the CLI
    * prints it, leaving the process waiting for the human to approve.
    */
-  async start(provider, signal) {
+  async start(provider, linkId, signal) {
+    if (linkId && typeof linkId === 'object' && !Array.isArray(linkId)) {
+      signal = linkId
+      linkId = undefined
+    }
     if (signal?.aborted) throw new Error('llm-cli: sign-in was aborted')
     await this.setup?.ensure(provider)
     if (signal?.aborted) throw new Error('llm-cli: sign-in was aborted')
-    const existing = this.pending.get(provider)
+    const { route, loginArgs, note, link } = this.routeFor(provider, linkId)
+    const key = signInKey(provider, linkId, route)
+    const existing = this.pending.get(key)
     if (existing) {
       const instructions = await existing.instructions
       if (signal?.aborted) throw new Error('llm-cli: sign-in was aborted')
       return { ...instructions, resumed: true }
     }
-    this.failures.delete(provider)
-    const { route, loginArgs, note } = this.routeFor(provider)
+    this.failures.delete(key)
     const child = spawnCommand(route, loginArgs, {
       cwd: this.config.cwd,
       windowsHide: true,
@@ -5981,23 +6111,23 @@ class SignInManager {
       child.on('error', (error) => resolve({ code: null, text: `${text}\n${error.message}` }))
     })
 
-    entry = { child, done, url: undefined, code: undefined, timer: undefined }
-    this.pending.set(provider, entry)
-    const onAbort = () => this.cancel(provider)
+    entry = { child, done, url: undefined, code: undefined, timer: undefined, key, link: link?.id, provider }
+    this.pending.set(key, entry)
+    const onAbort = () => this.cancel(provider, linkId)
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) onAbort()
     done.then((result) => {
       entry.result = result
-      if (!entry.cancelled && result.code !== 0) this.failures.set(provider, `The ${provider} sign-in failed (exit ${result.code ?? 'unknown'})`)
+      if (!entry.cancelled && result.code !== 0) this.failures.set(key, `The ${provider} sign-in failed (exit ${result.code ?? 'unknown'})`)
       clearTimeout(entry.timer)
       signal?.removeEventListener('abort', onAbort)
-      if (this.pending.get(provider) === entry) this.pending.delete(provider)
+      if (this.pending.get(key) === entry) this.pending.delete(key)
     })
-    entry.instructions = this.waitForInstructions(provider, entry, signal, note)
+    entry.instructions = this.waitForInstructions(provider, entry, signal, note, key)
     return entry.instructions
   }
 
-  async waitForInstructions(provider, entry, signal, note) {
+  async waitForInstructions(provider, entry, signal, note, key) {
     // Poll for the prompt rather than reading one line: the CLI may print the
     // URL and the code on separate writes.
     const deadline = Date.now() + 15000
@@ -6013,43 +6143,51 @@ class SignInManager {
 
     if (signal?.aborted) throw new Error('llm-cli: sign-in was aborted')
     if (entry.cancelled) throw new Error('llm-cli: sign-in was canceled')
-    const { url, code, result } = entry
+    const { url, code, result, link } = entry
+    const label = link ? `${provider} ${link}` : provider
     if (result) {
-      if (result.code !== 0) throw new Error(`llm-cli: "${provider}" sign-in failed (exit ${result.code ?? 'unknown'})`)
-      if (!url && !code) throw new Error(`llm-cli: "${provider}" sign-in exited before printing a code`)
+      if (result.code !== 0) throw new Error(`llm-cli: "${label}" sign-in failed (exit ${result.code ?? 'unknown'})`)
+      if (!url && !code) throw new Error(`llm-cli: "${label}" sign-in exited before printing a code`)
     } else {
-      entry.timer = setTimeout(() => this.cancel(provider), this.ttlMs)
+      entry.timer = setTimeout(() => this.cancelKey(key), this.ttlMs)
       entry.timer.unref?.()
     }
 
-    return { url, code, note }
+    return { url, code, note, link }
   }
 
-  /** Close a waiting login when its caller or plugin goes away. */
-  cancel(provider) {
-    const entry = this.pending.get(provider)
+  /** Close one pending sign-in by its internal key. */
+  cancelKey(key) {
+    const entry = this.pending.get(key)
     if (!entry) return false
     entry.cancelled = true
-    this.pending.delete(provider)
+    this.pending.delete(key)
     clearTimeout(entry.timer)
     if (entry.child.exitCode === null) killProcessTree(entry.child)
     return true
   }
 
+  /** Close a waiting login when its caller or plugin goes away. */
+  cancel(provider, linkId) {
+    return this.cancelKey(signInKey(provider, linkId, this.config.providers[provider]))
+  }
+
   /** Report whether a started sign-in finished, within a short bound. */
-  async settle(provider, waitMs) {
-    const entry = this.pending.get(provider)
-    if (!entry) return { pending: false }
+  async settle(provider, waitMs, linkId) {
+    const route = this.config.providers[provider]
+    const key = signInKey(provider, linkId, route)
+    const entry = this.pending.get(key)
+    if (!entry) return { pending: false, link: linkFor(provider, linkId, route)?.id }
     const result = await Promise.race([
       entry.done,
       new Promise((resolve) => setTimeout(() => resolve(undefined), waitMs)),
     ])
-    if (result === undefined) return { pending: true, url: entry.url, code: entry.code }
-    this.pending.delete(provider)
+    if (result === undefined) return { pending: true, url: entry.url, code: entry.code, link: entry.link }
+    this.pending.delete(key)
     clearTimeout(entry.timer)
     if (entry.child.exitCode === null) killProcessTree(entry.child)
-    const status = await this.status(provider)
-    return { pending: false, signedIn: status.signedIn, output: result.text.trim().slice(0, 600), code: result.code }
+    const status = await this.status(provider, linkId)
+    return { pending: false, signedIn: status.signedIn, output: result.text.trim().slice(0, 600), code: result.code, link: entry.link }
   }
 }
 
@@ -7437,13 +7575,69 @@ ${
 `
 }
 
+/** Labels and deadline for the agent-callable sign-out approval. */
+const SIGNOUT_APPROVE = 'Sign out'
+const SIGNOUT_REJECT = 'Cancel'
+const SIGNOUT_CONFIRM_TIMEOUT_MS = 120 * 1000
+const SIGNOUT_TIMED_OUT = Symbol('provider-signout-timeout')
+
+/**
+ * Build the host-approval seam for the agent-callable sign-out tool.
+ *
+ * A model may request sign-out, but only a human may approve removing stored
+ * credentials. Every failure mode refuses: a missing user-question service, no
+ * calling agent, a subagent caller, a failed/timed-out request, or any answer
+ * that does not select the approve label.
+ */
+function createProviderSignoutConfirm(userQuestions, timeoutMs = SIGNOUT_CONFIRM_TIMEOUT_MS) {
+  return async (agent, message, signal) => {
+    if (typeof userQuestions?.ask !== 'function') return false
+    if (agent === null || typeof agent !== 'object') return false
+    if (agent.session?.header?.origin === 'subagent') return false
+    const id = 'provider-signout-confirmation'
+    let timer
+    try {
+      const request = Promise.resolve().then(() => userQuestions.ask({
+        agent,
+        ...(signal === undefined ? {} : { signal }),
+        questions: [{
+          id,
+          question: message,
+          detail: 'The model wants to remove stored credentials for one provider link. Other linked accounts stay signed in.',
+          header: 'Sign-out approval',
+          options: [{ label: SIGNOUT_APPROVE }, { label: SIGNOUT_REJECT }],
+          intent: { kind: 'approval', approve: SIGNOUT_APPROVE, reject: SIGNOUT_REJECT },
+        }],
+      }))
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(SIGNOUT_TIMED_OUT), timeoutMs)
+        timer.unref?.()
+      })
+      const answer = await Promise.race([request, timeout])
+      if (answer === SIGNOUT_TIMED_OUT) return false
+      const item = Array.isArray(answer?.answers)
+        ? answer.answers.find((entry) => entry?.id === id)
+        : undefined
+      return Array.isArray(item?.selected) && item.selected.includes(SIGNOUT_APPROVE)
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
 /** JSON Schema for the sign-in tools' shared `provider` argument. */
 const SIGNIN_PARAMS = {
   type: 'object',
   properties: {
     provider: {
       type: 'string',
-      description: 'Which CLI to sign in: "grok", "codex", "opencode", "omp", or "hermes".',
+      description: 'Which CLI: "grok", "codex", "opencode", "omp", or "hermes".',
+    },
+    link: {
+      type: 'string',
+      description: 'Optional provider link id from the route facts (for example "codex-plan", "claude-plan", "nous-portal", "opencode-go"). Omit for the CLI default.',
     },
   },
   required: ['provider'],
@@ -7451,21 +7645,25 @@ const SIGNIN_PARAMS = {
 }
 
 /** The registry-ready tool definitions this plugin contributes. */
-function buildTools(manager) {
+function buildTools(manager, confirm) {
   const render = (_args, value) => [{ type: 'text', text: String(value) }]
+  const linkOf = (args) => (typeof args?.link === 'string' && args.link.length > 0 ? args.link : undefined)
+  const linkLabel = (provider, link) => (link ? `${provider} (${link})` : provider)
+  const approveSignout = typeof confirm === 'function' ? confirm : async () => false
   return [
     {
       name: 'provider_signin',
       description:
-        'Install a missing provider CLI when automatic installation is enabled, then start account sign-in. Returns a real URL and device code for browser approval. Supports Grok, Codex, OpenCode, OMP and Hermes.',
+        'Install a missing provider CLI when automatic installation is enabled, then start account sign-in for one provider link. Returns a real URL and device code for browser approval. Supports Grok, Codex, OpenCode, OMP and Hermes; omit "link" for the CLI default.',
       parameters: SIGNIN_PARAMS,
       output: { schema: { type: 'string' }, render },
       async execute(args, exec) {
         const provider = String(args?.provider ?? '').toLowerCase()
-        const before = await manager.status(provider)
-        if (before.signedIn) return `Already signed in to "${provider}".`
-        const started = await manager.start(provider, exec?.signal)
-        const lines = [`Sign-in started for "${provider}".`]
+        const link = linkOf(args)
+        const before = await manager.status(provider, link)
+        if (before.signedIn) return `Already signed in to "${linkLabel(provider, link)}".`
+        const started = await manager.start(provider, link, exec?.signal)
+        const lines = [`Sign-in started for "${linkLabel(provider, link)}".`]
         if (started.note) lines.push(started.note)
         if (started.resumed) lines.push('A sign-in for this provider is already waiting.')
         if (started.url) lines.push(`Open: ${started.url}`)
@@ -7483,14 +7681,42 @@ function buildTools(manager) {
       output: { schema: { type: 'string' }, render },
       async execute(args) {
         const provider = String(args?.provider ?? '').toLowerCase()
-        const settled = await manager.settle(provider, 20000)
+        const link = linkOf(args)
+        const settled = await manager.settle(provider, 20000, link)
         if (settled.pending) {
-          return `Still waiting for the "${provider}" sign-in to be approved. Code: ${settled.code ?? '(none printed)'}`
+          return `Still waiting for the "${linkLabel(provider, link)}" sign-in to be approved. Code: ${settled.code ?? '(none printed)'}`
         }
-        const status = await manager.status(provider)
+        const status = await manager.status(provider, link)
         return status.signedIn
-          ? `"${provider}" is now signed in.`
-          : `"${provider}" is still not signed in.${settled.output ? `\n${settled.output}` : ''}`
+          ? `"${linkLabel(provider, link)}" is now signed in.`
+          : `"${linkLabel(provider, link)}" is still not signed in.${settled.output ? `\n${settled.output}` : ''}`
+      },
+    },
+    {
+      name: 'provider_signout',
+      description:
+        'Remove the credential a CLI stored for one provider link (or the CLI default). Only that link is removed; other linked accounts stay signed in.',
+      parameters: SIGNIN_PARAMS,
+      output: { schema: { type: 'string' }, render },
+      async execute(args, exec) {
+        const provider = String(args?.provider ?? '').toLowerCase()
+        const link = linkOf(args)
+        const label = linkLabel(provider, link)
+        let approved = false
+        try {
+          approved = await approveSignout(
+            exec?.agent,
+            `Remove the stored credential for "${label}"?`,
+            exec?.signal,
+          )
+        } catch {
+          approved = false
+        }
+        if (!approved) {
+          return `Sign-out cancelled. The credential for "${label}" was not removed. Ask the user to approve the sign-out, then call provider_signout again.`
+        }
+        const result = await manager.signOut(provider, link)
+        return result.output || `Signed out "${label}".`
       },
     },
   ]
@@ -7782,7 +8008,16 @@ export function apply(ctx, config) {
   // `tools` is optional: the route still works where the harness exposes no
   // tool surface, only the sign-in tools are unavailable there.
   ctx.inject(['tools'], (child) => {
-    const tools = buildTools(manager)
+    // Sign-out mutates stored credentials, so the agent tool asks the host's
+    // user-question seam before it removes anything. The service is resolved
+    // lazily: if it is absent, the tool still registers but refuses every call.
+    const confirm = (agent, message, signal) => {
+      const userQuestions = typeof ctx.get === 'function'
+        ? ctx.get('userQuestions')
+        : ctx.userQuestions
+      return createProviderSignoutConfirm(userQuestions)(agent, message, signal)
+    }
+    const tools = buildTools(manager, confirm)
     for (const tool of tools) child.tools.register(tool)
     ctx.logger?.info?.(`llm-cli: registered sign-in tools ${tools.map((tool) => tool.name).join(', ')}`)
   })
@@ -7885,7 +8120,7 @@ export function apply(ctx, config) {
             return
           }
           response.end(JSON.stringify({ actionToken: updates.actionToken, autoInstall: normalized.autoInstall, remote: !local,
-            providers: Object.keys(normalized.providers).map(id => ({ id, ...setup.status(id) })) }))
+            providers: Object.keys(normalized.providers).map(id => ({ id, ...setup.status(id), links: providerLinks(id, normalized.providers[id]) })) }))
         },
       }),
       child.webServer.register({
@@ -7901,22 +8136,23 @@ export function apply(ctx, config) {
           try {
             const body = JSON.parse(await readRequestBody(request))
             const provider = body.provider
+            const link = typeof body.link === 'string' && body.link.length > 0 ? body.link : undefined
             setup.route(provider)
             // Credential actions are safe for a remote owner holding the
             // dashboard token; installing a binary stays on the host.
-            if (!local && !['signin', 'signout', 'status', 'cancel'].includes(body.action)) { reply(403, { error: 'Install actions run on the host only' }); return }
+            if (!local && !['signin', 'signout', 'link', 'unlink', 'status', 'cancel'].includes(body.action)) { reply(403, { error: 'Install actions run on the host only' }); return }
             let result
             if (body.action === 'install') result = await setup.ensure(provider, { manual: true })
-            else if (body.action === 'cancel') result = { cancelled: manager.cancel(provider) }
-            else if (body.action === 'signout') result = await manager.signOut(provider)
-            else if (body.action === 'signin') {
-              const before = await manager.status(provider)
-              result = before.signedIn ? { signedIn: true } : { signedIn: false, pending: true, ...await manager.start(provider) }
+            else if (body.action === 'cancel') result = { cancelled: manager.cancel(provider, link) }
+            else if (body.action === 'signout' || body.action === 'unlink') result = await manager.signOut(provider, link)
+            else if (body.action === 'signin' || body.action === 'link') {
+              const before = await manager.status(provider, link)
+              result = before.signedIn ? { signedIn: true, link } : { signedIn: false, pending: true, link, ...await manager.start(provider, link) }
             } else if (body.action === 'status') {
-              const status = await manager.status(provider)
-              const pending = manager.pending.get(provider)
-              result = { signedIn: status.signedIn, pending: !!pending, url: pending?.url, code: pending?.code, error: status.signedIn ? '' : status.error }
-              if (status.signedIn && pending) manager.cancel(provider)
+              const status = await manager.status(provider, link)
+              const pending = manager.pending.get(manager.keyFor(provider, link))
+              result = { signedIn: status.signedIn, pending: !!pending, url: pending?.url, code: pending?.code, error: status.signedIn ? '' : status.error, link }
+              if (status.signedIn && pending) manager.cancel(provider, link)
             } else throw new Error('Unknown setup action')
             adapter.invalidateCaches()
             reply(200, { ...result, ...setup.status(provider) })
@@ -8311,6 +8547,7 @@ export {
   codexBinCandidates,
   compareVersions,
   computePlans,
+  createProviderSignoutConfirm,
   createTurnStdoutWindow,
   currentVersion,
   describeRoutes,
@@ -8320,6 +8557,7 @@ export {
   parseHermesConfigYaml,
   probeEnv,
   periodWindow,
+  providerLinks,
   parseGrokLine,
   readGrokCliUsage,
   readGrokModelLimits,
