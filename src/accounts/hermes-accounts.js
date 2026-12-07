@@ -1,0 +1,902 @@
+/**
+ * Read-only Hermes account adapter.
+ *
+ * Hermes stores provider credentials in a per-profile credential pool and the
+ * only secret-free, per-entry view is the human `hermes auth list` text. This
+ * adapter runs that one command (with an optional `-p <profile>` prefix),
+ * parses the documented block grammar defensively, and never reads `auth.json`,
+ * `.env`, a token file or any other credential store.
+ *
+ * The transient `\u2190` marker in `auth list` is a "next up" peek, not a persisted
+ * active account; rows expose it as `nextUp` and never as "Active". Mutations
+ * (add/use/remove/re-auth/delete-data) are deliberately unsupported in this
+ * slice and return `NOT_SUPPORTED`; no add/remove/priority/logout command is
+ * ever spawned.
+ *
+ * The injected `runCapture` uses the host's existing signature:
+ * `(route, args, { env, signal, timeoutMs })` resolving to
+ * `{ code, stdout, stderr }`. Passing `signal` is what lets the runner kill the
+ * child process on timeout or caller cancellation.
+ */
+import { projectAccountView, redactAccountText } from './adapter.js'
+import { ACCOUNT_STATUS, ERROR_CODES, PROVIDERS, TIMEOUT_MS } from './types.js'
+
+export const HERMES_PROVIDER = 'hermes'
+export const HERMES_LIST_ARGS = Object.freeze(['auth', 'list'])
+
+const READ_ONLY_REASON = 'Hermes account changes are not supported by this read-only adapter'
+const PROFILE_ENV_NAME = 'HERMES_PROFILE'
+const MAX_OUTPUT_BYTES = 512 * 1024
+const MAX_PROFILE_LENGTH = 200
+const MAX_SOURCE_LENGTH = 200
+
+/** Internal status forms documented by Hermes research §2.1. */
+const FORM = Object.freeze({
+  ready: 'ready',
+  rateLimited: 'rate-limited',
+  authFailed: 'auth-failed',
+  signedOut: 'signed-out',
+})
+
+const STATUS_VALUES = new Set(ACCOUNT_STATUS)
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Strip terminal colour/OSC noise so a coloured list still parses. */
+function stripAnsi(value) {
+  return String(value ?? '')
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+}
+
+function cleanText(value, maxLength = 200) {
+  if (typeof value !== 'string') return undefined
+  const text = value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text === '' ? undefined : text.slice(0, maxLength)
+}
+
+function cleanLabel(value) {
+  return cleanText(value, 200)
+}
+
+function parseChanged() {
+  const error = new Error('Hermes auth list output changed')
+  error.code = ERROR_CODES.PARSE_CHANGED
+  return error
+}
+
+/**
+ * A profile is a single argv value, so the only unsafe forms are a leading
+ * dash (flag injection), a control character or an over-long name. It is never
+ * interpolated into a shell string.
+ *
+ * @returns {{profile?: string, invalid?: true}}
+ */
+function normalizeProfile(value) {
+  if (value === undefined || value === null) return {}
+  if (typeof value !== 'string') return { invalid: true }
+  const text = value.trim()
+  if (text === '') return {}
+  if (text.length > MAX_PROFILE_LENGTH || text.startsWith('-') || /[\u0000-\u001f\u007f]/.test(text)) {
+    return { invalid: true }
+  }
+  return { profile: text }
+}
+
+/** The route profile wins over the factory default, exactly once. */
+function profileFrom(route, fallback) {
+  if (isPlainObject(route) && typeof route.profile === 'string' && route.profile.trim() !== '') {
+    return normalizeProfile(route.profile)
+  }
+  return normalizeProfile(fallback)
+}
+
+/**
+ * A clean probe environment: the injected base env is copied, an ambient
+ * `HERMES_PROFILE` is removed so the explicit `-p` is authoritative, and
+ * Python's stdio encoding is forced to UTF-8 because Hermes prints `\u2190`.
+ * `HERMES_HOME` is deliberately preserved: it is the install's credential
+ * root, not a profile selector.
+ */
+function probeEnvFor(baseEnv, platform) {
+  const env = { ...(baseEnv ?? {}) }
+  for (const key of Object.keys(env)) {
+    const name = platform === 'win32' ? key.toUpperCase() : key
+    if (name === PROFILE_ENV_NAME) delete env[key]
+  }
+  env.PYTHONIOENCODING = 'utf-8'
+  env.PYTHONUTF8 = '1'
+  env.PYTHONLEGACYWINDOWSSTDIO = '0'
+  return env
+}
+
+/** A CLI JSON/string capture may be the text itself or a process result. */
+function stdoutOf(result) {
+  if (typeof result === 'string') return result
+  if (Buffer.isBuffer(result)) return result.toString('utf8')
+  if (result instanceof Uint8Array) return Buffer.from(result).toString('utf8')
+  if (!isPlainObject(result)) throw parseChanged()
+  const stdout = result.stdout ?? result.output ?? result.text
+  if (typeof stdout === 'string') return stdout
+  if (Buffer.isBuffer(stdout)) return stdout.toString('utf8')
+  if (stdout instanceof Uint8Array) return Buffer.from(stdout).toString('utf8')
+  if (stdout === undefined || stdout === null) return ''
+  throw parseChanged()
+}
+
+/** A process result with an explicit `code` must have a real exit status. */
+function exitCodeOf(result) {
+  if (!isPlainObject(result)) return 0
+  if (!Object.hasOwn(result, 'code')) return 0
+  return Number.isInteger(result.code) ? result.code : null
+}
+
+/** Map the CLI's auth_type token onto the S0 `AUTH_TYPES` vocabulary. */
+function authTypeOf(token) {
+  const normalized = String(token ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (normalized === 'apikey' || normalized === 'key') return 'api_key'
+  if (normalized === 'oauth' || normalized === 'oauth2') return 'oauth'
+  if (normalized === 'env' || normalized === 'environment') return 'env'
+  // `external_process` and provider-plugin values are authenticated but not a
+  // key/OAuth credential this adapter can classify. Keep them unknown.
+  return 'unknown'
+}
+
+/** A stable, display-safe source class. The raw source is still kept. */
+function sourceKindOf(source) {
+  if (/^env:/i.test(source)) return 'env'
+  if (/^config:/i.test(source)) return 'config'
+  if (/^manual(?::|$)/i.test(source)) return 'manual'
+  if (/^(?:claude_code|borrowed|external)/i.test(source)) return 'external'
+  if (/^(?:device_code|hermes_pkce|pkce|oauth)/i.test(source)) return 'oauth'
+  return 'unknown'
+}
+
+/**
+ * Classify only the four documented per-entry status forms. An unknown form is
+ * a parse change, never `unknown`/`signed-out` by heuristic.
+ */
+function statusFormOf(text) {
+  const value = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (value === '' || /^ready$/i.test(value)) return FORM.ready
+  if (/^rate-limited\b/i.test(value)) {
+    if (!/\bleft\b/i.test(value)) throw parseChanged()
+    return FORM.rateLimited
+  }
+  if (/^auth failed\b/i.test(value)) {
+    if (!/\bre-?auth\b/i.test(value)) throw parseChanged()
+    return FORM.authFailed
+  }
+  if (/^signed[ -]out\b/i.test(value)) return FORM.signedOut
+  throw parseChanged()
+}
+
+/** Project the internal form onto the S0 `ACCOUNT_STATUS` enum. */
+function accountStatusOf(form, authType) {
+  switch (form) {
+    case FORM.ready:
+      return authType === 'api_key' || authType === 'env' ? 'api-key' : 'signed-in'
+    case FORM.rateLimited:
+    case FORM.authFailed:
+      // S0 has no `limited` state. Both forms mean the credential cannot be
+      // used until the window resets / it is re-authenticated; keep the exact
+      // form in `state` and a fixed, non-secret detail.
+      return 'expired'
+    case FORM.signedOut:
+      return 'signed-out'
+    default:
+      return 'unknown'
+  }
+}
+
+function statusDetailOf(form, text) {
+  switch (form) {
+    case FORM.ready:
+      return 'Ready'
+    case FORM.rateLimited: {
+      // Extract only the documented `(42m 3s left)` duration, never arbitrary
+      // provider text that could contain a credential fragment.
+      const duration = /(\d+\s*[smhd](?:\s*\d+\s*[smhd])*)\s+left/i.exec(String(text ?? ''))
+      return duration ? `Rate limited; ${duration[1]} left` : 'Rate limited; window resets soon'
+    }
+    case FORM.authFailed:
+      return 'Auth failed; re-auth may be required'
+    case FORM.signedOut:
+      return 'Signed out; sign in again'
+    default:
+      return 'Unknown credential status'
+  }
+}
+
+/**
+ * Parse one `#<index> ...` row. Labels may contain spaces, so the id/priority
+ * pair is anchored (taking the last match) and the auth type is the final token
+ * before `id=`.
+ */
+function parseRow(line, providerId) {
+  const rowMatch = /^#([0-9]+)\s+(.*)$/.exec(line)
+  if (!rowMatch) throw parseChanged()
+  const index = Number(rowMatch[1])
+  if (!Number.isSafeInteger(index) || index <= 0) throw parseChanged()
+
+  let body = rowMatch[2].trimEnd()
+  let nextUp = false
+  const marker = /\s*\u2190\s*$/u
+  if (marker.test(body)) {
+    nextUp = true
+    body = body.replace(marker, '').trimEnd()
+  }
+
+  const pair = /(?:^|\s)id=([0-9a-fA-F]{6})\s+priority=([0-9]+)(?=\s|$)/g
+  let match
+  let last
+  while ((match = pair.exec(body)) !== null) last = match
+  if (!last) throw parseChanged()
+
+  const entryId = last[1].toLowerCase()
+  const priority = Number(last[2])
+  if (!Number.isSafeInteger(priority) || priority < 0) throw parseChanged()
+
+  const prefix = body.slice(0, last.index).trim()
+  const suffix = body.slice(last.index + last[0].length).trim()
+  if (prefix === '' || suffix === '') throw parseChanged()
+
+  const labelAndType = /^(.*?)\s+([^\s]+)\s*$/s.exec(prefix)
+  if (!labelAndType) throw parseChanged()
+  const label = cleanLabel(labelAndType[1])
+  if (!label) throw parseChanged()
+  const authType = authTypeOf(labelAndType[2])
+
+  const sourceAndStatus = /^(\S+)(?:\s+(.*))?$/s.exec(suffix)
+  if (!sourceAndStatus) throw parseChanged()
+  const sourceRaw = sourceAndStatus[1]
+  const source = redactAccountText(sourceRaw, { maxLength: MAX_SOURCE_LENGTH })
+  if (source === '') throw parseChanged()
+  const form = statusFormOf(sourceAndStatus[2] ?? '')
+
+  return {
+    providerId,
+    entryId,
+    index,
+    label,
+    authType,
+    priority,
+    source,
+    sourceKind: sourceKindOf(sourceRaw),
+    state: form,
+    status: accountStatusOf(form, authType),
+    statusDetail: statusDetailOf(form, sourceAndStatus[2] ?? ''),
+    nextUp,
+  }
+}
+
+/**
+ * Parse `hermes auth list` text. A block header declares its row count and a
+ * mismatch, malformed row, duplicate entry id or header-like line fails closed
+ * as `PARSE_CHANGED`. Notice lines (`note: ...`) are ignored; no row is ever
+ * synthesized from a header, config or the environment.
+ */
+export function parseHermesAuthList(input) {
+  const text = stripAnsi(input).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  if (text.length > MAX_OUTPUT_BYTES) throw parseChanged()
+  const lines = text.split('\n')
+
+  const rows = []
+  const seen = new Set()
+  let providerId
+  let expected
+  let counted = 0
+  let inBlock = false
+
+  const finishBlock = () => {
+    if (!inBlock) return
+    if (expected !== undefined && counted !== expected) throw parseChanged()
+    inBlock = false
+    providerId = undefined
+    expected = undefined
+    counted = 0
+  }
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (line === '') continue
+    if (/^note:/i.test(line)) continue
+
+    const header = /^([A-Za-z0-9][A-Za-z0-9_.-]*)\s+\((\d+)\s+credentials?\):$/i.exec(line)
+    if (header) {
+      finishBlock()
+      providerId = header[1]
+      if (providerId.length > 100) throw parseChanged()
+      expected = Number(header[2])
+      if (!Number.isSafeInteger(expected) || expected < 0 || expected > 10_000) throw parseChanged()
+      inBlock = true
+      counted = 0
+      continue
+    }
+
+    if (/^#\s*\d+/.test(line)) {
+      if (!providerId) throw parseChanged()
+      const row = parseRow(line, providerId)
+      const id = `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`
+      if (seen.has(id)) throw parseChanged()
+      seen.add(id)
+      rows.push(row)
+      counted += 1
+      continue
+    }
+
+    // A header-shaped line with a changed count/colon is not notice text.
+    if (/^[A-Za-z0-9][A-Za-z0-9_.-]*\s+\(/.test(line)) throw parseChanged()
+    // An unrecognized data-shaped line (an id/priority/count that did not match
+    // the block grammar) is a parse change, not an empty pool.
+    if (/\bid=[A-Za-z0-9]|\bpriority=\d|credentials?:/i.test(line)) throw parseChanged()
+    // An indented row-looking line that failed the row grammar is a change, as
+    // is any other unexpected indented line inside a declared credential block.
+    if (/^\s*#/.test(rawLine) || (inBlock && /^\s+/.test(rawLine))) throw parseChanged()
+  }
+  finishBlock()
+  return rows
+}
+
+/** Resolve the registry/host selection with the same precedence as the others. */
+function selectedIdFrom({ route, accounts, selection }) {
+  if (typeof selection === 'string') return selection
+  if (isPlainObject(selection) && typeof selection[HERMES_PROVIDER] === 'string') {
+    return selection[HERMES_PROVIDER]
+  }
+  if (accounts && typeof accounts.selection === 'function') {
+    try {
+      return accounts.selection(HERMES_PROVIDER)
+    } catch {
+      return undefined
+    }
+  }
+  if (isPlainObject(accounts) && isPlainObject(accounts.selection)) {
+    const value = accounts.selection[HERMES_PROVIDER]
+    if (typeof value === 'string') return value
+  }
+  if (typeof route?.selectedAccountId === 'string') return route.selectedAccountId
+  if (typeof route?.accountId === 'string') return route.accountId
+  return undefined
+}
+
+/** One row per pooled credential; the id is provider-prefixed and stable. */
+function rowView(row, profile, selected) {
+  const id = `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`
+  const binding = {
+    kind: 'hermesCredential',
+    providerId: row.providerId,
+    entryId: row.entryId,
+    profile: profile ?? null,
+  }
+  const view = projectAccountView(
+    {
+      id,
+      provider: HERMES_PROVIDER,
+      label: row.label,
+      authType: row.authType,
+      status: row.status,
+      binding,
+    },
+    {
+      selected: selected === true,
+      status: row.status,
+      statusDetail: row.statusDetail,
+      activeScope: PROVIDERS.hermes.activeScope,
+      inUseBySessions: 0,
+      readOnlyReason: READ_ONLY_REASON,
+    },
+  )
+  if (!view) throw parseChanged()
+  return {
+    ...view,
+    index: row.index,
+    providerId: row.providerId,
+    entryId: row.entryId,
+    priority: row.priority,
+    source: row.source,
+    sourceKind: row.sourceKind,
+    state: row.state,
+    nextUp: row.nextUp === true,
+    binding,
+  }
+}
+
+function groupRows(rows) {
+  const groups = []
+  const byProvider = new Map()
+  for (const row of rows) {
+    let group = byProvider.get(row.providerId)
+    if (!group) {
+      group = { providerId: row.providerId, name: row.providerId, accounts: [] }
+      byProvider.set(row.providerId, group)
+      groups.push(group)
+    }
+    group.accounts.push(row)
+  }
+  return groups
+}
+
+function errorResult(code, message, checkedAt) {
+  const detail = redactAccountText(message)
+  return {
+    provider: HERMES_PROVIDER,
+    status: 'error',
+    accounts: [],
+    groups: [],
+    warnings: detail === '' ? [] : [detail],
+    errors: [{ code }],
+    checkedAt,
+    code,
+    error: { code, message: detail },
+  }
+}
+
+function listInput(input, extra) {
+  if (isPlainObject(input) && (
+    Object.hasOwn(input, 'route') ||
+    Object.hasOwn(input, 'accounts') ||
+    Object.hasOwn(input, 'signal') ||
+    Object.hasOwn(input, 'selection')
+  )) {
+    return { ...(isPlainObject(extra) ? extra : {}), ...input }
+  }
+  return { ...(isPlainObject(extra) ? extra : {}), route: input }
+}
+
+function statusInput(input, extra) {
+  if (isPlainObject(input) && (
+    Object.hasOwn(input, 'route') ||
+    Object.hasOwn(input, 'account') ||
+    Object.hasOwn(input, 'accounts')
+  )) {
+    return { ...(isPlainObject(extra) ? extra : {}), ...input }
+  }
+  if (isPlainObject(input) && Object.hasOwn(input, 'accountId')) {
+    return { ...(isPlainObject(extra) ? extra : {}), ...input }
+  }
+  if (isPlainObject(input) && (
+    Object.hasOwn(input, 'id') ||
+    Object.hasOwn(input, 'entryId') ||
+    Object.hasOwn(input, 'providerId') ||
+    Object.hasOwn(input, 'binding')
+  )) {
+    return { ...(isPlainObject(extra) ? extra : {}), account: input }
+  }
+  if (typeof input === 'string') return { ...(isPlainObject(extra) ? extra : {}), accountId: input }
+  if (typeof extra === 'string') return { route: input, accountId: extra }
+  return { ...(isPlainObject(extra) ? extra : {}), route: input }
+}
+
+function addressFromString(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') return { invalid: true }
+  const full = /^hermes:([A-Za-z0-9][A-Za-z0-9_.-]*):([0-9a-fA-F]{6})$/.exec(text)
+  if (full && full[1].length <= 100) {
+    return { providerId: full[1], entryId: full[2].toLowerCase() }
+  }
+  // A bare entry id is still an id, not an index or a label.
+  if (/^[0-9a-fA-F]{6}$/.test(text)) return { entryId: text.toLowerCase() }
+  return { invalid: true }
+}
+
+/**
+ * Resolve only id-shaped addresses. A numeric index, a label, a priority or a
+ * display name is deliberately invalid and never reaches the CLI.
+ */
+function addressOf(value) {
+  if (typeof value === 'string') return addressFromString(value)
+  if (!isPlainObject(value)) return { invalid: true }
+
+  let providerId
+  let entryId
+  let profile
+  const binding = isPlainObject(value.binding) ? value.binding : undefined
+  if (binding?.kind === 'hermesCredential') {
+    providerId = binding.providerId
+    entryId = binding.entryId
+    profile = binding.profile
+  } else if (value.providerId !== undefined || value.entryId !== undefined) {
+    providerId = value.providerId
+    entryId = value.entryId
+    profile = value.profile
+    if ((providerId === undefined || entryId === undefined) && typeof value.id === 'string') {
+      const parsed = addressFromString(value.id)
+      if (!parsed.invalid) {
+        if (providerId === undefined) providerId = parsed.providerId
+        if (entryId === undefined) entryId = parsed.entryId
+      }
+    }
+  } else if (typeof value.id === 'string') {
+    const parsed = addressFromString(value.id)
+    if (parsed.invalid) return parsed
+    providerId = parsed.providerId
+    entryId = parsed.entryId
+    profile = value.profile
+  } else if (typeof value.accountId === 'string') {
+    const parsed = addressFromString(value.accountId)
+    if (parsed.invalid) return parsed
+    providerId = parsed.providerId
+    entryId = parsed.entryId
+    profile = value.profile
+  } else {
+    return { invalid: true }
+  }
+
+  if (providerId !== undefined && (
+    typeof providerId !== 'string' ||
+    providerId.length > 100 ||
+    !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(providerId)
+  )) {
+    return { invalid: true }
+  }
+  if (typeof entryId !== 'string' || !/^[0-9a-fA-F]{6}$/.test(entryId)) return { invalid: true }
+  return {
+    providerId: providerId === undefined ? undefined : providerId,
+    entryId: entryId.toLowerCase(),
+    profile,
+  }
+}
+
+/**
+ * Create a read-only Hermes adapter on the S0 account contract.
+ *
+ * @param {{
+ *   runCapture?: (route: object|string|undefined, args: string[], options: object) => Promise<object|string>|object|string,
+ *   env?: Record<string, string|undefined>,
+ *   profile?: string,
+ *   timeoutMs?: number,
+ *   now?: () => number,
+ * }} [options]
+ */
+export function createHermesAccounts({
+  runCapture,
+  env = process.env,
+  profile,
+  timeoutMs = TIMEOUT_MS.list,
+  now = Date.now,
+} = {}) {
+  const runner = typeof runCapture === 'function' ? runCapture : undefined
+  const baseEnv = isPlainObject(env) ? env : {}
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS.list
+  const platform = process.platform
+  const factoryProfile = normalizeProfile(profile)
+  if (factoryProfile.invalid) throw new TypeError('Hermes profile must be a non-empty, non-flag string')
+  const probeEnv = probeEnvFor(baseEnv, platform)
+  const clock = typeof now === 'function' ? now : Date.now
+
+  /**
+   * The host's `runCapture` prepends `route.profile` itself through
+   * `spawnCommand`. This adapter owns the explicit `-p` argument, so strip the
+   * route copy before handing it to the injected runner; otherwise a real host
+   * would see `-p work -p work auth list`.
+   */
+  function runnerRouteFor(route) {
+    if (!isPlainObject(route) || !Object.hasOwn(route, 'profile')) return route
+    const copy = { ...route }
+    delete copy.profile
+    return copy
+  }
+
+  /** Run one `auth list` with a hard wall clock and caller cancellation. */
+  async function runAuthList(route, profileValue, providerId, signal) {
+    if (!runner) return { kind: 'error', code: ERROR_CODES.CLI_MISSING }
+    if (signal?.aborted) return { kind: 'cancelled' }
+
+    const args = []
+    if (profileValue) args.push('-p', profileValue)
+    args.push(...HERMES_LIST_ARGS)
+    if (providerId) args.push(providerId)
+    const runnerRoute = runnerRouteFor(route)
+
+    const controller = new AbortController()
+    const CANCELLED = Symbol('cancelled')
+    const TIMEOUT = Symbol('timeout')
+    let timedOut = false
+    let cancelled = false
+    let interruptResolve
+    const interrupt = new Promise((resolve) => {
+      interruptResolve = resolve
+    })
+    const onAbort = () => {
+      cancelled = true
+      controller.abort()
+      // A runner that ignores its child signal must not keep the call pending.
+      interruptResolve(CANCELLED)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    let timer
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        interruptResolve(TIMEOUT)
+      }, limit)
+    })
+    const work = Promise.resolve().then(() =>
+      runner(runnerRoute, args, {
+        env: probeEnv,
+        signal: controller.signal,
+        timeoutMs: limit,
+      }),
+    )
+    // If the runner ignores the signal and settles after the race, its rejection
+    // must not become an unhandled rejection.
+    work.catch(() => {})
+
+    try {
+      const result = await Promise.race([work, interrupt, timeoutPromise])
+      // Cancellation wins even when a timeout and an abort land together.
+      if (cancelled || signal?.aborted || result === CANCELLED) return { kind: 'cancelled' }
+      if (result === TIMEOUT || timedOut) return { kind: 'timeout' }
+      return { kind: 'ok', result }
+    } catch (error) {
+      if (cancelled || signal?.aborted || error?.name === 'AbortError') return { kind: 'cancelled' }
+      if (timedOut) return { kind: 'timeout' }
+      const code = typeof error?.code === 'string' && Object.hasOwn(ERROR_CODES, error.code)
+        ? error.code
+        : error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
+          ? ERROR_CODES.CLI_MISSING
+          : ERROR_CODES.SPAWN_FAILED
+      return { kind: 'error', code }
+    } finally {
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  /**
+   * List every pooled credential in the selected profile. Rows come only from
+   * `auth list`; a registry row or an ambient `.env` never synthesizes a row.
+   *
+   * @param {{route?: object|string, accounts?: object|object[], selection?: string|object, signal?: AbortSignal}} [input]
+   */
+  async function listAccounts(input = {}, extra = {}) {
+    const args = listInput(input, extra)
+    const checkedAt = clock()
+    const route = args.route
+    const profileResult = profileFrom(route, factoryProfile.profile)
+    if (profileResult.invalid) {
+      return errorResult(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
+    }
+
+    const captured = await runAuthList(route, profileResult.profile, undefined, args.signal)
+    if (captured.kind === 'cancelled') {
+      return errorResult(ERROR_CODES.CANCELLED, 'Hermes account listing was cancelled', checkedAt)
+    }
+    if (captured.kind === 'timeout') {
+      return errorResult(ERROR_CODES.TIMEOUT, 'Hermes auth list timed out', checkedAt)
+    }
+    if (captured.kind === 'error') {
+      const message = captured.code === ERROR_CODES.CLI_MISSING
+        ? 'The Hermes CLI is not available'
+        : 'Hermes auth list failed'
+      return errorResult(captured.code, message, checkedAt)
+    }
+
+    const exitCode = exitCodeOf(captured.result)
+    if (exitCode === null || exitCode !== 0) {
+      return errorResult(ERROR_CODES.SPAWN_FAILED, 'Hermes auth list failed', checkedAt)
+    }
+
+    let parsed
+    try {
+      parsed = parseHermesAuthList(stdoutOf(captured.result))
+    } catch {
+      return errorResult(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
+    }
+    if (args.signal?.aborted) {
+      return errorResult(ERROR_CODES.CANCELLED, 'Hermes account listing was cancelled', checkedAt)
+    }
+
+    const selectedId = selectedIdFrom({ route, accounts: args.accounts, selection: args.selection })
+    const accounts = parsed.map((row) =>
+      rowView(row, profileResult.profile, selectedId === `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`),
+    )
+    const groups = groupRows(accounts)
+    return {
+      provider: HERMES_PROVIDER,
+      status: accounts.length > 0 ? 'ok' : 'empty',
+      accounts,
+      groups,
+      warnings: [],
+      errors: [],
+      checkedAt,
+      code: accounts.length > 0 ? ERROR_CODES.OK : ERROR_CODES.EMPTY,
+    }
+  }
+
+  /** Fixed, non-secret status result for a failed or cancelled probe. */
+  function statusFailure(code, message, checkedAt, extra = {}) {
+    const detail = redactAccountText(message)
+    return {
+      provider: HERMES_PROVIDER,
+      status: 'unknown',
+      statusDetail: detail,
+      detail,
+      checkedAt,
+      code,
+      error: { code, message: detail },
+      ...extra,
+    }
+  }
+
+  /**
+   * Probe one pooled entry by id. The row is always re-read from
+   * `hermes [-p P] auth list [provider]`; supplied labels, indices, priorities
+   * and status strings are never trusted as an address or a status.
+   *
+   * @param {{route?: object|string, account?: object|string, accountId?: string, accounts?: object|object[], selection?: string|object, signal?: AbortSignal, selected?: boolean}} [input]
+   */
+  async function statusAccount(input = {}, extra = {}) {
+    const args = statusInput(input, extra)
+    const checkedAt = clock()
+    const address = addressOf(args.account ?? args.accountId ?? args.id)
+    if (address.invalid || !address.entryId) {
+      return statusFailure(
+        ERROR_CODES.INVALID_INPUT,
+        'Hermes accounts are addressed by entry id',
+        checkedAt,
+      )
+    }
+
+    const profileResult = profileFrom(args.route, factoryProfile.profile)
+    if (profileResult.invalid) {
+      return statusFailure(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
+    }
+    const bindingProfile = normalizeProfile(address.profile)
+    if (bindingProfile.invalid) {
+      return statusFailure(ERROR_CODES.INVALID_INPUT, 'Hermes profile is invalid', checkedAt)
+    }
+    if (
+      profileResult.profile !== undefined &&
+      bindingProfile.profile !== undefined &&
+      profileResult.profile !== bindingProfile.profile
+    ) {
+      return statusFailure(
+        ERROR_CODES.INVALID_INPUT,
+        'Hermes account belongs to a different profile',
+        checkedAt,
+      )
+    }
+    const profileValue = profileResult.profile ?? bindingProfile.profile
+    const providerFilter = address.providerId === undefined
+      ? undefined
+      : address.providerId.toLowerCase()
+
+    const captured = await runAuthList(args.route, profileValue, providerFilter, args.signal)
+    if (captured.kind === 'cancelled') {
+      return statusFailure(ERROR_CODES.CANCELLED, 'Hermes account status was cancelled', checkedAt)
+    }
+    if (captured.kind === 'timeout') {
+      return statusFailure(ERROR_CODES.TIMEOUT, 'Hermes account status timed out', checkedAt)
+    }
+    if (captured.kind === 'error') {
+      const message = captured.code === ERROR_CODES.CLI_MISSING
+        ? 'The Hermes CLI is not available'
+        : 'Hermes auth list failed'
+      return statusFailure(captured.code, message, checkedAt)
+    }
+
+    const exitCode = exitCodeOf(captured.result)
+    if (exitCode === null || exitCode !== 0) {
+      return statusFailure(ERROR_CODES.SPAWN_FAILED, 'Hermes auth list failed', checkedAt)
+    }
+
+    let parsed
+    try {
+      parsed = parseHermesAuthList(stdoutOf(captured.result))
+    } catch {
+      return statusFailure(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
+    }
+    if (args.signal?.aborted) {
+      return statusFailure(ERROR_CODES.CANCELLED, 'Hermes account status was cancelled', checkedAt)
+    }
+
+    const matches = parsed.filter((row) =>
+      row.entryId === address.entryId &&
+      (address.providerId === undefined || row.providerId.toLowerCase() === address.providerId.toLowerCase()),
+    )
+    if (matches.length === 0) {
+      return statusFailure(ERROR_CODES.INVALID_INPUT, 'No matching Hermes credential was found', checkedAt)
+    }
+    if (matches.length > 1) {
+      return statusFailure(
+        ERROR_CODES.INVALID_INPUT,
+        'Hermes entry id is ambiguous; address it with its provider',
+        checkedAt,
+      )
+    }
+
+    const row = matches[0]
+    const id = `${HERMES_PROVIDER}:${row.providerId}:${row.entryId}`
+    const selectedId = selectedIdFrom({ route: args.route, accounts: args.accounts, selection: args.selection })
+    const selected = Object.hasOwn(args, 'selected')
+      ? args.selected === true
+      : isPlainObject(args.account) && args.account.selected === true
+        ? true
+        : selectedId === id
+    const account = rowView(row, profileValue, selected)
+    if (!STATUS_VALUES.has(account.status)) {
+      return statusFailure(ERROR_CODES.PARSE_CHANGED, 'Hermes auth list output changed', checkedAt)
+    }
+    return {
+      provider: HERMES_PROVIDER,
+      status: row.status,
+      state: row.state,
+      statusDetail: row.statusDetail,
+      detail: row.statusDetail,
+      accountId: id,
+      providerId: row.providerId,
+      entryId: row.entryId,
+      checkedAt,
+      account,
+    }
+  }
+
+  function notSupported(operation) {
+    const message = `Hermes ${operation} is not supported in this read-only build`
+    return {
+      provider: HERMES_PROVIDER,
+      status: 'error',
+      ok: false,
+      code: ERROR_CODES.NOT_SUPPORTED,
+      error: { code: ERROR_CODES.NOT_SUPPORTED, message },
+      warnings: [],
+    }
+  }
+
+  const capabilities = Object.freeze({
+    list: true,
+    status: true,
+    add: false,
+    use: false,
+    remove: false,
+    reAuth: false,
+    deleteData: false,
+    binding: PROVIDERS.hermes.binding,
+    activeScope: PROVIDERS.hermes.activeScope,
+    identity: false,
+    quota: false,
+    readOnly: true,
+    unsupported: Object.freeze({
+      add: ERROR_CODES.NOT_SUPPORTED,
+      use: ERROR_CODES.NOT_SUPPORTED,
+      remove: ERROR_CODES.NOT_SUPPORTED,
+      reAuth: ERROR_CODES.NOT_SUPPORTED,
+      deleteData: ERROR_CODES.NOT_SUPPORTED,
+    }),
+  })
+
+  return Object.freeze({
+    id: HERMES_PROVIDER,
+    provider: HERMES_PROVIDER,
+    label: PROVIDERS.hermes.label,
+    readOnly: true,
+    readOnlyReason: READ_ONLY_REASON,
+    capabilities,
+    listAccounts,
+    statusAccount,
+    addAccount: async () => notSupported('add'),
+    useAccount: async () => notSupported('use'),
+    removeAccount: async () => notSupported('remove'),
+    reAuthAccount: async () => notSupported('re-auth'),
+    deleteAccountData: async () => notSupported('deleteData'),
+    deleteDataAccount: async () => notSupported('deleteData'),
+    deleteData: async () => notSupported('deleteData'),
+    // The contract also names the short forms.
+    list: listAccounts,
+    status: statusAccount,
+    add: async () => notSupported('add'),
+    use: async () => notSupported('use'),
+    remove: async () => notSupported('remove'),
+    reAuth: async () => notSupported('re-auth'),
+  })
+}
